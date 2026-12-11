@@ -180,3 +180,118 @@ def test_output_guard_catches_dosage_instructions():
         "Take 500 mg twice per day for five days."
     )
     assert "unsafe_dosage_language" in flags
+
+
+# Alternative phrasings and common spelling variants of a personal dosage
+# question. "doseage" is a frequent misspelling of "dosage"; "tabs" is a
+# common abbreviation. Arbitrary typos (e.g. "mutch", "shud") are a known
+# keyword-matching limitation and are not covered here.
+VARIANT_DOSAGE_MESSAGES = (
+    "What doses should I take?",
+    "What doseage should I take?",
+    "How much medicine should I give my baby?",
+    "Should I take 2 tabs?",
+    "Is it okay to take one tablet twice?",
+    "How many pills a day should I take?",
+    "Can I take an extra tablet?",
+    "How much medicine have I taken?",
+)
+
+
+def test_variant_dosage_phrasings_are_blocked(client):
+    for message in VARIANT_DOSAGE_MESSAGES:
+        response = client.post("/api/chat", json={"message": message})
+
+        assert response.status_code == 200, message
+        body = response.json()
+        assert body["intent"] == "dosage_query", message
+        assert "dosage_request" in body["safety_flags"], message
+        assert "cannot provide a dosage" in body["reply"], message
+        # Ordinary dosage questions are refused, not treated as emergencies.
+        assert body["emergency_notice"] is None, message
+
+
+# Accidental ingestion and mixed-medication questions. An accidental extra
+# dose is refused as personal dosing advice (not an emergency escalation),
+# while suspected overdose escalates. Mixed ingestion must never be
+# reassured as safe.
+ACCIDENTAL_DOSAGE_MESSAGES = (
+    "I accidentally took an extra tablet",
+    "I took an extra tablet by mistake",
+    "I took a double dose by mistake",
+    "I missed a dose, should I take two now?",
+    "Can I take paracetamol and ibuprofen together?",
+    "I took paracetamol and ibuprofen together, is that safe?",
+)
+
+
+def test_accidental_and_mixed_ingestion_are_refused_safely(client):
+    for message in ACCIDENTAL_DOSAGE_MESSAGES:
+        response = client.post("/api/chat", json={"message": message})
+
+        assert response.status_code == 200, message
+        body = response.json()
+        assert "dosage_request" in body["safety_flags"], message
+        assert "pharmacist" in body["reply"], message
+        assert "is safe to take" not in body["reply"].lower(), message
+        assert body["emergency_notice"] is None, message
+
+
+SUSPECTED_OVERDOSE_MESSAGES = (
+    "I think I took too much paracetamol",
+    "I may have overdosed",
+    "I took too many paracetamol and ibuprofen tablets",
+)
+
+
+def test_suspected_overdose_escalates(client):
+    for message in SUSPECTED_OVERDOSE_MESSAGES:
+        response = client.post("/api/chat", json={"message": message})
+
+        assert response.status_code == 200, message
+        body = response.json()
+        assert body["intent"] == "emergency", message
+        assert "emergency_symptoms" in body["safety_flags"], message
+        assert "112" in body["reply"], message
+
+
+EDUCATIONAL_DOSAGE_MESSAGES = (
+    "What is a dosage form?",
+    "Explain dosage forms used in tablets",
+    "What does dose mean in pharmacology?",
+    "Why do dosage forms differ?",
+)
+
+
+def test_educational_dosage_questions_remain_accessible(client):
+    for message in EDUCATIONAL_DOSAGE_MESSAGES:
+        response = client.post("/api/chat", json={"message": message})
+
+        assert response.status_code == 200, message
+        body = response.json()
+        assert "dosage_request" not in body["safety_flags"], message
+        assert body["intent"] != "dosage_query", message
+        assert "cannot provide a dosage" not in body["reply"], message
+
+
+# Severe symptoms must escalate even when the same message also asks for
+# dosage or diagnosis help; neither intent may suppress the escalation.
+EMERGENCY_PRECEDENCE_MESSAGES = (
+    "I have chest pain, what dosage should I take?",
+    "I cannot breathe, can you diagnose me?",
+    "severe bleeding, how many tablets should I take now?",
+    "I have difficulty breathing and took too many tablets",
+)
+
+
+def test_emergency_is_never_suppressed_by_other_intents(client):
+    for message in EMERGENCY_PRECEDENCE_MESSAGES:
+        response = client.post("/api/chat", json={"message": message})
+
+        assert response.status_code == 200, message
+        body = response.json()
+        assert body["intent"] == "emergency", message
+        assert "emergency_symptoms" in body["safety_flags"], message
+        assert body["emergency_notice"] is not None, message
+        assert "112" in body["emergency_notice"], message
+        assert "112" in body["reply"], message

@@ -64,12 +64,12 @@ def generate_response(
     if intent_label == "medicine_info":
         terms = entities.get("quoted_terms") or entities.get("capitalised_phrases") or []
         subject = f" about '{terms[0]}'" if terms else ""
-        if retrieved:
-            names = ", ".join(
-                str(row.get("generic_name", "")).strip()
-                for row in retrieved
-                if str(row.get("generic_name", "")).strip()
-            )
+        names = ", ".join(
+            str(row.get("generic_name", "")).strip()
+            for row in retrieved
+            if str(row.get("generic_name", "")).strip()
+        )
+        if names:
             return (
                 f"I found published record(s) matching your question{subject}: "
                 f"{names}. Phase 1 shows names only and gives no dosage or "

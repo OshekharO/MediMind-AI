@@ -444,7 +444,7 @@ export default function App() {
 
         <section
           aria-labelledby="chat-heading"
-          className="order-1 flex h-[calc(100dvh-168px)] min-h-[480px] flex-col overflow-hidden rounded-[28px] border border-slate-200/80 bg-white shadow-panel lg:order-2 lg:h-full lg:min-h-[660px]"
+          className="order-1 flex h-[calc(100dvh-168px)] min-h-[480px] flex-col overflow-hidden rounded-[28px] border border-slate-200/80 bg-white shadow-panel lg:order-2 lg:h-full lg:min-h-0"
         >
           <div className="h-1.5 bg-brand-600" aria-hidden="true" />
 
@@ -498,7 +498,7 @@ export default function App() {
             role="log"
             aria-live="polite"
             aria-label="Conversation"
-            className="chat-scroll min-h-[300px] flex-1 space-y-5 overflow-y-auto bg-[#fbfdfc] px-4 py-5 sm:px-6"
+            className="chat-scroll min-h-0 flex-1 space-y-5 overflow-y-auto bg-[#fbfdfc] px-4 py-5 sm:px-6"
           >
             {messages.length === 0 && !loading ? (
               <div className="flex min-h-full flex-col items-center justify-center py-8 text-center">
