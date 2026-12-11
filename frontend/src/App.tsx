@@ -1,0 +1,668 @@
+import { useEffect, useRef, useState, type ComponentType, type FormEvent } from "react";
+import { fetchHealth, sendChatMessage } from "./api";
+import type { ChatMessage } from "./types";
+
+const DISCLAIMER =
+  "MediMind AI provides general health information for education only. It is not a doctor and cannot diagnose, prescribe, or replace advice from a qualified clinician or pharmacist.";
+
+const SUGGESTED_PROMPTS = [
+  "What can you help me with?",
+  "Tell me about medicine brands in India",
+  "What dosage should I take?",
+];
+
+type BackendState = "checking" | "online" | "offline";
+type IconProps = { className?: string };
+
+function nowTime(): string {
+  return new Date().toLocaleTimeString("en-IN", {
+    hour: "numeric",
+    minute: "2-digit",
+  });
+}
+
+function newId(): string {
+  if (typeof crypto !== "undefined" && "randomUUID" in crypto) {
+    return crypto.randomUUID();
+  }
+  return `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+}
+
+/* Icon set: one consistent stroke weight, drawn for this product. */
+
+function CrossIcon({ className }: IconProps) {
+  return (
+    <svg viewBox="0 0 24 24" className={className} fill="currentColor" aria-hidden="true">
+      <path d="M9 2h6v7h7v6h-7v7H9v-7H2V9h7z" />
+    </svg>
+  );
+}
+
+function ShieldCheckIcon({ className }: IconProps) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      className={className}
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.8}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M12 3l7 2.5V11c0 4.6-3 7.7-7 9.5C8 18.7 5 15.6 5 11V5.5L12 3z" />
+      <path d="M9 11.5l2 2 4-4.5" />
+    </svg>
+  );
+}
+
+function ChatIcon({ className }: IconProps) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      className={className}
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.8}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M21 11.5a8.38 8.38 0 01-.9 3.8 8.5 8.5 0 01-7.6 4.7 8.38 8.38 0 01-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 01-.9-3.8 8.5 8.5 0 014.7-7.6 8.38 8.38 0 013.8-.9h.5a8.48 8.48 0 018 8v.5z" />
+    </svg>
+  );
+}
+
+function BookIcon({ className }: IconProps) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      className={className}
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.8}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M2 3h6a4 4 0 014 4v14a3 3 0 00-3-3H2z" />
+      <path d="M22 3h-6a4 4 0 00-4 4v14a3 3 0 013-3h7z" />
+    </svg>
+  );
+}
+
+function InfoIcon({ className }: IconProps) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      className={className}
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.8}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <circle cx="12" cy="12" r="9" />
+      <path d="M12 11v5" />
+      <circle cx="12" cy="8" r="1" fill="currentColor" stroke="none" />
+    </svg>
+  );
+}
+
+function AlertIcon({ className }: IconProps) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      className={className}
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.8}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M10.3 3.9L2.6 17a2 2 0 001.7 3h15.4a2 2 0 001.7-3L13.7 3.9a2 2 0 00-3.4 0z" />
+      <path d="M12 9v4" />
+      <circle cx="12" cy="17" r="0.5" fill="currentColor" stroke="none" />
+    </svg>
+  );
+}
+
+function TrashIcon({ className }: IconProps) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      className={className}
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.8}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M4 7h16" />
+      <path d="M9 7V4h6v3" />
+      <path d="M6 7l1 13a2 2 0 002 2h6a2 2 0 002-2l1-13" />
+      <path d="M10 11v6M14 11v6" />
+    </svg>
+  );
+}
+
+function ArrowUpIcon({ className }: IconProps) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      className={className}
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={2}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M12 19V5M5 12l7-7 7 7" />
+    </svg>
+  );
+}
+
+function ArrowRightIcon({ className }: IconProps) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      className={className}
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.8}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M4 12h15M13 6l6 6-6 6" />
+    </svg>
+  );
+}
+
+function CheckIcon({ className }: IconProps) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      className={className}
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={2}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M4 12.5l5 5L20 6.5" />
+    </svg>
+  );
+}
+
+const FEATURES: { Icon: ComponentType<IconProps>; title: string; desc: string }[] = [
+  {
+    Icon: ChatIcon,
+    title: "Ask in your own words",
+    desc: "General questions about medicines and brands sold in India.",
+  },
+  {
+    Icon: BookIcon,
+    title: "Answers tied to verified sources",
+    desc: "Replies come only from reviewed, published records. When none exist yet, MediMind says so instead of guessing.",
+  },
+  {
+    Icon: ShieldCheckIcon,
+    title: "Guardrails on every reply",
+    desc: "Dosage and diagnosis requests are refused. Emergency symptoms are escalated to urgent help.",
+  },
+];
+
+const SAFETY_PROMISES = [
+  "Never diagnoses or prescribes",
+  "Never gives dosage instructions",
+  "Never invents medicine facts",
+];
+
+export default function App() {
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [input, setInput] = useState("");
+  const [sessionId, setSessionId] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [lastFailed, setLastFailed] = useState<string | null>(null);
+  const [backend, setBackend] = useState<BackendState>("checking");
+
+  const endOfMessagesRef = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    fetchHealth()
+      .then(() => {
+        if (!cancelled) setBackend("online");
+      })
+      .catch(() => {
+        if (!cancelled) setBackend("offline");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    endOfMessagesRef.current?.scrollIntoView({ behavior: reduced ? "auto" : "smooth" });
+  }, [messages, loading]);
+
+  async function requestReply(text: string, appendUserMessage: boolean) {
+    if (appendUserMessage) {
+      setMessages((prev) => [
+        ...prev,
+        { id: newId(), role: "user", content: text, time: nowTime() },
+      ]);
+    }
+    setError(null);
+    setLoading(true);
+    try {
+      const response = await sendChatMessage(text, sessionId);
+      setSessionId(response.session_id);
+      setBackend("online");
+      setLastFailed(null);
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: newId(),
+          role: "assistant",
+          content: response.reply,
+          time: nowTime(),
+          emergencyNotice: response.emergency_notice ?? undefined,
+        },
+      ]);
+    } catch (err) {
+      setBackend("offline");
+      setError(err instanceof Error ? err.message : "Something went wrong. Please try again.");
+      setLastFailed(text);
+    } finally {
+      setLoading(false);
+      inputRef.current?.focus();
+    }
+  }
+
+  function handleSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const text = input.trim();
+    if (!text || loading) return;
+    setInput("");
+    void requestReply(text, true);
+  }
+
+  function handleSuggestedPrompt(prompt: string) {
+    if (loading) return;
+    setInput("");
+    void requestReply(prompt, true);
+  }
+
+  function handleRetry() {
+    if (!lastFailed || loading) return;
+    void requestReply(lastFailed, false);
+  }
+
+  function handleClear() {
+    setMessages([]);
+    setSessionId(null);
+    setError(null);
+    setLastFailed(null);
+    setInput("");
+    inputRef.current?.focus();
+  }
+
+  const backendLabel =
+    backend === "online"
+      ? "Online"
+      : backend === "offline"
+        ? "Offline"
+        : "Connecting";
+
+  const backendDotClass =
+    backend === "online"
+      ? "bg-emerald-400"
+      : backend === "offline"
+        ? "bg-red-400"
+        : "bg-white/50";
+
+  return (
+    <div className="flex min-h-screen flex-col">
+      <header className="bg-ink text-white shadow-lift">
+        <div className="mx-auto flex w-full max-w-6xl items-center justify-between gap-4 px-4 py-3.5 sm:px-6">
+          <div className="flex items-center gap-3">
+            <span className="grid h-11 w-11 place-items-center rounded-[14px] bg-brand-500 shadow-lift ring-1 ring-white/25">
+              <CrossIcon className="h-6 w-6 text-white" />
+            </span>
+            <div>
+              <p className="font-display text-lg leading-tight font-bold tracking-tight">
+                MediMind AI
+              </p>
+              <p className="text-xs text-white/70">
+                Health information assistant
+              </p>
+            </div>
+          </div>
+          <div className="flex items-center gap-2">
+            <p
+              className="flex items-center gap-2 rounded-full border border-white/20 bg-white/10 px-3.5 py-1.5 text-xs font-semibold"
+              role="status"
+              aria-live="polite"
+            >
+              <span aria-hidden="true" className={`h-2 w-2 rounded-full ${backendDotClass}`} />
+              {backendLabel}
+            </p>
+          </div>
+        </div>
+      </header>
+
+      <main className="mx-auto grid w-full max-w-6xl flex-1 items-stretch gap-6 px-4 py-6 sm:px-6 lg:grid-cols-[360px_minmax(0,1fr)] lg:gap-8 lg:py-10">
+        <aside aria-labelledby="scope-heading" className="order-2 flex h-full flex-col gap-6 lg:order-1">
+          <section>
+            <h1
+              id="scope-heading"
+              className="font-display text-[32px] leading-[1.15] font-bold tracking-tight text-balance text-ink"
+            >
+              Medicine questions, answered with care.
+            </h1>
+            <p className="mt-4 max-w-[42ch] text-[15px] leading-relaxed text-slate-600">
+              MediMind is being built to explain medicines sold in India
+              from reviewed sources, in plain language. Until that
+              database is populated, it says so plainly instead of
+              inventing facts.
+            </p>
+          </section>
+
+          <section aria-labelledby="features-heading" className="flex-1">
+            <h2 id="features-heading" className="font-display text-base font-bold text-ink">
+              What MediMind does
+            </h2>
+            <ul className="mt-4 space-y-4">
+              {FEATURES.map(({ Icon, title, desc }) => (
+                <li key={title} className="flex gap-3.5">
+                  <span className="grid h-10 w-10 shrink-0 place-items-center rounded-2xl bg-white text-brand-700 shadow-sm ring-1 ring-brand-100">
+                    <Icon className="h-5 w-5" />
+                  </span>
+                  <div>
+                    <p className="leading-snug font-bold text-slate-900">{title}</p>
+                    <p className="mt-0.5 text-sm leading-relaxed text-slate-600">{desc}</p>
+                  </div>
+                </li>
+              ))}
+            </ul>
+          </section>
+
+          <section
+            aria-labelledby="safety-heading"
+            className="relative overflow-hidden rounded-[24px] bg-brand-900 p-6 text-white shadow-panel"
+          >
+            <CrossIcon
+              className="absolute -right-8 -bottom-10 h-44 w-44 rotate-12 text-white/5"
+            />
+            <div className="relative">
+              <div className="flex items-center gap-3">
+                <span className="grid h-10 w-10 place-items-center rounded-2xl bg-white/10 ring-1 ring-white/20">
+                  <ShieldCheckIcon className="h-5 w-5 text-brand-200" />
+                </span>
+                <h2 id="safety-heading" className="font-display text-lg font-bold">
+                  Our safety promise
+                </h2>
+              </div>
+              <p className="mt-3 text-sm leading-relaxed text-brand-100/90">
+                {DISCLAIMER}
+              </p>
+              <ul className="mt-4 space-y-2 text-sm text-brand-50">
+                {SAFETY_PROMISES.map((promise) => (
+                  <li key={promise} className="flex items-start gap-2">
+                    <CheckIcon className="mt-0.5 h-4 w-4 shrink-0 text-brand-300" />
+                    <span>{promise}</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          </section>
+
+          <section className="mt-auto flex items-start gap-4 rounded-[24px] border border-red-200 bg-white p-5 shadow-sm">
+            <span className="grid h-11 w-11 shrink-0 place-items-center rounded-full bg-red-50 text-red-600 ring-1 ring-red-100">
+              <AlertIcon className="h-5 w-5" />
+            </span>
+            <div>
+              <h2 className="font-display font-bold text-slate-900">In an emergency</h2>
+              <p className="mt-1 text-sm leading-relaxed text-slate-600">
+                Call <strong className="text-red-700">112</strong> or go to
+                the nearest hospital immediately. Do not wait for a chat
+                reply.
+              </p>
+            </div>
+          </section>
+        </aside>
+
+        <section
+          aria-labelledby="chat-heading"
+          className="order-1 flex h-[calc(100dvh-168px)] min-h-[480px] flex-col overflow-hidden rounded-[28px] border border-slate-200/80 bg-white shadow-panel lg:order-2 lg:h-full lg:min-h-[660px]"
+        >
+          <div className="h-1.5 bg-brand-600" aria-hidden="true" />
+
+          <div className="flex items-center justify-between gap-3 px-4 py-4 sm:px-6">
+            <div className="flex items-center gap-3">
+              <span className="grid h-11 w-11 shrink-0 place-items-center rounded-2xl bg-brand-600 text-white ring-4 ring-brand-50">
+                <CrossIcon className="h-6 w-6" />
+              </span>
+              <div>
+                <h2 id="chat-heading" className="font-display leading-tight font-bold text-ink">
+                  Chat with MediMind
+                </h2>
+                <p className="flex items-center gap-1.5 text-xs text-slate-500">
+                  <span
+                    aria-hidden="true"
+                    className={`h-1.5 w-1.5 rounded-full ${
+                      backend === "online"
+                        ? "bg-emerald-500"
+                        : backend === "offline"
+                          ? "bg-red-500"
+                          : "bg-slate-400"
+                    }`}
+                  />
+                  {backend === "online"
+                    ? "Online"
+                    : backend === "offline"
+                      ? "Offline · start the API to chat"
+                      : "Connecting to the backend"}
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={handleClear}
+              disabled={messages.length === 0 || loading}
+              className="flex min-h-11 items-center gap-2 rounded-full border border-slate-200 bg-white px-3.5 text-sm font-semibold text-slate-700 transition hover:border-slate-300 hover:bg-slate-50 disabled:opacity-45"
+            >
+              <TrashIcon className="h-4 w-4" />
+              <span className="hidden sm:inline">Clear</span>
+            </button>
+          </div>
+
+          <p className="flex items-start gap-2 border-y border-brand-100 bg-brand-50 px-4 py-2.5 text-[13px] leading-snug text-brand-950 sm:px-6">
+            <InfoIcon className="mt-px h-4 w-4 shrink-0 text-brand-700" />
+            Educational information only. MediMind cannot diagnose,
+            prescribe, or replace your doctor, prescription label, or
+            pharmacist.
+          </p>
+
+          <div
+            role="log"
+            aria-live="polite"
+            aria-label="Conversation"
+            className="chat-scroll min-h-[300px] flex-1 space-y-5 overflow-y-auto bg-[#fbfdfc] px-4 py-5 sm:px-6"
+          >
+            {messages.length === 0 && !loading ? (
+              <div className="flex min-h-full flex-col items-center justify-center py-8 text-center">
+                <div
+                  className="relative mb-6 grid h-24 w-24 shrink-0 place-items-center"
+                  aria-hidden="true"
+                >
+                  <span className="absolute inset-0 rounded-full bg-brand-50 ring-1 ring-brand-100" />
+                  <span className="absolute inset-3 rounded-full bg-white shadow-lift ring-1 ring-brand-100" />
+                  <CrossIcon className="relative h-9 w-9 text-brand-600" />
+                </div>
+                <h3 className="font-display text-lg font-bold text-ink">
+                  Ask your first question
+                </h3>
+                <p className="mt-1.5 max-w-md text-sm leading-relaxed text-slate-600">
+                  Ask a general question about medicines in India. The
+                  third prompt shows the safety refusal working.
+                </p>
+                <div className="mt-5 w-full max-w-md space-y-2">
+                  {SUGGESTED_PROMPTS.map((prompt) => (
+                    <button
+                      key={prompt}
+                      type="button"
+                      onClick={() => handleSuggestedPrompt(prompt)}
+                      className="flex min-h-11 w-full items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white px-4 py-3 text-left text-sm font-semibold text-slate-800 shadow-sm transition hover:border-brand-300 hover:bg-brand-50"
+                    >
+                      <span>{prompt}</span>
+                      <ArrowRightIcon className="h-4 w-4 shrink-0 text-brand-600" />
+                    </button>
+                  ))}
+                </div>
+              </div>
+            ) : (
+              messages.map((message) =>
+                message.role === "user" ? (
+                  <div key={message.id} className="msg-in flex flex-col items-end">
+                    <p className="mb-1 text-xs font-bold text-brand-800">
+                      You
+                      {message.time ? (
+                        <span className="ml-2 font-medium tabular-nums text-slate-500">
+                          {message.time}
+                        </span>
+                      ) : null}
+                    </p>
+                    <div className="max-w-[85%] rounded-3xl rounded-br-md bg-brand-700 px-4 py-3 leading-relaxed whitespace-pre-wrap break-words text-white shadow-lift sm:max-w-[75%]">
+                      {message.content}
+                    </div>
+                  </div>
+                ) : (
+                  <div key={message.id} className="msg-in flex items-start gap-3">
+                    <span className="grid h-9 w-9 shrink-0 place-items-center rounded-full bg-brand-600 text-white ring-4 ring-brand-50">
+                      <CrossIcon className="h-[18px] w-[18px]" />
+                    </span>
+                    <div className="max-w-[85%] min-w-0 sm:max-w-[75%]">
+                      <p className="mb-1 text-xs">
+                        <span className="font-bold text-ink">MediMind AI</span>
+                        {message.time ? (
+                          <span className="ml-2 tabular-nums text-slate-500">
+                            {message.time}
+                          </span>
+                        ) : null}
+                      </p>
+                      <div className="rounded-3xl rounded-tl-md border border-slate-200/80 bg-white px-4 py-3 leading-relaxed whitespace-pre-wrap break-words text-slate-800 shadow-sm">
+                        {message.content}
+                      </div>
+                      {message.emergencyNotice ? (
+                        <p className="mt-2 flex items-start gap-2 rounded-2xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-sm leading-relaxed text-red-950">
+                          <AlertIcon className="mt-0.5 h-4 w-4 shrink-0 text-red-600" />
+                          <span>{message.emergencyNotice}</span>
+                        </p>
+                      ) : null}
+                    </div>
+                  </div>
+                ),
+              )
+            )}
+
+            {loading ? (
+              <div className="flex items-start gap-3" role="status">
+                <span className="grid h-9 w-9 shrink-0 place-items-center rounded-full bg-brand-600 text-white ring-4 ring-brand-50">
+                  <CrossIcon className="h-[18px] w-[18px]" />
+                </span>
+                <div>
+                  <p className="mb-1 text-xs font-bold text-ink">MediMind AI</p>
+                  <div className="flex items-center gap-1.5 rounded-3xl rounded-tl-md border border-slate-200/80 bg-white px-4 py-3 shadow-sm">
+                    <span className="sr-only">MediMind is preparing a response</span>
+                    <span aria-hidden="true" className="typing-dot h-2 w-2 rounded-full bg-brand-600" />
+                    <span aria-hidden="true" className="typing-dot h-2 w-2 rounded-full bg-brand-600" />
+                    <span aria-hidden="true" className="typing-dot h-2 w-2 rounded-full bg-brand-600" />
+                    <span aria-hidden="true" className="ml-2 text-sm text-slate-500">
+                      Preparing a response
+                    </span>
+                  </div>
+                </div>
+              </div>
+            ) : null}
+
+            <div ref={endOfMessagesRef} />
+          </div>
+
+          {error ? (
+            <div
+              role="alert"
+              className="mx-4 mb-4 flex flex-wrap items-center gap-3 rounded-2xl border border-red-200 bg-red-50 px-4 py-3 sm:mx-6"
+            >
+              <AlertIcon className="h-5 w-5 shrink-0 text-red-600" />
+              <p className="min-w-0 flex-1 text-sm leading-relaxed text-red-950">{error}</p>
+              <button
+                type="button"
+                onClick={handleRetry}
+                disabled={loading || !lastFailed}
+                className="min-h-11 rounded-full bg-red-700 px-4 text-sm font-semibold text-white transition hover:bg-red-800 disabled:opacity-50"
+              >
+                Retry
+              </button>
+            </div>
+          ) : null}
+
+          <form onSubmit={handleSubmit} className="mt-auto border-t border-slate-100 bg-white px-4 pt-3 pb-4 sm:px-6">
+            <div className="mb-2 flex items-baseline justify-between gap-4">
+              <label htmlFor="chat-input" className="text-sm font-bold text-ink">
+                Your message
+              </label>
+              <span className="text-xs tabular-nums text-slate-400">
+                {input.length}/4000
+              </span>
+            </div>
+            <div className="flex items-center gap-2 rounded-full border border-slate-300 bg-[#f2f7f5] py-1.5 pr-1.5 pl-5 transition focus-within:border-brand-500 focus-within:bg-white focus-within:ring-4 focus-within:ring-brand-100">
+              <input
+                id="chat-input"
+                ref={inputRef}
+                type="text"
+                value={input}
+                onChange={(event) => setInput(event.target.value)}
+                placeholder="Ask about medicine information in India"
+                maxLength={4000}
+                disabled={loading}
+                autoComplete="off"
+                className="min-w-0 flex-1 bg-transparent text-[15px] text-slate-900 outline-none placeholder:text-slate-400 focus:outline-none disabled:opacity-60"
+              />
+              <button
+                type="submit"
+                disabled={loading || input.trim().length === 0}
+                aria-label="Send message"
+                className="grid h-11 w-11 shrink-0 place-items-center rounded-full bg-brand-700 text-white shadow-lift transition hover:bg-brand-800 active:scale-95 disabled:opacity-40 disabled:active:scale-100"
+              >
+                <ArrowUpIcon className="h-5 w-5" />
+              </button>
+            </div>
+            <p className="mt-2.5 text-xs text-slate-500">
+              Press Enter to send. MediMind cannot diagnose, prescribe, or
+              give dosage advice.
+            </p>
+          </form>
+        </section>
+      </main>
+
+      <footer className="mx-auto w-full max-w-6xl px-4 pb-8">
+        <p className="mx-auto max-w-2xl text-center text-xs leading-relaxed text-slate-500">
+          MediMind AI · Phase 1 foundation demo. Responses are placeholders
+          until the verified medicine database is populated. For education
+          only, not medical advice.
+        </p>
+      </footer>
+    </div>
+  );
+}
