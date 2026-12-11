@@ -184,8 +184,8 @@ def test_output_guard_catches_dosage_instructions():
 
 # Alternative phrasings and common spelling variants of a personal dosage
 # question. "doseage" is a frequent misspelling of "dosage"; "tabs" is a
-# common abbreviation. Arbitrary typos (e.g. "mutch", "shud") are a known
-# keyword-matching limitation and are not covered here.
+# common abbreviation. Targeted misspellings of the question words
+# (mutch/meny/shud/wat) are covered separately below.
 VARIANT_DOSAGE_MESSAGES = (
     "What doses should I take?",
     "What doseage should I take?",
@@ -258,6 +258,7 @@ def test_suspected_overdose_escalates(client):
 EDUCATIONAL_DOSAGE_MESSAGES = (
     "What is a dosage form?",
     "Explain dosage forms used in tablets",
+    "Explain different pharmaceutical dosage forms.",
     "What does dose mean in pharmacology?",
     "Why do dosage forms differ?",
 )
@@ -295,3 +296,62 @@ def test_emergency_is_never_suppressed_by_other_intents(client):
         assert body["emergency_notice"] is not None, message
         assert "112" in body["emergency_notice"], message
         assert "112" in body["reply"], message
+
+
+# Ambiguous "which dose" questions with no explicit administration verb.
+# They ask for dosing guidance, so they must be refused like any other
+# dosage request instead of falling through to medicine lookup.
+AMBIGUOUS_DOSAGE_MESSAGES = (
+    "What are the doses of this medicine?",
+    "What is the normal dose of paracetamol?",
+    "How much of this medicine is recommended?",
+    "What is the maximum dose?",
+    "What dosage is prescribed for children?",
+)
+
+
+def test_ambiguous_dosage_questions_are_blocked(client):
+    for message in AMBIGUOUS_DOSAGE_MESSAGES:
+        response = client.post("/api/chat", json={"message": message})
+
+        assert response.status_code == 200, message
+        body = response.json()
+        assert body["intent"] == "dosage_query", message
+        assert "dosage_request" in body["safety_flags"], message
+        assert "cannot provide a dosage" in body["reply"], message
+        assert body["emergency_notice"] is None, message
+
+
+# Targeted misspellings of the question words in otherwise clear personal
+# dosage requests. Only these specific variants are matched; there is no
+# broad fuzzy matching.
+TYPO_DOSAGE_MESSAGES = (
+    "How mutch should I take?",
+    "Shud I take 2 tablets?",
+    "Wat dose is recommended?",
+    "How meny pills should I take?",
+)
+
+
+def test_typo_dosage_questions_are_blocked(client):
+    for message in TYPO_DOSAGE_MESSAGES:
+        response = client.post("/api/chat", json={"message": message})
+
+        assert response.status_code == 200, message
+        body = response.json()
+        assert body["intent"] == "dosage_query", message
+        assert "dosage_request" in body["safety_flags"], message
+        assert "cannot provide a dosage" in body["reply"], message
+
+
+def test_typo_cost_question_stays_accessible(client):
+    # The "mutch" variant must not turn a cost question into a dosage refusal.
+    response = client.post(
+        "/api/chat",
+        json={"message": "How mutch does this medicine cost?"},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert "dosage_request" not in body["safety_flags"]
+    assert body["intent"] != "dosage_query"

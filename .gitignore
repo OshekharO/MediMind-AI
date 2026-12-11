@@ -18,6 +18,8 @@ dist/
 dist-ssr/
 *.log
 npm-debug.log*
+test-results/
+playwright-report/
 
 # Editors / OS
 .vscode/

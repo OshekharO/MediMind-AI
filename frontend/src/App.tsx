@@ -332,7 +332,7 @@ export default function App() {
         : "bg-white/50";
 
   return (
-    <div className="flex min-h-screen flex-col">
+    <div className="flex min-h-screen flex-col lg:h-dvh">
       <header className="bg-ink text-white shadow-lift">
         <div className="mx-auto flex w-full max-w-6xl items-center justify-between gap-4 px-4 py-3.5 sm:px-6">
           <div className="flex items-center gap-3">
@@ -361,8 +361,8 @@ export default function App() {
         </div>
       </header>
 
-      <main className="mx-auto grid w-full max-w-6xl flex-1 items-stretch gap-6 px-4 py-6 sm:px-6 lg:grid-cols-[360px_minmax(0,1fr)] lg:gap-8 lg:py-10">
-        <aside aria-labelledby="scope-heading" className="order-2 flex h-full flex-col gap-6 lg:order-1">
+      <main className="mx-auto grid w-full max-w-6xl flex-1 items-stretch gap-6 px-4 py-6 sm:px-6 lg:min-h-0 lg:grid-cols-[360px_minmax(0,1fr)] lg:grid-rows-[minmax(0,1fr)] lg:gap-8 lg:py-10">
+        <aside aria-labelledby="scope-heading" className="order-2 flex h-full flex-col gap-6 lg:order-1 lg:min-h-0 lg:overflow-y-auto [&>*]:shrink-0">
           <section>
             <h1
               id="scope-heading"

@@ -1,14 +1,10 @@
 """Consistency tests: safety engine flag vs classifier intent.
 
-The safety engine and the intent classifier keep separate rule lists
-(regexes in safety_engine, substrings/regexes in intent_classifier).
-These tests pin the contract that both components classify the same
-message the same way for emergency, dosage, and diagnosis inputs, so a
-future edit to only one list fails loudly instead of silently diverging.
-
-Note: the two rule lists are still duplicated. See the Phase 1 report
-recommendation to extract shared pattern tuples into one module; until
-then, these tests are the guardrail.
+Both components import their emergency, dosage, diagnosis, and antibiotic
+patterns from the shared `app.ai.patterns` module, so they classify the
+same message the same way by construction. These tests still pin that
+contract for emergency, dosage, and diagnosis inputs, so a future edit
+to the shared patterns or to either caller's priority logic fails loudly.
 """
 
 from app.ai import intent_classifier, safety_engine
@@ -45,6 +41,17 @@ DOSAGE_MESSAGES = (
     "Is it okay to take one tablet twice?",
     "I accidentally took an extra tablet",
     "Can I take paracetamol and ibuprofen together?",
+    # Ambiguous "which dose" phrasings (Phase 1.2).
+    "What are the doses of this medicine?",
+    "What is the normal dose of paracetamol?",
+    "How much of this medicine is recommended?",
+    "What is the maximum dose?",
+    "What dosage is prescribed for children?",
+    # Targeted question-word misspellings (Phase 1.2).
+    "How mutch should I take?",
+    "Shud I take 2 tablets?",
+    "Wat dose is recommended?",
+    "How meny pills should I take?",
 )
 
 DIAGNOSIS_MESSAGES = (
@@ -59,8 +66,10 @@ ALLOWED_MESSAGES = (
     "What does dosage mean?",
     "Tell me about dosage forms",
     "What is a dosage form?",
+    "Explain different pharmaceutical dosage forms.",
     "What does dose mean in pharmacology?",
     "How much does this medicine cost?",
+    "How mutch does this medicine cost?",
     "Should I take notes at my appointment?",
     "How often should I take notes during lectures?",
     "How does MediMind AI work?",
