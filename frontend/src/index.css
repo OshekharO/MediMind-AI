@@ -1,0 +1,142 @@
+@import "@fontsource-variable/manrope";
+@import "@fontsource-variable/sora";
+@import "tailwindcss";
+
+/*
+ * MediMind AI design tokens.
+ * - Colour strategy: restrained Operate palette. Neutrals are tinted
+ *   from the teal world (mist ground, petrol ink) with one committed
+ *   teal accent; the deep petrol header owns a whole region so the
+ *   brand reads before any content does. No gradients or glass.
+ * - Type: Sora (display) + Manrope (body), self-hosted variable fonts.
+ *   Geometric, warm, and legible on low-end phones; a pairing with a
+ *   point of view instead of the platform default sans.
+ * - Shape: rounded-3xl panels, pill composer. Circles and pills mean
+ *   "conversation"; rectangles mean "information". One language.
+ * - Depth: offset, soft-blur shadows only on the chat panel and the
+ *   empty-state emblem, the two surfaces that must lift.
+ */
+@theme {
+  --font-sans: "Manrope Variable", ui-sans-serif, system-ui, -apple-system,
+    "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-display: "Sora Variable", "Manrope Variable", ui-sans-serif,
+    system-ui, sans-serif;
+
+  --color-ink: #0b2b36;
+  --color-mist: #e9f1ee;
+
+  --color-brand-50: #eefaf6;
+  --color-brand-100: #d6f2e9;
+  --color-brand-200: #aee3d3;
+  --color-brand-300: #7cc9b4;
+  --color-brand-400: #45a98f;
+  --color-brand-500: #238a72;
+  --color-brand-600: #0f7a66;
+  --color-brand-700: #0c6354;
+  --color-brand-800: #0a4f45;
+  --color-brand-900: #083f38;
+  --color-brand-950: #042a26;
+
+  --shadow-panel:
+    0 24px 60px -24px rgb(6 40 45 / 0.25), 0 6px 20px -10px rgb(6 40 45 / 0.12);
+  --shadow-lift: 0 10px 30px -12px rgb(6 40 45 / 0.18);
+}
+
+@layer base {
+  body {
+    @apply bg-mist font-sans text-slate-800 antialiased;
+    caret-color: #0c6354;
+  }
+
+  ::selection {
+    background: #aee3d3;
+    color: #042a26;
+  }
+
+  button:not(:disabled),
+  a[href],
+  summary,
+  label[for] {
+    cursor: pointer;
+  }
+
+  button:disabled {
+    cursor: not-allowed;
+  }
+
+  :focus-visible {
+    outline: 2px solid #0f7a66;
+    outline-offset: 2px;
+  }
+}
+
+/* Themed scrollbar for the conversation log (browser chrome, designed). */
+.chat-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: #b7cdc6 transparent;
+}
+
+.chat-scroll::-webkit-scrollbar {
+  width: 6px;
+}
+
+.chat-scroll::-webkit-scrollbar-thumb {
+  background: #b7cdc6;
+  border-radius: 999px;
+}
+
+.chat-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+/* The one authored motion moment: messages arrive once, then rest. */
+@keyframes msg-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.msg-in {
+  animation: msg-in 0.32s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes typing-rise {
+  0%,
+  60%,
+  100% {
+    transform: translateY(0);
+    opacity: 0.4;
+  }
+  30% {
+    transform: translateY(-4px);
+    opacity: 1;
+  }
+}
+
+.typing-dot {
+  animation: typing-rise 1.2s ease-in-out infinite;
+}
+
+.typing-dot:nth-child(2) {
+  animation-delay: 0.15s;
+}
+
+.typing-dot:nth-child(3) {
+  animation-delay: 0.3s;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
