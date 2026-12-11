@@ -12,7 +12,11 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
-        env_file=".env",
+        # Accept .env at the repository root (documented) or in backend/
+        # (where uvicorn --app-dir backend operators often put it),
+        # depending on the working directory the server starts from.
+        # Real environment variables always take precedence over files.
+        env_file=(".env", "backend/.env", "../.env"),
         env_file_encoding="utf-8",
         extra="ignore",
     )
