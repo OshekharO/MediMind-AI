@@ -1,0 +1,409 @@
+"""Phase 2.4 migration rehearsal against disposable PostgreSQL 16.
+
+Operator runbook (see docs/medicine-database.md §12):
+  docker run -d --name medimind-rehearsal \
+    -e POSTGRES_PASSWORD=rehearsal-local-only \
+    -p 127.0.0.1:55432:5432 postgres:16-alpine
+  python scripts/rehearse_postgres.py
+
+Set MEDIMIND_REHEARSAL_DATABASE_URL for a different disposable target.
+NEVER point this at production: it applies migrations in order (with
+Supabase-environment stubs that Supabase itself provides:
+anon/authenticated/service_role roles, pg_trgm, auth.users/auth.uid()),
+captures the actual schema, probes constraints, RLS by role, and runs
+the synthetic end-to-end review flow at SQL level. Prints RESULT lines;
+exits non-zero if any expectation fails.
+"""
+
+import os
+import sys
+from pathlib import Path
+
+import psycopg
+
+ROOT = Path(__file__).resolve().parents[1]
+MIGRATIONS = [
+    "20261211170000_phase1_schema.sql",
+    "20261211170100_seed_safety_rules.sql",
+    "20261212120000_phase2_medicine_schema.sql",
+    "20261212130000_phase22_jurisdiction.sql",
+    "20261212140000_phase22_provenance.sql",
+    "20261212150000_phase23_review_workflow.sql",
+]
+DSN = os.environ.get(
+    "MEDIMIND_REHEARSAL_DATABASE_URL",
+    "postgresql://postgres:rehearsal-local-only@127.0.0.1:55432/postgres",
+)
+
+results = []
+
+
+def check(name, ok, detail=""):
+    results.append((name, ok))
+    print(f"RESULT {name}: {'PASS' if ok else 'FAIL'} {detail}")
+
+
+def expect_error(cur, name, sql, params=None):
+    cur.execute("begin")
+    cur.execute("savepoint probe_sp")
+    try:
+        cur.execute(sql, params or ())
+    except Exception as exc:
+        cur.execute("rollback to savepoint probe_sp")
+        cur.execute("rollback")
+        check(name, True, f"({type(exc).__name__})")
+        return
+    cur.execute("rollback")
+    check(name, False, "(statement unexpectedly succeeded)")
+
+
+def main():
+    conn = psycopg.connect(DSN, autocommit=True)
+    cur = conn.cursor()
+
+    # --- Supabase environment stubs (provided by Supabase itself in prod) ---
+    cur.execute("create role anon nologin")
+    cur.execute("create role authenticated nologin")
+    cur.execute("create role service_role nologin bypassrls")
+    cur.execute("create extension if not exists pg_trgm")
+    cur.execute("create schema if not exists auth")
+    cur.execute("create table if not exists auth.users (id uuid primary key)")
+    cur.execute(
+        "create or replace function auth.uid() returns uuid language sql immutable as $$ select null::uuid $$"
+    )
+    check("supabase-stubs", True)
+
+    # --- apply migrations in documented order ---
+    for filename in MIGRATIONS:
+        sql = (ROOT / "supabase" / "migrations" / filename).read_text(encoding="utf-8")
+        try:
+            cur.execute(sql)
+            check(f"apply-{filename}", True)
+        except Exception as exc:
+            check(f"apply-{filename}", False, f"({type(exc).__name__}: {exc})")
+            print("ABORTING rehearsal: migration failed")
+            return 1
+
+    # --- actual schema capture vs intended architecture ---
+    cur.execute(
+        "select table_name from information_schema.tables where table_schema='public' order by 1"
+    )
+    tables = [r[0] for r in cur.fetchall()]
+    expected_tables = {
+        "medicines", "ingredients", "medicine_ingredients", "medicine_brands",
+        "medicine_sources", "medicine_claims", "ingestion_runs",
+        "medicine_audit_log", "safety_rules", "chat_sessions", "chat_messages",
+    }
+    check("schema-tables", expected_tables <= set(tables), f"({sorted(set(tables))})")
+
+    def columns(table):
+        cur.execute(
+            "select column_name, is_nullable, column_default from information_schema.columns "
+            "where table_schema='public' and table_name=%s order by ordinal_position",
+            (table,),
+        )
+        return {r[0]: r for r in cur.fetchall()}
+
+    med_cols = columns("medicines")
+    check(
+        "schema-medicines-columns",
+        {"country_code", "verification_status", "verified_by", "data_version"} <= set(med_cols),
+    )
+    claim_cols = columns("medicine_claims")
+    check(
+        "schema-claims-columns",
+        {"jurisdiction", "reviewer", "reviewed_at", "review_notes",
+         "supersedes_claim_id", "superseded_by_claim_id", "data_version"} <= set(claim_cols),
+        f"(nullable reviewer={claim_cols['reviewer'][1]})",
+    )
+    source_cols = columns("medicine_sources")
+    check(
+        "schema-sources-columns",
+        {"jurisdiction", "source_hash", "effective_at", "submitted_by",
+         "licence_status", "verification_status", "review_notes"} <= set(source_cols),
+    )
+
+    cur.execute("select indexname, indexdef from pg_indexes where schemaname='public'")
+    indexes = dict(cur.fetchall())
+    ident = indexes.get("medicines_identity_unique", "")
+    check(
+        "schema-identity-index",
+        "country_code" in ident and "normalized_name" in ident,
+        f"({ident})",
+    )
+
+    cur.execute(
+        "select conname from pg_constraint where connamespace='public'::regnamespace order by 1"
+    )
+    constraints = {r[0] for r in cur.fetchall()}
+    needed = {
+        "medicines_published_requires_verified",
+        "medicine_claims_verified_requires_review",
+        "medicine_claims_verified_requires_flag",
+        "medicine_claims_verification_status_check",
+        "medicine_sources_verified_requires_status",
+        "medicine_sources_licence_status_check",
+        "medicine_claims_jurisdiction_check",
+        "medicine_sources_source_hash_check",
+    }
+    check("schema-constraints", needed <= constraints, f"(missing={sorted(needed - constraints)})")
+
+    cur.execute(
+        "select relname, relrowsecurity from pg_class where relnamespace='public'::regnamespace and relkind='r'"
+    )
+    rls = dict(cur.fetchall())
+    check(
+        "schema-rls-enabled",
+        all(rls.get(t) for t in ("medicines", "medicine_claims", "ingestion_runs", "medicine_audit_log", "medicine_sources")),
+        f"({rls})",
+    )
+
+    cur.execute("select policyname, tablename from pg_policies where schemaname='public' order by 2,1")
+    policies = cur.fetchall()
+    check("schema-policies", len(policies) >= 11, f"(count={len(policies)}: {policies})")
+
+    cur.execute("select count(*) from public.safety_rules")
+    check("seed-safety-rules", cur.fetchone()[0] == 4)
+
+    # --- synthetic fixtures (explicitly fictional, never medical facts) ---
+    cur.execute(
+        """
+        insert into public.medicines (generic_name, normalized_name, strength_text,
+          strength_normalized, dosage_form, dosage_form_normalized, route_of_admin,
+          route_normalized, country_code, manufacturer)
+        values ('RehearsalTablet', 'rehearsaltablet', '5 %', '5 %', 'tablet', 'tablet',
+          'oral', 'oral', 'IN', 'Example Laboratories')
+        returning id
+        """
+    )
+    med_id = cur.fetchone()[0]
+    cur.execute(
+        """
+        insert into public.medicines (generic_name, normalized_name, country_code,
+          verification_status, verified_by, verified_at, is_published)
+        values ('PreexistingTablet', 'preexistingtablet', 'IN', 'verified', 'Reviewer', now(), true)
+        returning id
+        """
+    )
+    pre_id = cur.fetchone()[0]
+    cur.execute(
+        """
+        insert into public.medicine_sources (medicine_id, title, url, source_type,
+          publisher, reference_identifier, data_version, jurisdiction, submitted_by)
+        values (%s, 'Rehearsal Source Document', 'https://example.invalid/rehearsal',
+          'regulator', 'CDSCO', 'REH-1', 1, 'IN', 'Operator')
+        returning id
+        """,
+        (med_id,),
+    )
+    source_id = cur.fetchone()[0]
+    cur.execute(
+        """
+        insert into public.medicine_sources (medicine_id, title, url, source_type,
+          is_verified, verified_at, reviewer, verification_status, jurisdiction)
+        values (%s, 'Preexisting Source', 'https://example.invalid/pre',
+          'regulator', true, now(), 'Reviewer', 'verified', 'IN')
+        returning id
+        """,
+        (pre_id,),
+    )
+    pre_source_id = cur.fetchone()[0]
+    cur.execute(
+        """
+        insert into public.ingestion_runs (source_name, status, operator)
+        values ('Rehearsal ingest', 'completed', 'Operator') returning id
+        """
+    )
+    run_id = cur.fetchone()[0]
+    cur.execute(
+        "insert into public.medicine_audit_log (medicine_id, ingestion_run_id, action, actor, details) "
+        "values (%s, %s, 'staged', 'Operator', '{\"source_count\":1}'::jsonb)",
+        (med_id, run_id),
+    )
+    claim_ids = []
+    for claim_type, text in (("indication", "Rehearsal indication statement."), ("warning", "Rehearsal precaution statement.")):
+        cur.execute(
+            """
+            insert into public.medicine_claims (medicine_id, source_id, claim_type, claim_text, jurisdiction)
+            values (%s, %s, %s, %s, 'IN') returning id
+            """,
+            (med_id, source_id, claim_type, text),
+        )
+        claim_ids.append(cur.fetchone()[0])
+    cur.execute(
+        """
+        insert into public.medicine_claims (medicine_id, source_id, claim_type, claim_text,
+          jurisdiction, is_verified, verification_status, reviewer, reviewed_at)
+        values (%s, %s, 'indication', 'Preexisting rehearsal claim.', 'IN', true, 'verified', 'Reviewer', now())
+        """,
+        (pre_id, pre_source_id),
+    )
+    check("fixtures-staged", True)
+
+    # --- constraint probes (each in its own rolled-back transaction) ---
+    probes = [
+        ("fk-claim-source",
+         "insert into public.medicine_claims (medicine_id, source_id, claim_type, claim_text) "
+         "values (%s, '00000000-0000-0000-0000-000000000000', 'storage', 'x')", (med_id,)),
+        ("check-no-dosage-claim-type",
+         "insert into public.medicine_claims (medicine_id, source_id, claim_type, claim_text) "
+         "values (%s, %s, 'dosage', 'x')", (med_id, source_id)),
+        ("unique-identity-same-country",
+         "insert into public.medicines (generic_name, normalized_name, strength_normalized, "
+         "dosage_form_normalized, route_normalized, country_code) "
+         "values ('RehearsalTablet', 'rehearsaltablet', '5 %', 'tablet', 'oral', 'IN')", ()),
+        ("check-jurisdiction-values",
+         "insert into public.medicine_claims (medicine_id, source_id, claim_type, claim_text, jurisdiction) "
+         "values (%s, %s, 'storage', 'x', 'XX')", (med_id, source_id)),
+        ("check-published-requires-verified",
+         "update public.medicines set is_published=true where id=%s", (med_id,)),
+        ("check-verified-flag-sync",
+         "update public.medicine_claims set verification_status='verified', reviewed_at=now() where id=%s",
+         (claim_ids[0],)),
+        ("check-verified-requires-review",
+         "update public.medicine_claims set verification_status='verified', is_verified=true, reviewed_at=null "
+         "where id=%s", (claim_ids[0],)),
+        ("check-audit-action-whitelist",
+         "insert into public.medicine_audit_log (medicine_id, action) values (%s, 'bogus_action')", (med_id,)),
+        ("check-source-hash-format",
+         "update public.medicine_sources set source_hash='not-a-hash' where id=%s", (source_id,)),
+        ("check-licence-status-values",
+         "update public.medicine_sources set licence_status='free' where id=%s", (source_id,)),
+    ]
+    for name, sql, params in probes:
+        expect_error(cur, name, sql, params)
+
+    # Same identity in a different country must be allowed (then rolled back).
+    cur.execute("begin")
+    try:
+        cur.execute(
+            "insert into public.medicines (generic_name, normalized_name, strength_normalized, "
+            "dosage_form_normalized, route_normalized, country_code) "
+            "values ('RehearsalTablet', 'rehearsaltablet', '5 %', 'tablet', 'oral', 'US')"
+        )
+        check("unique-identity-diff-country-allowed", True)
+    except Exception as exc:
+        check("unique-identity-diff-country-allowed", False, f"({exc})")
+    cur.execute("rollback")
+
+    # --- end-to-end review flow at SQL level (mirrors repository transitions) ---
+    cur.execute(
+        "update public.medicine_sources set licence_status='permitted' where id=%s", (source_id,)
+    )
+    cur.execute(
+        "update public.medicine_sources set is_verified=true, verification_status='verified', "
+        "verified_at=now(), reviewer='Rita Reviewer' where id=%s", (source_id,)
+    )
+    cur.execute("select is_verified from public.medicine_claims where medicine_id=%s and not is_verified", (med_id,))
+    check("e2e-source-verify-does-not-verify-claims", cur.fetchall() != [])
+
+    cur.execute(
+        "update public.medicine_claims set verification_status='verified', is_verified=true, "
+        "reviewer='Rita Reviewer', reviewed_at=now() where id=%s", (claim_ids[0],)
+    )
+    cur.execute(
+        "select count(*) from public.medicine_claims where medicine_id=%s and verification_status in ('pending_review','needs_correction')",
+        (med_id,),
+    )
+    check("e2e-undecided-claim-blocks-medicine", cur.fetchone()[0] == 1)
+
+    cur.execute(
+        "update public.medicine_claims set verification_status='rejected', reviewer='Rita Reviewer', "
+        "reviewed_at=now(), review_notes='Unsupported by source.' where id=%s", (claim_ids[1],)
+    )
+    cur.execute(
+        "update public.medicines set verification_status='verified', verified_by='Rita Reviewer', "
+        "verified_at=now() where id=%s", (med_id,)
+    )
+    cur.execute("update public.medicines set is_published=true where id=%s", (med_id,))
+    cur.execute("select is_published, verification_status from public.medicines where id=%s", (med_id,))
+    check("e2e-medicine-published", cur.fetchone() == (True, "verified"))
+
+    # Correction: supersede claim 0 with a pending corrected version.
+    cur.execute(
+        """
+        insert into public.medicine_claims (medicine_id, source_id, claim_type, claim_text,
+          jurisdiction, data_version, supersedes_claim_id, review_notes)
+        values (%s, %s, 'indication', 'Rehearsal indication, corrected.', 'IN', 2, %s, 'Correction by Rita Reviewer')
+        returning id
+        """,
+        (med_id, source_id, claim_ids[0]),
+    )
+    corrected_id = cur.fetchone()[0]
+    cur.execute(
+        "update public.medicine_claims set verification_status='superseded', is_verified=false, "
+        "superseded_by_claim_id=%s where id=%s",
+        (corrected_id, claim_ids[0]),
+    )
+
+    # --- RLS by role (after publish + correction) ---
+    cur.execute("set role anon")
+    cur.execute("select generic_name from public.medicines order by 1")
+    anon_meds = [r[0] for r in cur.fetchall()]
+    cur.execute("select claim_text from public.medicine_claims order by 1")
+    anon_claims = [r[0] for r in cur.fetchall()]
+    cur.execute("reset role")
+    check(
+        "rls-anon-sees-only-published",
+        anon_meds == ["PreexistingTablet", "RehearsalTablet"],
+        f"({anon_meds})",
+    )
+    check(
+        "rls-anon-claims-verified-only",
+        anon_claims == ["Preexisting rehearsal claim."],
+        f"({anon_claims})",
+    )
+
+    cur.execute("set role authenticated")
+    expect_error(
+        cur, "rls-authenticated-cannot-update-medicines",
+        "update public.medicines set is_published=false where id=%s", (med_id,),
+    )
+    expect_error(
+        cur, "rls-authenticated-cannot-insert-claims",
+        "insert into public.medicine_claims (medicine_id, source_id, claim_type, claim_text) values (%s,%s,'storage','x')",
+        (med_id, source_id),
+    )
+    cur.execute("reset role")
+
+    cur.execute("set role anon")
+    expect_error(cur, "rls-anon-no-access-ingestion-runs", "select id from public.ingestion_runs")
+    expect_error(cur, "rls-anon-no-access-audit-log", "select id from public.medicine_audit_log")
+    cur.execute("reset role")
+
+    cur.execute("set role service_role")
+    cur.execute("select count(*) from public.medicine_claims where medicine_id=%s", (med_id,))
+    svc_count = cur.fetchone()[0]
+    cur.execute("select count(*) from public.medicine_audit_log")
+    svc_audit = cur.fetchone()[0]
+    cur.execute("reset role")
+    check("rls-service-role-sees-all", svc_count == 3 and svc_audit >= 1, f"(claims={svc_count}, audit={svc_audit})")
+
+    # --- rollback scope: only run-staged rows, pre-existing untouched ---
+    cur.execute(
+        """
+        update public.medicines set is_published=false, verification_status='pending_review',
+          verified_at=null, verified_by=null, data_version=data_version+1
+        where is_published and id in (
+          select medicine_id from public.medicine_audit_log
+          where ingestion_run_id=%s and action='staged')
+        returning id
+        """,
+        (run_id,),
+    )
+    rolled = [r[0] for r in cur.fetchall()]
+    cur.execute("select is_published from public.medicines where id=%s", (pre_id,))
+    pre_still = cur.fetchone()[0]
+    check(
+        "rollback-scoped-to-run",
+        rolled == [med_id] and pre_still is True,
+        f"(rolled={rolled}, preexisting_published={pre_still})",
+    )
+
+    failed = [name for name, ok in results if not ok]
+    print(f"SUMMARY: {len(results) - len(failed)}/{len(results)} checks passed; failures={failed}")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
