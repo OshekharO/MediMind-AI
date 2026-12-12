@@ -30,3 +30,6 @@ Thumbs.db
 # Supabase local tooling state
 supabase/.temp/
 supabase/.branches/
+
+# Local ingestion operator state (reports/registry; never source data)
+backend/var/
