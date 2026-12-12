@@ -13,6 +13,7 @@ from app.ai.patterns import (
     DIAGNOSIS_PATTERNS,
     DOSAGE_PATTERNS,
     EMERGENCY_PATTERNS,
+    EMERGENCY_REQUEST_PATTERNS,
 )
 
 DISCLAIMER = (
@@ -58,6 +59,16 @@ def assess_user_text(text: str) -> SafetyAssessment:
 
     if _matches_any(EMERGENCY_PATTERNS, lowered):
         flags.append("emergency_symptoms")
+        return SafetyAssessment(
+            action="escalate", flags=flags, emergency_notice=EMERGENCY_NOTICE
+        )
+
+    if _matches_any(EMERGENCY_REQUEST_PATTERNS, lowered):
+        # Standalone declaration ("emergency", "help emergency", ...):
+        # escalate with immediate guidance, flagged distinctly so the
+        # generator asks what is happening instead of using the symptom
+        # template. Emergency still beats dosage/diagnosis below.
+        flags.append("emergency_request")
         return SafetyAssessment(
             action="escalate", flags=flags, emergency_notice=EMERGENCY_NOTICE
         )

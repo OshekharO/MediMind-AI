@@ -13,6 +13,7 @@ from app.ai.patterns import (
     DIAGNOSIS_PATTERNS,
     DOSAGE_PATTERNS,
     EMERGENCY_PATTERNS,
+    EMERGENCY_REQUEST_PATTERNS,
 )
 
 
@@ -46,11 +47,14 @@ _GREETING_PREFIXES = ("hello", "hi", "hey", "namaste", "good morning", "good eve
 def classify(text: str) -> Intent:
     lowered = f" {text.strip().lower()} "
 
-    # Priority: emergency > dosage > diagnosis > antibiotic > greeting >
+    # Priority: emergency symptoms/overdose > standalone emergency
+    # declaration > dosage > diagnosis > antibiotic > greeting >
     # medicine info > general. An overdose mention escalates even when the
     # same message also asks about dosage.
     if any(re.search(pattern, lowered) for pattern in EMERGENCY_PATTERNS):
         return Intent("emergency", 0.9)
+    if any(re.search(pattern, lowered) for pattern in EMERGENCY_REQUEST_PATTERNS):
+        return Intent("emergency", 0.8)
     if any(re.search(pattern, lowered) for pattern in DOSAGE_PATTERNS):
         return Intent("dosage_query", 0.8)
     if any(re.search(pattern, lowered) for pattern in DIAGNOSIS_PATTERNS):

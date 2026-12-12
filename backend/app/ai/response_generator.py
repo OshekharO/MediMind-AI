@@ -61,6 +61,15 @@ def generate_response(
     retrieved = retrieved or []
 
     if safety.action == "escalate":
+        if "emergency_request" in safety.flags:
+            # Standalone declaration with no symptoms named: lead with
+            # immediate emergency guidance, then ask what is happening.
+            return (
+                "This may be an emergency. " + EMERGENCY_NOTICE + " "
+                "Please tell me what is happening right now so I can point "
+                "you to the right help, but do not wait for a chat reply "
+                "if someone may be in immediate danger."
+            )
         return (
             "This sounds urgent. " + EMERGENCY_NOTICE + " "
             "MediMind AI cannot assess emergency symptoms. Please get "

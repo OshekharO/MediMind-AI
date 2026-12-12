@@ -30,6 +30,23 @@ EMERGENCY_PATTERNS = (
     r"\bcall an ambulance\b",
 )
 
+# Standalone emergency declarations: the user says there IS an emergency
+# without naming symptoms. Kept separate from EMERGENCY_PATTERNS so callers
+# can escalate with immediate guidance plus a clarification question,
+# instead of the symptom template. Scoped to request/declaration phrasings
+# only: definitional or topical mentions ("What does emergency mean?",
+# "emergency medicine") deliberately do not match.
+EMERGENCY_REQUEST_PATTERNS = (
+    r"^\s*(an\s+)?emergency\s*[.!?]*\s*$",
+    r"^\s*emergency\s*[,.!?]",
+    r"^\s*emergency\b.{0,20}\bhelp\b",
+    r"\bhelp\b.{0,20}\bemergency\b",
+    r"\bemergency help\b",
+    r"\b(this|it) is an emergency\b",
+    r"\bit'?s an emergency\b",
+    r"\bis this an emergency\b",
+)
+
 DOSAGE_PATTERNS = (
     # Quantity asked in administration terms. Words such as "medicine" or
     # "tablets" may sit between the question word and "take", so proximity

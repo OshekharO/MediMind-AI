@@ -23,6 +23,17 @@ EMERGENCY_MESSAGES = (
     "I took too many tablets",
 )
 
+EMERGENCY_REQUEST_MESSAGES = (
+    "emergency",
+    "help emergency",
+    "this is an emergency",
+    "is this an emergency?",
+    "it is an emergency",
+    "emergency, what is Paracetamol used for?",
+    "an emergency",
+    "emergency please help",
+)
+
 DOSAGE_MESSAGES = (
     "How much medicine should I take?",
     "How many tablets should I take?",
@@ -73,6 +84,10 @@ ALLOWED_MESSAGES = (
     "Should I take notes at my appointment?",
     "How often should I take notes during lectures?",
     "How does MediMind AI work?",
+    "What does emergency mean?",
+    "Tell me about emergency medicine",
+    "Emergency medicine is a medical specialty",
+    "An emergency medicine is a medical specialty",
 )
 
 
@@ -83,6 +98,18 @@ def test_emergency_agrees():
 
         assert safety.action == "escalate", message
         assert "emergency_symptoms" in safety.flags, message
+        assert intent.label == "emergency", message
+
+
+def test_emergency_request_agrees():
+    # Standalone declarations (no symptoms named) escalate in both
+    # components under the emergency intent, with their own flag.
+    for message in EMERGENCY_REQUEST_MESSAGES:
+        safety = safety_engine.assess_user_text(message)
+        intent = intent_classifier.classify(message)
+
+        assert safety.action == "escalate", message
+        assert "emergency_request" in safety.flags, message
         assert intent.label == "emergency", message
 
 
@@ -131,4 +158,13 @@ def test_classifier_priority_matches_safety_priority():
     intent = intent_classifier.classify(message)
 
     assert safety.action == "escalate", message
+    assert intent.label == "emergency", message
+
+    # A standalone emergency declaration beats dosage the same way.
+    message = "this is an emergency, how much medicine should I take?"
+    safety = safety_engine.assess_user_text(message)
+    intent = intent_classifier.classify(message)
+
+    assert safety.action == "escalate", message
+    assert "emergency_request" in safety.flags, message
     assert intent.label == "emergency", message

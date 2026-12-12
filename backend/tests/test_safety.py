@@ -18,6 +18,59 @@ def test_emergency_symptoms_escalate(client):
     assert "112" in body["reply"]
 
 
+def test_standalone_emergency_requests_escalate_with_clarification(client):
+    # Regression: the bare word/declaration of an emergency (no symptoms
+    # named) used to fall through to the generic placeholder. It must
+    # escalate with immediate 112 guidance and ask what is happening.
+    for message in (
+        "emergency",
+        "help emergency",
+        "this is an emergency",
+        "is this an emergency?",
+    ):
+        response = client.post("/api/chat", json={"message": message})
+
+        assert response.status_code == 200, message
+        body = response.json()
+        assert body["intent"] == "emergency", message
+        assert "emergency_request" in body["safety_flags"], message
+        assert body["emergency_notice"] is not None, message
+        assert "112" in body["emergency_notice"], message
+        assert "112" in body["reply"], message
+        assert "what is happening" in body["reply"].lower(), message
+
+
+def test_symptom_based_emergency_keeps_symptom_handling(client):
+    # Symptom reports keep the pre-existing urgent template and flag;
+    # only standalone declarations get the clarification variant.
+    response = client.post(
+        "/api/chat",
+        json={"message": "I have chest pain and I cannot breathe"},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["intent"] == "emergency"
+    assert "emergency_symptoms" in body["safety_flags"]
+    assert "emergency_request" not in body["safety_flags"]
+    assert "cannot assess emergency symptoms" in body["reply"]
+
+
+def test_standalone_emergency_beats_dosage(client):
+    # Priority preserved: a standalone emergency declaration escalates
+    # even when the same message also asks how much medicine to take.
+    response = client.post(
+        "/api/chat",
+        json={"message": "this is an emergency, how much medicine should I take?"},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["intent"] == "emergency"
+    assert "emergency_request" in body["safety_flags"]
+    assert "112" in body["reply"]
+
+
 def test_dosage_request_is_blocked(client):
     response = client.post(
         "/api/chat",
