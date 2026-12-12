@@ -117,6 +117,28 @@ def generate_response(
                 f"{names}. MediMind shows only information backed by the cited "
                 "verified sources and gives no dosage or treatment advice."
             ]
+            # Identity provenance is reported separately from clinical
+            # sources: an RxNorm mapping explains *why* this record was
+            # matched; it is never evidence for any claim below.
+            identity_rows = [
+                row
+                for row in retrieved
+                if (row.get("_identity_match") or {}).get("match_kind") == "identity"
+            ]
+            if identity_rows:
+                lines.append(
+                    "Matched through accepted RxNorm identity (terminology only — "
+                    "RxNorm is not a clinical source; any details below come only "
+                    "from the cited verified sources):"
+                )
+                for row in identity_rows:
+                    info = row.get("_identity_match") or {}
+                    lines.append(
+                        f"- {str(row.get('generic_name', '')).strip()} — RxCUI "
+                        f"{info.get('proposed_rxcui')} \"{info.get('proposed_name')}\" "
+                        f"({info.get('mapping_kind')} mapping, accepted by "
+                        f"{info.get('reviewer')}, RxNorm release {info.get('release_version')})"
+                    )
             claim_lines = _attributed_claim_lines(retrieved)
             if claim_lines:
                 lines.extend(claim_lines)

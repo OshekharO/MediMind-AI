@@ -30,6 +30,8 @@ MIGRATIONS = [
     "20261212140000_phase22_provenance.sql",
     "20261212150000_phase23_review_workflow.sql",
     "20261212160000_phase26_rxnorm_identity.sql",
+    "20261212170000_phase271_identity_lookup.sql",
+    "20261212180000_phase272_identity_normalization.sql",
 ]
 DSN = os.environ.get(
     "MEDIMIND_REHEARSAL_DATABASE_URL",
@@ -240,6 +242,37 @@ def main():
         (pre_id, pre_source_id),
     )
     check("fixtures-staged", True)
+
+    # Phase 2.7.2: normalization trigger recomputes lookup columns on write.
+    cur.execute(
+        """
+        insert into public.medicine_identity_mappings (medicine_id, mapping_kind,
+          proposed_rxcui, proposed_name, tty, match_classification, ingredient_name,
+          release_version, endpoint, retrieved_at,
+          proposed_name_normalized, ingredient_name_normalized, brand_name_normalized)
+        values (%s, 'brand', '161', 'Acetaminophen 500 MG Oral Tablet [Tylenol]',
+          'SBD', 'exact_name', 'Acetaminophen!!',
+          '07-Dec-2026', '/REST/rxcui/161/properties', now(), 'WRONG', 'WRONG', 'WRONG')
+        returning proposed_name_normalized, ingredient_name_normalized, brand_name_normalized
+        """,
+        (med_id,),
+    )
+    trigger_row = cur.fetchone()
+    check(
+        "identity-normalization-trigger-insert",
+        trigger_row == ("acetaminophen 500 mg oral tablet tylenol", "acetaminophen", "tylenol"),
+        f"({trigger_row})",
+    )
+    cur.execute(
+        "update public.medicine_identity_mappings set proposed_name='New  Name--Test' "
+        "where medicine_id=%s returning proposed_name_normalized",
+        (med_id,),
+    )
+    check(
+        "identity-normalization-trigger-update",
+        cur.fetchone()[0] == "new name test",
+    )
+    cur.execute("delete from public.medicine_identity_mappings where medicine_id=%s", (med_id,))
 
     # --- constraint probes (each in its own rolled-back transaction) ---
     probes = [

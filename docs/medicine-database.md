@@ -961,6 +961,109 @@ guessed); approximate scores are relevance rankings; strength/form
 comparison is lexical; NDC counts are package metadata, not identity
 evidence; deprecated RxCUI remap targets are surfaced only when
 RxNorm returns them.
+
+## 15. Phase 2.7 — identity-aware retrieval
+
+Accepted RxNorm mappings now participate in medicine lookup
+(`MedicineRepository.search_published_with_identity`, used by
+`MedicineRetriever` and therefore the chat path). Retrieval order is
+unchanged in spirit: safety first (emergency → dosage refusal →
+diagnosis refusal happens before any lookup), then exact-name search,
+then identity resolution.
+
+### 15.1 Matching rules
+
+- **Accepted + authoritative classifications only.** Identity
+  candidates come solely from `medicine_identity_mappings` rows with
+  `review_status = 'accepted'` **and** classification `exact_name` or
+  `related`. Pending/rejected rows never participate. Rows classified
+  `approximate`, `ambiguous`, `strength_form_mismatch`, or
+  `deprecated_remapped` are never identity evidence in retrieval,
+  even if a reviewer accepted them for bookkeeping; nothing is ever
+  auto-accepted or promoted by retrieval.
+- **Deterministic term matching.** A search term matches an accepted
+  mapping only by normalized equality with the RxNorm concept name,
+  the ingredient name, the bracketed brand in SBD names
+  (`… [Tylenol]`), or the RxCUI itself for digit terms. No fuzzy or
+  substring identity matching: similar names are not identity.
+- **Same publication rules.** Candidate medicines are fetched through
+  the same published + verified + jurisdiction-filtered query as
+  exact search and enriched with the same verified-claims-only,
+  jurisdiction-checked enrichment. Identity never overrides a
+  medicine's stored identity dimensions (generic, strength, form,
+  route, country); two strengths sharing one RxCUI remain two
+  medicines.
+- **Ambiguity suppression.** If accepted mappings resolve a term to
+  more than one distinct medicine (e.g. two strengths under one
+  RxCUI) and none is already an exact match, no identity result is
+  returned — a safe no-match for that path rather than a guess. A
+  single unambiguous identity candidate is appended after exact
+  results.
+
+### 15.2 Jurisdiction isolation
+
+The `jurisdiction` argument flows through both paths: identity
+candidates are filtered by the medicine's `country_code` exactly like
+exact results, and claim enrichment keeps its existing rule (a
+claim whose jurisdiction differs from the medicine's country is not
+served). There is no cross-jurisdiction fallback: with
+`jurisdiction='US'`, an accepted mapping on an IN medicine yields
+nothing; with `'IN'`, a US medicine is never returned through an IN
+mapping. (Chat currently passes no jurisdiction, matching existing
+behaviour; the parameter is honoured whenever supplied.)
+
+### 15.3 Provenance separation
+
+Identity-only results carry `_identity_match` metadata (match_kind,
+mapping kind, RxCUI, RxNorm name, TTY, classification, release,
+endpoint, accepting reviewer/timestamp). The response generator
+renders this in its own section — *"Matched through accepted RxNorm
+identity (terminology only — RxNorm is not a clinical source…)"* —
+separately from claim attributions, which remain exclusively the
+verified label sources. RxNorm text/scores never appear as claim
+evidence, and no dosage information is involved anywhere in the path.
+
+### 15.4 Failure behaviour and limitations
+
+Fail-closed preserved: no database → no results; core search failure
+→ `[]`; identity-path failure (e.g. mappings table absent on a
+not-yet-migrated project) degrades to exact results only, never to
+guessed identities. Identity candidates are located by term-scoped
+equality on repo-maintained normalized columns
+(`proposed_name_normalized`, `ingredient_name_normalized`,
+`brand_name_normalized`, `proposed_rxcui`) with accepted/authoritative
+partial indexes (Phase 2.7.1 migration), keyset-paginated by `id`
+(`id > last_seen` + limit, not offset) with an end-of-fetch
+exact-count recheck (`limit(0)`, exact count) and duplicate-ID
+detection — any drift between the collected set and the
+database-reported total raises and the identity path fails closed
+rather than resolving from a partial page (the earlier global
+500-row Python scan is removed; ambiguity is evaluated over the
+complete term-matching set). Residual limitation: an insert plus a
+delete that net to zero during the fetch are indistinguishable from
+no change by count alone. The normalized columns are maintained by
+`stage_identity_mappings` and, since Phase 2.7.2, enforced by the
+database itself: `normalize_identity_name()` plus the
+`medicine_identity_mappings_normalize` BEFORE INSERT/UPDATE trigger
+recompute all three columns from their source columns on every write
+(brand key only for `mapping_kind='brand'`, from the bracketed SBD
+brand), whichever client wrote the row; the repository still sends
+identical values as defense-in-depth for non-PostgreSQL test doubles.
+Databases migrated before Phase 2.7.1 backfill via that migration's
+UPDATE (before Phase 2.7.2, via its repair update) and degrade to
+exact-only retrieval until migrated. Other
+limitations: identity matching inherits the entity extractor's
+inputs (quoted/capitalised terms; lowercase unquoted mentions are
+not search terms, exactly like exact search); accepted `related`
+mappings are trusted because a human accepted them (classification
+records provenance, the review is the control); brand matching
+relies on the bracketed-brand convention in SBD names. No migration
+was required for Phase 2.7 itself (Phase 2.6 table suffices);
+Phase 2.7.1 adds the normalized columns/indexes above — additive,
+validated in the PostgreSQL rehearsal, **not applied to production**.
+Phase 2.7.2 adds only the normalization function/trigger above
+(additive; Phase 2.7.1 file unchanged) — likewise validated in the
+rehearsal, **not applied to production**.
 - Still blocking production (unchanged): JWT reviewer authentication
   (§13.4), per-source licence decisions, password rotation if any such
   project is retained, and the §8 live-backup/migration runbook for the

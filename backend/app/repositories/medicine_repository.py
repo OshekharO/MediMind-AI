@@ -15,6 +15,7 @@ verified claim. Every transition writes an audit row.
 """
 
 import logging
+import re
 from datetime import datetime, timezone
 
 from app.ingestion.normalizer import normalize_key, normalize_name, normalize_strength_text, strength_key
@@ -47,6 +48,32 @@ def _now_iso() -> str:
 def _safe_term(term: str) -> str:
     # Strip LIKE wildcards so user text cannot widen the search.
     return term.replace("%", " ").replace("_", " ").strip().lower()
+
+
+_BRACKETED_RE = re.compile(r"\[([^\]]+)\]")
+
+
+def _mapping_matches_term(safe_term: str, mapping: dict) -> bool:
+    """Deterministic term->mapping match for identity-aware retrieval.
+
+    `safe_term` is already `_safe_term`-normalized (lowercase, no LIKE
+    wildcards). Accepted mappings match on: the RxCUI itself (digit
+    terms), the RxNorm concept name, the ingredient name, or — for
+    brand-kind mappings — the bracketed brand embedded in SBD names
+    such as ``acetaminophen 500 MG Oral Tablet [Tylenol]``. No fuzzy
+    or substring matching: similar names are never identity evidence.
+    """
+    if safe_term and safe_term == str(mapping.get("proposed_rxcui") or ""):
+        return True
+    if safe_term == normalize_name(str(mapping.get("proposed_name") or "")):
+        return True
+    if safe_term == normalize_name(str(mapping.get("ingredient_name") or "")):
+        return True
+    if mapping.get("mapping_kind") == "brand":
+        for part in _BRACKETED_RE.findall(str(mapping.get("proposed_name") or "")):
+            if safe_term == normalize_name(part):
+                return True
+    return False
 
 
 class MedicineRepository:
@@ -149,10 +176,207 @@ class MedicineRepository:
             self._enrich(row)
         return results
 
-    def _published_query(self, jurisdiction: str | None = None):
+    # Classifications allowed to act as identity evidence in retrieval.
+    # An `approximate` or `ambiguous` proposal is never authoritative,
+    # even if a reviewer accepted the row for bookkeeping; likewise
+    # `strength_form_mismatch`/`deprecated_remapped` rows are records
+    # for reviewers, not retrieval keys.
+    _AUTHORITATIVE_MAPPING_CLASSIFICATIONS = ("exact_name", "related")
+
+    def search_published_with_identity(
+        self, terms: list[str], jurisdiction: str | None = None
+    ) -> list[dict]:
+        """Exact published search plus accepted-RxNorm-identity matches.
+
+        The exact path (`search_published`) runs first and unchanged.
+        Identity resolution then adds at most one extra medicine: when
+        accepted mappings resolve a term to several distinct medicines
+        (e.g. two strengths sharing one RxCUI), the identity additions
+        are suppressed entirely rather than guessing — the safe
+        no-match outcome for that path. Added rows are tagged
+        `_identity_match` (match_kind `identity`) with the mapping's
+        provenance kept separate from clinical claim sources. Any
+        identity-path failure degrades to the exact results alone;
+        with no database configured the result is [] (fail closed).
+        """
+        exact = self.search_published(terms, jurisdiction)
+        if self._client is None:
+            return exact
+        try:
+            candidates = self._accepted_identity_candidates(terms, jurisdiction)
+        except Exception as exc:
+            logger.warning("Identity search degraded: %s", type(exc).__name__)
+            return exact
+        if not candidates:
+            return exact
+
+        exact_ids = {str(r.get("id")) for r in exact if r.get("id")}
+        additions: list[tuple[dict, dict]] = []
+        seen_ids: set[str] = set()
+        for row, mapping in candidates:
+            row_id = str(row.get("id"))
+            if row_id in exact_ids or row_id in seen_ids:
+                continue
+            seen_ids.add(row_id)
+            additions.append((row, mapping))
+        if len(seen_ids) > 1:
+            logger.info(
+                "Identity search ambiguous for terms %r: %d medicines suppressed",
+                terms,
+                len(seen_ids),
+            )
+            return exact
+
+        results = list(exact)
+        for row, mapping in additions:
+            self._enrich(row)
+            row["_identity_match"] = {
+                "match_kind": "identity",
+                "mapping_kind": mapping.get("mapping_kind"),
+                "proposed_rxcui": mapping.get("proposed_rxcui"),
+                "proposed_name": mapping.get("proposed_name"),
+                "tty": mapping.get("tty"),
+                "classification": mapping.get("match_classification"),
+                "release_version": mapping.get("release_version"),
+                "endpoint": mapping.get("endpoint"),
+                "reviewer": mapping.get("reviewer"),
+                "reviewed_at": mapping.get("reviewed_at"),
+            }
+            results.append(row)
+        return results
+
+    _IDENTITY_PAGE_SIZE = 200
+
+    def _fetch_complete_rows(self, make_query, *, label: str) -> list[dict]:
+        """Fetch every row matching a query, keyset-paginated by `id`.
+
+        `make_query()` must return a fresh query builder for the same
+        filtered select (including the `id` column and count="exact"),
+        without order/limit. Pages advance with `id > last_seen` +
+        limit, so concurrent inserts/deletes elsewhere in the table
+        cannot shift the window the way offset pagination does.
+        Completeness is re-verified at the end with a count-only query
+        (`limit(0)`, exact count): any drift between the collected set
+        and the database-reported total — a row inserted behind the
+        cursor, a lying count, a duplicated page — raises instead of
+        letting identity resolution work from a partial set (callers
+        degrade to exact-search results only). Residual limitation: an
+        insert plus a delete that net to zero during the fetch are
+        indistinguishable from no change by count alone.
+        """
+        collected: list[dict] = []
+        seen_ids: set[str] = set()
+        last_id: str | None = None
+        while True:
+            query = make_query()
+            if last_id is not None:
+                query = query.gt("id", last_id)
+            response = query.order("id").limit(self._IDENTITY_PAGE_SIZE).execute()
+            rows = response.data or []
+            if not rows:
+                break
+            for row in rows:
+                row_id = str(row.get("id") or "")
+                if not row_id or row_id in seen_ids:
+                    raise RuntimeError(f"incomplete {label} set")
+                seen_ids.add(row_id)
+                collected.append(row)
+            last_id = str(rows[-1].get("id") or "")
+            if len(rows) < self._IDENTITY_PAGE_SIZE:
+                break
+        expected = getattr(make_query().limit(0).execute(), "count", None)
+        if expected is None or expected != len(collected):
+            raise RuntimeError(f"incomplete {label} set")
+        return collected
+
+    def _fetch_accepted_mappings_for_field(self, field: str, value: str) -> list[dict]:
+        """All accepted authoritative mappings with `field == value`.
+
+        Term-scoped equality lookup (backed by partial indexes),
+        keyset-paginated with an exact-count completeness recheck:
+        if the collected rows do not equal the database-reported
+        total, the candidate set may be incomplete and this raises —
+        identity resolution must never work from a partial set (the
+        caller degrades to exact-search results only).
+        """
+
+        def make_query():
+            return (
+                self._client.table("medicine_identity_mappings")
+                .select(self._MAPPING_SELECT, count="exact")
+                .eq("review_status", "accepted")
+                .in_("match_classification", list(self._AUTHORITATIVE_MAPPING_CLASSIFICATIONS))
+                .eq(field, value)
+            )
+
+        return self._fetch_complete_rows(make_query, label="identity candidate")
+
+    def _accepted_identity_candidates(
+        self, terms: list[str], jurisdiction: str | None = None
+    ) -> list[tuple[dict, dict]]:
+        """Published+verified medicines reachable via accepted mappings.
+
+        Fetched through `_published_query`, so the same publication,
+        verification, and jurisdiction rules as exact search apply.
+        Candidate mappings are located by term-scoped equality on the
+        normalized lookup columns (never a global scan), then verified
+        again by the deterministic term matcher. Returns (medicine_row,
+        mapping) pairs, at most one per medicine.
+        """
+        matched: list[tuple[str, dict]] = []
+        seen_mapping_ids: set[str] = set()
+        for term in terms:
+            safe = _safe_term(term)
+            if len(safe) < 3:
+                continue
+            fields = [
+                "proposed_name_normalized",
+                "ingredient_name_normalized",
+                "brand_name_normalized",
+            ]
+            if safe.isdigit():
+                fields.append("proposed_rxcui")
+            for field in fields:
+                for mapping in self._fetch_accepted_mappings_for_field(field, safe):
+                    if not _mapping_matches_term(safe, mapping):
+                        continue
+                    mapping_id = str(mapping.get("id") or "")
+                    if mapping_id in seen_mapping_ids or not mapping.get("medicine_id"):
+                        continue
+                    seen_mapping_ids.add(mapping_id)
+                    matched.append((str(mapping["medicine_id"]), mapping))
+        if not matched:
+            return []
+        medicine_ids = list(dict.fromkeys(mid for mid, _ in matched))
+
+        def make_medicines_query():
+            return (
+                self._published_query(jurisdiction, count_exact=True)
+                .in_("id", medicine_ids)
+            )
+
+        # Complete fetch (keyset-paginated, count-rechecked): ambiguity
+        # must be evaluated over every candidate medicine, never a
+        # first page.
+        rows = self._fetch_complete_rows(
+            make_medicines_query, label="identity candidate medicine"
+        )
+        by_id = {str(r.get("id")): r for r in rows}
+        candidates: list[tuple[dict, dict]] = []
+        used: set[str] = set()
+        for medicine_id, mapping in matched:
+            row = by_id.get(medicine_id)
+            if row is not None and medicine_id not in used:
+                used.add(medicine_id)
+                candidates.append((dict(row), mapping))
+        return candidates
+
+    def _published_query(
+        self, jurisdiction: str | None = None, *, count_exact: bool = False, columns: str | None = None
+    ):
         query = (
             self._client.table("medicines")
-            .select(_MEDICINE_SELECT)
+            .select(columns or _MEDICINE_SELECT, count="exact" if count_exact else None)
             .eq("is_published", True)
             .eq("verification_status", "verified")
         )
@@ -1022,6 +1246,7 @@ class MedicineRepository:
             if key in known:
                 skipped += 1
                 continue
+            bracket_match = _BRACKETED_RE.search(str(mapping.get("proposed_name") or ""))
             inserted = (
                 self._client.table("medicine_identity_mappings")
                 .insert(
@@ -1030,6 +1255,22 @@ class MedicineRepository:
                         "mapping_kind": kind,
                         "proposed_rxcui": str(mapping["proposed_rxcui"]),
                         "proposed_name": mapping.get("proposed_name"),
+                        # Repo-maintained normalized lookup keys (Phase
+                        # 2.7.1): term-scoped equality queries run on
+                        # these columns instead of scanning all mappings.
+                        "proposed_name_normalized": normalize_name(
+                            str(mapping.get("proposed_name") or "")
+                        )
+                        or None,
+                        "ingredient_name_normalized": normalize_name(
+                            str(mapping.get("ingredient_name") or "")
+                        )
+                        or None,
+                        "brand_name_normalized": (
+                            normalize_name(bracket_match.group(1)) or None
+                            if kind == "brand" and bracket_match
+                            else None
+                        ),
                         "tty": mapping.get("tty"),
                         "match_classification": classification,
                         "match_score": mapping.get("match_score"),

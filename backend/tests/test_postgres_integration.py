@@ -162,3 +162,60 @@ def test_rls_roles(conn):
                 pass
     finally:
         cur.execute("delete from public.medicines where id = any(%s)", ([published_id, pending_id],))
+
+
+def test_identity_mapping_normalization_trigger(conn):
+    # Phase 2.7.2: the database trigger recomputes the normalized lookup
+    # columns on every write, whatever the client sent (direct SQL here
+    # deliberately sends wrong values).
+    cur = conn.cursor()
+    medicine_id, _ = _make_medicine(cur, "TriggerProbe")
+    mapping_id = None
+    try:
+        cur.execute(
+            """
+            insert into public.medicine_identity_mappings (medicine_id, mapping_kind,
+              proposed_rxcui, proposed_name, tty, match_classification, ingredient_name,
+              release_version, endpoint, retrieved_at,
+              proposed_name_normalized, ingredient_name_normalized, brand_name_normalized)
+            values (%s, 'brand', '161', 'Acetaminophen 500 MG Oral Tablet [Tylenol]',
+              'SBD', 'exact_name', 'Acetaminophen!!',
+              '07-Dec-2026', '/REST/rxcui/161/properties', now(),
+              'WRONG', 'WRONG', 'WRONG')
+            returning id, proposed_name_normalized, ingredient_name_normalized,
+              brand_name_normalized
+            """,
+            (medicine_id,),
+        )
+        row = cur.fetchone()
+        mapping_id = row[0]
+        assert row[1] == "acetaminophen 500 mg oral tablet tylenol"
+        assert row[2] == "acetaminophen"
+        assert row[3] == "tylenol"
+
+        # Non-brand kinds never carry a brand key, even with brackets.
+        cur.execute(
+            """
+            insert into public.medicine_identity_mappings (medicine_id, mapping_kind,
+              proposed_rxcui, proposed_name, tty, match_classification,
+              release_version, endpoint, retrieved_at, brand_name_normalized)
+            values (%s, 'generic', '161', 'something [Else]', 'IN', 'exact_name',
+              '07-Dec-2026', '/REST/rxcui/161/properties', now(), 'WRONG')
+            returning id, brand_name_normalized
+            """,
+            (medicine_id,),
+        )
+        generic_row = cur.fetchone()
+        generic_id = generic_row[0]
+        assert generic_row[1] is None
+
+        # Updates to the source columns re-normalize too.
+        cur.execute(
+            "update public.medicine_identity_mappings set proposed_name = 'New  Name--Test' "
+            "where id = %s returning proposed_name_normalized",
+            (mapping_id,),
+        )
+        assert cur.fetchone()[0] == "new name test"
+        cur.execute("delete from public.medicine_identity_mappings where id = %s", (generic_id,))
+    finally:
+        cur.execute("delete from public.medicines where id=%s", (medicine_id,))

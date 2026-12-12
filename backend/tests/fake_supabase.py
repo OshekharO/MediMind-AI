@@ -1,18 +1,19 @@
 """In-memory Supabase client fake for medicine persistence tests.
 
 Implements just the query-builder surface the repository uses
-(select/insert/update with eq/ilike/in_/limit filters) over plain dict
-tables, so repository and pipeline tests exercise real filtering and
-lifecycle logic without a database. Set fail=True to simulate an
-unavailable database.
+(select/insert/update with eq/ilike/in_/limit/range/order filters and
+exact-count responses) over plain dict tables, so repository and
+pipeline tests exercise real filtering and lifecycle logic without a
+database. Set fail=True to simulate an unavailable database.
 """
 
 import uuid
 
 
 class _FakeResponse:
-    def __init__(self, data):
+    def __init__(self, data, count=None):
         self.data = data
+        self.count = count
 
 
 class _FakeQuery:
@@ -23,9 +24,13 @@ class _FakeQuery:
         self._payload = None
         self._filters: list[tuple[str, str, object]] = []
         self._limit = None
+        self._range: tuple[int, int] | None = None
+        self._order_column = None
+        self._count_exact = False
 
     def select(self, *args, **kwargs):
         self._mode = "select"
+        self._count_exact = kwargs.get("count") == "exact"
         return self
 
     def insert(self, payload):
@@ -42,6 +47,10 @@ class _FakeQuery:
         self._filters.append(("eq", column, value))
         return self
 
+    def gt(self, column, value):
+        self._filters.append(("gt", column, value))
+        return self
+
     def ilike(self, column, pattern):
         self._filters.append(("ilike", column, pattern))
         return self
@@ -54,10 +63,21 @@ class _FakeQuery:
         self._limit = count
         return self
 
+    def range(self, start, stop):
+        # PostgREST semantics: inclusive stop.
+        self._range = (start, stop)
+        return self
+
+    def order(self, column, **kwargs):
+        self._order_column = column
+        return self
+
     def _matches(self, row) -> bool:
         for op, column, value in self._filters:
             current = row.get(column)
             if op == "eq" and current != value:
+                return False
+            if op == "gt" and not (current is not None and str(current) > str(value)):
                 return False
             if op == "in" and current not in value:
                 return False
@@ -81,9 +101,19 @@ class _FakeQuery:
             for row in filtered:
                 row.update(self._payload)
             return _FakeResponse([dict(row) for row in filtered])
-        if self._limit is not None:
-            filtered = filtered[: self._limit]
-        return _FakeResponse([dict(row) for row in filtered])
+        if self._order_column:
+            filtered = sorted(
+                filtered, key=lambda r: (r.get(self._order_column) is None, str(r.get(self._order_column)))
+            )
+        total = len(filtered)
+        if self._range is not None:
+            start, stop = self._range
+            page = filtered[start : stop + 1]
+        elif self._limit is not None:
+            page = filtered[: self._limit]
+        else:
+            page = filtered
+        return _FakeResponse([dict(r) for r in page], count=total if self._count_exact else None)
 
 
 class InMemorySupabaseClient:

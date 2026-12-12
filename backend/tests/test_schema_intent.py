@@ -139,3 +139,43 @@ def test_no_user_metadata_trust_in_backend_code():
         if "user_metadata" in p.read_text(encoding="utf-8", errors="ignore")
     ]
     assert offenders == []
+
+
+def test_identity_lookup_columns_and_partial_indexes():
+    sql = _sql().lower()
+    for fragment in (
+        "add column proposed_name_normalized text",
+        "add column ingredient_name_normalized text",
+        "add column brand_name_normalized text",
+        "medicine_identity_mappings_lookup_proposed_idx",
+        "medicine_identity_mappings_lookup_ingredient_idx",
+        "medicine_identity_mappings_lookup_brand_idx",
+        "medicine_identity_mappings_lookup_rxcui_idx",
+        "where review_status = 'accepted'",
+        "match_classification in ('exact_name', 'related')",
+    ):
+        assert fragment in sql, fragment
+
+
+def test_identity_normalization_enforced_by_database():
+    # Phase 2.7.2: normalized columns are recomputed by a trigger on
+    # every write, not only by the repository staging path.
+    sql = _sql().lower()
+    for fragment in (
+        "create or replace function public.normalize_identity_name(value text)",
+        "create or replace function public.medicine_identity_mappings_normalize()",
+        "create trigger medicine_identity_mappings_normalize",
+        "before insert or update of proposed_name, ingredient_name, mapping_kind",
+        "new.proposed_name_normalized :=",
+        "new.ingredient_name_normalized :=",
+        "new.brand_name_normalized :=",
+        "when new.mapping_kind = 'brand'",
+    ):
+        assert fragment in sql, fragment
+    # The Phase 2.7.2 migration is additive: it must not drop or alter
+    # the Phase 2.7.1 lookup columns/indexes.
+    migration = (
+        MIGRATIONS_DIR / "20261212180000_phase272_identity_normalization.sql"
+    ).read_text(encoding="utf-8").lower()
+    for forbidden in ("drop column", "drop index medicine_identity_mappings_lookup"):
+        assert forbidden not in migration, forbidden
