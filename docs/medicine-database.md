@@ -654,11 +654,13 @@ source; a restricted source cannot be verified as evidence.
 ## 13. Phase 2.5 — hosted Supabase rehearsal (EXECUTED — 4/4 passed)
 
 Status: **executed 2026-12-12** against the operator-confirmed disposable
-project configured in `backend/.env` (credentials loaded in-process,
-never printed or committed). The operator confirmed that project is
-disposable/sacrificial with no production data. Execution record: §13.7.
-Production deployment remains blocked on the items in §13.4–13.5, not on
-hosted evidence.
+project then configured in `backend/.env` (credentials loaded in-process,
+never printed or committed). Execution record: §13.7. **Operator
+clarification (2026-12-12): `backend/.env` now points at the production
+project, which is currently bare — verified read-only: zero public
+tables, no migrations applied. Treat `backend/.env` as production from
+now on; no writes to it without the §8 runbook.** Production deployment
+remains blocked on the items in §13.4–13.5, not on hosted evidence.
 
 ### 13.1 Prepared suite: `backend/tests/test_supabase_integration.py`
 
@@ -816,10 +818,149 @@ per-source licence decisions, and DB-password rotation.
 - Platform differences observed: none material vs the vanilla-PG
   rehearsal. Denials surfaced as PostgREST errors as expected; only
   cosmetic supabase-py deprecation warnings (`timeout`/`verify` params).
-- The disposable project itself is deleted by the operator in the
-  Supabase dashboard (Project Settings → General → Delete project); the
-  agent has no account access to delete projects. Credentials in
-  `backend/.env` stop working once it is deleted and should be removed.
+- The disposable rehearsal project (the one configured in `backend/.env`
+  at execution time) is deleted by the operator in the Supabase dashboard
+  (Project Settings → General → Delete project); the agent has no account
+  access to delete projects. `backend/.env` has since been repointed at
+  the new bare production project (see status above), so its credentials
+  no longer refer to the rehearsal project.
+- Production project state (2026-12-12): bare/empty (0 public tables,
+  verified read-only). Putting the schema there means applying all six
+  migrations in §8 order after the §8 backup/inspection steps — not yet
+  done, and not part of this rehearsal.
+- Credential locations (operator-confirmed 2026-12-12): both the
+  repo-root `.env` and `backend/.env` hold credentials for this same
+  production project. Both are gitignored and untracked (verified).
+  Treat either file as production credentials: no writes via either
+  without the §8 runbook and operator approval. Note `app.config`
+  loads `.env` before `backend/.env`, so keep the two files consistent
+  (or delete the root copy) to avoid silent divergence.
+
+## 14. Phase 2.6 — RxNorm identity enrichment
+
+RxNorm (US National Library of Medicine) is used strictly as a
+**terminology/identity** source: which RxCUI denotes a generic name,
+brand, ingredient, or product. It contributes no clinical content.
+
+### 14.1 Architecture
+
+- `backend/app/ingestion/adapters/rxnorm.py` — `RxNormAdapter`, a
+  read-only client mirroring the DailyMed adapter pattern (injectable
+  transport, `AdapterError`, strict payload-shape validation).
+- `backend/app/ingestion/identity_enrichment.py` —
+  `IdentityEnrichmentService`: discovers candidates for one stored
+  medicine, classifies them, and stages `pending_review` proposals.
+- `MedicineRepository` gains mapping staging/review/lookup methods;
+  `ReviewService` gains mapping decisions (reviewer role);
+  `app.review.cli` gains `enrich`, `pending-mappings`,
+  `accept-mapping`, `reject-mapping` (operator-run, service-role client,
+  server-side only — still no HTTP review endpoints).
+- Migration `20261212160000_phase26_rxnorm_identity.sql` creates
+  `public.medicine_identity_mappings` and adds the audit actions
+  `identity_enrichment_proposed` / `identity_mapping_reviewed`.
+  **Not applied to production** (the production project in `backend/.env`
+  is bare; its first schema application must run all seven migrations in
+  order under §8 when the operator approves).
+
+### 14.2 Endpoints used (base `https://rxnav.nlm.nih.gov/REST`)
+
+| Endpoint | Used for |
+|---|---|
+| `/version.json` | Dataset release (e.g. `07-Dec-2026`) stored on every proposal |
+| `/rxcui.json?name=&search=2` | Exact-name RxCUI lookup (0..many) |
+| `/approximateTerm.json?term=&maxEntries=` | Scored fallback when exact lookup is empty (deduped by RxCUI, best score kept) |
+| `/rxcui/{id}/properties.json` | Concept name + TTY confirmation |
+| `/rxcui/{id}/historystatus.json` | Deprecated/remapped detection (`status`, `isCurrent`, `remappedDate`, remapped target when present) |
+| `/drugs.json?name=` | Brand-name → SBD product concepts |
+| `/rxcui/{id}/generic.json` | Brand/product → unbranded generic concept |
+| `/rxcui/{id}/related.json?tty=IN` | Product → ingredient concepts |
+| `/rxcui/{id}/ndcs.json` | NDC count for product concepts (metadata only) |
+
+### 14.3 Identity matching rules
+
+Discovery order per medicine: generic exact-name → (fallback)
+approximate → stored ingredients (exact, then related-from-generic) →
+stored brands (drugs → SBD, then generic counterpart). Proposals are
+capped (5 generic candidates, 3 brand products) and deduped by
+(kind, RxCUI). Deterministic classifications:
+
+- `exact_name` — exact-name lookup hit confirmed by properties/TTY.
+- `approximate` — approximateTerm-only hit; the raw RxNav relevance
+  score is stored in `match_score` (a relevance score, **not** a
+  probability).
+- `ambiguous` — more than one candidate shares the exact-name result.
+- `deprecated_remapped` — historystatus shows the RxCUI is not
+  current/active (takes precedence; remap details go to review notes).
+- `strength_form_mismatch` — product-level candidate (SCD/SBD/…) whose
+  name does not contain the stored strength and/or dosage-form tokens.
+  Comparison is token/substring based on normalized names; a `%`
+  strength (e.g. `5%`) will not substring-match (normalization strips
+  `%`), yielding a conservative mismatch for human review.
+- `related` — derived via a relationship (brand→generic, or
+  product→ingredient) rather than a name lookup.
+
+Identity dimensions are never weakened: proposals attach to one
+`medicine_id` (generic + strength + form + route + country already
+fixed by the medicine row). Enrichment never merges medicines, never
+treats similar names as identity, and never crosses jurisdictions —
+an IN medicine and a US medicine with the same generic name receive
+separate, independent mappings; RxCUI on an IN record is a US
+terminology reference for reviewers only.
+
+### 14.4 Provenance and review workflow
+
+Every proposal stores: medicine id, kind
+(`generic|brand|ingredient`), proposed RxCUI + name + TTY,
+classification + raw score, ingredient RxCUI/name for ingredient rows,
+NDC count (products), RxNorm **release version**, **endpoint** used,
+**retrieved_at**, and review state
+(`pending_review → accepted|rejected` with reviewer, reviewed_at,
+notes; database-enforced sync check). Staging is idempotent per
+(medicine, kind, RxCUI, release): re-running enrichment skips known
+proposals, including rejected ones (no silent resurrection). **If any
+accepted mapping exists, enrichment is a no-op — no API calls, no
+writes** (checked in the service and again in the repository), so
+manually reviewed identity is never overwritten by automation.
+Likewise, accepting a second mapping for the same (medicine, kind) is
+refused at the repository (stale or cross-release pending rows may be
+rejected as cleanup, never accepted alongside an existing accepted
+mapping), and rejected proposals cannot be accepted or revived by
+re-enrichment. A new
+RxNorm release may add fresh proposals alongside older pending ones;
+reviewers see the release on every row. Enrichment proposals and
+mapping reviews write audit rows (`identity_enrichment_proposed`,
+`identity_mapping_reviewed`).
+
+RLS mirrors claims: clients may read only `accepted` mappings of
+published, verified medicines; writes are service-role only.
+
+### 14.5 Reliability
+
+10 s per-request timeout; up to 2 retries with exponential backoff
+(0.5 s, 1.0 s) for network failures, HTTP 429 (honouring
+`Retry-After`), and 5xx; other 4xx fail fast (404 on lookups = no
+match). Malformed JSON/shapes raise `AdapterError` without retry.
+Per-stage failures (e.g. brand search down) are collected in the
+`EnrichmentReport` and do not block cleanly resolved proposals;
+version failure aborts (no provenance, no proposals). Per-instance
+caching prevents refetching the same concept repeatedly within a run;
+there is no cross-process cache, so a new process always revalidates
+against the current release.
+
+### 14.6 Hard boundary and limitations
+
+RxNorm enrichment **cannot**: create clinical claims of any type;
+verify indications/contraindications/warnings/interactions/side
+effects; supply dosage information (no dosage endpoint is called and
+no dosage field exists); change any medicine's verification or
+publication status; affect chat retrieval (accepted mappings are
+identity bookkeeping, not rendered answers). There is no scheduler —
+enrichment is operator-triggered via the CLI. Known limits: RxNorm is
+US-centric (many IN brands will no-match; that is reported, never
+guessed); approximate scores are relevance rankings; strength/form
+comparison is lexical; NDC counts are package metadata, not identity
+evidence; deprecated RxCUI remap targets are surfaced only when
+RxNorm returns them.
 - Still blocking production (unchanged): JWT reviewer authentication
   (§13.4), per-source licence decisions, password rotation if any such
   project is retained, and the §8 live-backup/migration runbook for the

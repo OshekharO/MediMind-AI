@@ -9,12 +9,15 @@ submission. See `docs/medicine-database.md`.
 from app.ingestion.adapters.base import AdapterError, AdapterResult, license_restricted_reason
 from app.ingestion.adapters.cdsco import CDSCOAdapter, extract_pdf_text
 from app.ingestion.adapters.dailymed import DailyMedAdapter
+from app.ingestion.adapters.rxnorm import RxNormAdapter, RxNormConcept
 
 __all__ = [
     "AdapterError",
     "AdapterResult",
     "CDSCOAdapter",
     "DailyMedAdapter",
+    "RxNormAdapter",
+    "RxNormConcept",
     "extract_pdf_text",
     "license_restricted_reason",
 ]

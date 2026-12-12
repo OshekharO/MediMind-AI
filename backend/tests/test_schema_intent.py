@@ -92,3 +92,50 @@ def test_licence_defaults_match_documented_basis():
     assert '"licence_status": "permitted"' in dailymed
     assert '"permitted"' not in cdsco
     assert '"submitted_by"' in cdsco  # attestation recorded separately from licence/review
+
+
+def test_rxnorm_identity_mapping_schema_intent():
+    sql = _sql().lower()
+    for fragment in (
+        "create table public.medicine_identity_mappings",
+        "medicine_identity_mappings_unique_proposal",
+        "medicine_identity_mappings_review_sync",
+        "proposed_rxcui ~ '^[0-9]+$'",
+        "alter table public.medicine_identity_mappings enable row level security",
+        "grant select on public.medicine_identity_mappings to anon, authenticated",
+        "identity_enrichment_proposed",
+        "identity_mapping_reviewed",
+    ):
+        assert fragment in sql, fragment
+    # Terminology only: the mapping table carries no clinical/dosage fields.
+    start = sql.index("create table public.medicine_identity_mappings")
+    segment = sql[start : sql.index("create index medicine_identity_mappings_medicine_idx", start)]
+    for forbidden in ("dosage", "indication", "claim_text", "contraindication"):
+        assert forbidden not in segment, forbidden
+
+
+def test_identity_mapping_grants_are_read_only_for_clients():
+    sql = _sql().lower()
+    assert "grant select on public.medicine_identity_mappings to anon, authenticated" in sql
+    assert "grant all on public.medicine_identity_mappings to service_role" in sql
+    for forbidden in (
+        "grant insert on public.medicine_identity_mappings",
+        "grant update on public.medicine_identity_mappings",
+        "grant delete on public.medicine_identity_mappings",
+        "grant all on public.medicine_identity_mappings to anon",
+        "grant all on public.medicine_identity_mappings to authenticated",
+    ):
+        assert forbidden not in sql, forbidden
+
+
+def test_no_user_metadata_trust_in_backend_code():
+    # JWT user_metadata is client-writable; no backend code may read it
+    # (identity/roles come only from server-side sources). This is the
+    # code-level half of the hosted authenticated-user tests.
+    app_dir = REPO_ROOT / "backend" / "app"
+    offenders = [
+        str(p.relative_to(REPO_ROOT))
+        for p in app_dir.rglob("*.py")
+        if "user_metadata" in p.read_text(encoding="utf-8", errors="ignore")
+    ]
+    assert offenders == []

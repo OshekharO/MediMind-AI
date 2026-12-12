@@ -259,6 +259,39 @@ def test_authenticated_user_cannot_forge_role_or_write(world, anon_client):
                     "verification_status": "verified",
                 }
             ).execute()
+
+        # Phase 2.6: ordinary authenticated users also cannot accept
+        # RxNorm identity mappings (no client write grant exists).
+        try:
+            staged_mappings = repository.stage_identity_mappings(
+                medicine_id,
+                [
+                    {
+                        "mapping_kind": "generic",
+                        "proposed_rxcui": "161",
+                        "proposed_name": "integrationtablet",
+                        "tty": "IN",
+                        "match_classification": "exact_name",
+                        "match_score": None,
+                        "ingredient_rxcui": None,
+                        "ingredient_name": None,
+                        "ndc_count": None,
+                        "release_version": "rehearsal",
+                        "endpoint": "/REST/rxcui/161/properties",
+                        "retrieved_at": "2026-12-12T00:00:00+00:00",
+                        "review_notes": None,
+                    }
+                ],
+                "integration-test",
+            )["staged"]
+        except Exception:
+            pytest.skip("medicine_identity_mappings missing (apply 20261212160000 migration)")
+        mapping_id = staged_mappings[0]["id"]
+        with pytest.raises(Exception):
+            user_client.table("medicine_identity_mappings").update(
+                {"review_status": "accepted", "reviewer": "mallory"}
+            ).eq("id", mapping_id).execute()
+        client.table("medicine_identity_mappings").delete().eq("id", mapping_id).execute()
     finally:
         if user_client is not None:
             try:

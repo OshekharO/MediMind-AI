@@ -18,7 +18,11 @@ import logging
 from datetime import datetime, timezone
 
 from app.ingestion.normalizer import normalize_key, normalize_name, normalize_strength_text, strength_key
-from app.models import StagedMedicine
+from app.models import (
+    IDENTITY_MAPPING_CLASSIFICATIONS,
+    IDENTITY_MAPPING_KINDS,
+    StagedMedicine,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -903,6 +907,246 @@ class MedicineRepository:
         return rolled_back
 
     # -- helpers --------------------------------------------------------------
+
+    # -- RxNorm identity mappings (Phase 2.6) -------------------------------
+    #
+    # Terminology proposals only. Nothing here verifies a medicine or a
+    # claim, publishes anything, or merges records across jurisdictions:
+    # every row is scoped to one medicine_id, and an accepted (manually
+    # reviewed) mapping blocks all further automated staging for that
+    # medicine.
+
+    _MAPPING_SELECT = (
+        "id,medicine_id,mapping_kind,proposed_rxcui,proposed_name,tty,"
+        "match_classification,match_score,ingredient_rxcui,ingredient_name,"
+        "ndc_count,release_version,endpoint,retrieved_at,review_status,"
+        "reviewer,reviewed_at,review_notes,created_at"
+    )
+
+    def brands_for_medicine(self, medicine_id: str) -> list[str]:
+        if self._client is None or not medicine_id:
+            return []
+        try:
+            rows = (
+                self._client.table("medicine_brands")
+                .select("brand_name")
+                .eq("medicine_id", medicine_id)
+                .execute()
+                .data
+                or []
+            )
+            return [str(r["brand_name"]) for r in rows if r.get("brand_name")]
+        except Exception as exc:
+            logger.warning("brands_for_medicine failed: %s", type(exc).__name__)
+            return []
+
+    def ingredients_for_medicine(self, medicine_id: str) -> list[dict]:
+        """Stored ingredients of a medicine: [{id, name, strength_text}]."""
+        if self._client is None or not medicine_id:
+            return []
+        try:
+            links = (
+                self._client.table("medicine_ingredients")
+                .select("ingredient_id,strength_text")
+                .eq("medicine_id", medicine_id)
+                .execute()
+                .data
+                or []
+            )
+            if not links:
+                return []
+            ingredient_ids = [str(link["ingredient_id"]) for link in links if link.get("ingredient_id")]
+            names_by_id: dict[str, str] = {}
+            if ingredient_ids:
+                rows = (
+                    self._client.table("ingredients")
+                    .select("id,name")
+                    .in_("id", ingredient_ids)
+                    .execute()
+                    .data
+                    or []
+                )
+                names_by_id = {str(r["id"]): str(r.get("name") or "") for r in rows}
+            return [
+                {
+                    "id": str(link.get("ingredient_id")),
+                    "name": names_by_id.get(str(link.get("ingredient_id")), ""),
+                    "strength_text": link.get("strength_text"),
+                }
+                for link in links
+            ]
+        except Exception as exc:
+            logger.warning("ingredients_for_medicine failed: %s", type(exc).__name__)
+            return []
+
+    def identity_mappings_for_medicine(self, medicine_id: str) -> list[dict]:
+        if self._client is None:
+            raise RuntimeError("database not configured")
+        return (
+            self._client.table("medicine_identity_mappings")
+            .select(self._MAPPING_SELECT)
+            .eq("medicine_id", medicine_id)
+            .execute()
+            .data
+            or []
+        )
+
+    def stage_identity_mappings(self, medicine_id: str, mappings: list[dict], actor: str | None) -> dict:
+        """Stage pending_review RxNorm proposals for one medicine.
+
+        Idempotent per (kind, RxCUI, release_version): already-known
+        proposals are counted as skipped, never duplicated or revived.
+        If any accepted mapping exists for the medicine, nothing is
+        staged (manually reviewed identity is never overwritten).
+        Returns {"staged": [...], "skipped_existing": int, "protected": bool}.
+        """
+        if self._client is None:
+            raise RuntimeError("database not configured")
+        existing = self.identity_mappings_for_medicine(medicine_id)
+        if any(m.get("review_status") == "accepted" for m in existing):
+            return {"staged": [], "skipped_existing": 0, "protected": True}
+        known = {
+            (str(m.get("mapping_kind")), str(m.get("proposed_rxcui")), str(m.get("release_version")))
+            for m in existing
+        }
+        staged: list[dict] = []
+        skipped = 0
+        for mapping in mappings:
+            kind = mapping.get("mapping_kind")
+            classification = mapping.get("match_classification")
+            if kind not in IDENTITY_MAPPING_KINDS:
+                raise ValueError(f"unknown mapping_kind: {kind!r}")
+            if classification not in IDENTITY_MAPPING_CLASSIFICATIONS:
+                raise ValueError(f"unknown match_classification: {classification!r}")
+            key = (kind, str(mapping.get("proposed_rxcui")), str(mapping.get("release_version")))
+            if key in known:
+                skipped += 1
+                continue
+            inserted = (
+                self._client.table("medicine_identity_mappings")
+                .insert(
+                    {
+                        "medicine_id": medicine_id,
+                        "mapping_kind": kind,
+                        "proposed_rxcui": str(mapping["proposed_rxcui"]),
+                        "proposed_name": mapping.get("proposed_name"),
+                        "tty": mapping.get("tty"),
+                        "match_classification": classification,
+                        "match_score": mapping.get("match_score"),
+                        "ingredient_rxcui": mapping.get("ingredient_rxcui"),
+                        "ingredient_name": mapping.get("ingredient_name"),
+                        "ndc_count": mapping.get("ndc_count"),
+                        "release_version": mapping["release_version"],
+                        "endpoint": mapping["endpoint"],
+                        "retrieved_at": mapping["retrieved_at"],
+                        "review_status": "pending_review",
+                        "reviewer": None,
+                        "reviewed_at": None,
+                        "review_notes": mapping.get("review_notes"),
+                    }
+                )
+                .execute()
+                .data
+                or []
+            )
+            if inserted:
+                staged.append(inserted[0])
+                known.add(key)
+        if staged:
+            self._record_audit(
+                medicine_id,
+                "identity_enrichment_proposed",
+                actor,
+                {
+                    "staged": len(staged),
+                    "skipped_existing": skipped,
+                    "release_version": mappings[0].get("release_version") if mappings else None,
+                },
+            )
+        return {"staged": staged, "skipped_existing": skipped, "protected": False}
+
+    def list_pending_identity_mappings(self, limit: int = 50) -> list[dict]:
+        if self._client is None:
+            raise RuntimeError("database not configured")
+        return (
+            self._client.table("medicine_identity_mappings")
+            .select(self._MAPPING_SELECT)
+            .eq("review_status", "pending_review")
+            .limit(limit)
+            .execute()
+            .data
+            or []
+        )
+
+    def review_identity_mapping(
+        self, mapping_id: str, reviewer: str, decision: str, reason: str | None = None
+    ) -> dict:
+        """Accept or reject one pending mapping; stamps reviewer + time."""
+        if decision not in ("accepted", "rejected"):
+            raise ValueError("decision must be 'accepted' or 'rejected'")
+        if decision == "rejected" and not (reason and reason.strip()):
+            raise ValueError("a rejection reason is required")
+        row = self._fetch_one("medicine_identity_mappings", mapping_id)
+        if row is None:
+            raise ValueError(f"identity mapping {mapping_id} not found")
+        if row.get("review_status") != "pending_review":
+            raise ValueError(f"cannot review a {row.get('review_status')} mapping")
+        if decision == "accepted":
+            # One accepted identity per (medicine, kind): a stale proposal
+            # from an earlier release (or a second candidate) must never
+            # become a duplicate accepted mapping alongside the reviewed
+            # one. Rejecting stale rows remains allowed (cleanup only).
+            existing_accepted = (
+                self._client.table("medicine_identity_mappings")
+                .select("id")
+                .eq("medicine_id", row.get("medicine_id"))
+                .eq("mapping_kind", row.get("mapping_kind"))
+                .eq("review_status", "accepted")
+                .limit(1)
+                .execute()
+                .data
+                or []
+            )
+            if existing_accepted:
+                raise ValueError(
+                    "medicine already has an accepted "
+                    f"{row.get('mapping_kind')} identity mapping; "
+                    "refusing to create a duplicate accepted mapping"
+                )
+        updated = self._update(
+            "medicine_identity_mappings",
+            mapping_id,
+            {
+                "review_status": decision,
+                "reviewer": reviewer,
+                "reviewed_at": _now_iso(),
+                "review_notes": reason,
+            },
+        )
+        self._record_audit(
+            str(row.get("medicine_id")),
+            "identity_mapping_reviewed",
+            reviewer,
+            {"mapping_id": mapping_id, "decision": decision, "proposed_rxcui": row.get("proposed_rxcui")},
+        )
+        return updated
+
+    def accepted_identity_rxcui(self, medicine_id: str, kind: str = "generic") -> str | None:
+        """The manually accepted RxCUI for (medicine, kind), if any."""
+        if self._client is None:
+            return None
+        rows = (
+            self._client.table("medicine_identity_mappings")
+            .select("proposed_rxcui")
+            .eq("medicine_id", medicine_id)
+            .eq("mapping_kind", kind)
+            .eq("review_status", "accepted")
+            .limit(1)
+            .execute()
+            .data
+            or []
+        )
+        return str(rows[0]["proposed_rxcui"]) if rows else None
 
     def _fetch_one(self, table: str, row_id: str) -> dict | None:
         if self._client is None:

@@ -197,3 +197,22 @@ class ReviewService:
     def rollback_run(self, actor: ReviewerIdentity, run_id: str) -> int:
         self._require_role(actor, "admin")
         return self._repository.rollback_run(run_id, actor=actor.name)
+
+    # -- RxNorm identity mapping decisions (Phase 2.6) ---------------------------
+    #
+    # Terminology review only: accepting a mapping records the reviewed
+    # RxCUI for a medicine; it verifies no claim and publishes nothing.
+
+    def list_pending_identity_mappings(self, actor: ReviewerIdentity, limit: int = 50) -> list[dict]:
+        self._require_reviewer(actor)
+        return self._repository.list_pending_identity_mappings(limit=limit)
+
+    def accept_identity_mapping(self, actor: ReviewerIdentity, mapping_id: str) -> dict:
+        self._require_reviewer(actor)
+        return self._repository.review_identity_mapping(mapping_id, actor.name, "accepted")
+
+    def reject_identity_mapping(self, actor: ReviewerIdentity, mapping_id: str, reason: str) -> dict:
+        self._require_reviewer(actor)
+        if not reason or not reason.strip():
+            raise ValueError("a rejection reason is required")
+        return self._repository.review_identity_mapping(mapping_id, actor.name, "rejected", reason)

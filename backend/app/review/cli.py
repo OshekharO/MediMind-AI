@@ -82,6 +82,16 @@ def build_parser() -> argparse.ArgumentParser:
     rollback_publication.add_argument("--reason", default=None)
     rollback_run = sub.add_parser("rollback-run", help="admin only")
     rollback_run.add_argument("run_id")
+
+    pending_mappings = sub.add_parser("pending-mappings", help="list pending RxNorm identity mappings")
+    pending_mappings.add_argument("--limit", type=int, default=50)
+    accept_mapping = sub.add_parser("accept-mapping")
+    accept_mapping.add_argument("mapping_id")
+    reject_mapping = sub.add_parser("reject-mapping")
+    reject_mapping.add_argument("mapping_id")
+    reject_mapping.add_argument("--reason", required=True)
+    enrich = sub.add_parser("enrich", help="propose RxNorm identity mappings for a medicine (reviewer)")
+    enrich.add_argument("medicine_id")
     return parser
 
 
@@ -115,6 +125,22 @@ def _run(service: ReviewService, actor: ReviewerIdentity, args) -> object:
         return service.rollback_publication(actor, args.medicine_id, args.reason)
     if command == "rollback-run":
         return service.rollback_run(actor, args.run_id)
+    if command == "pending-mappings":
+        return service.list_pending_identity_mappings(actor, limit=args.limit)
+    if command == "accept-mapping":
+        return service.accept_identity_mapping(actor, args.mapping_id)
+    if command == "reject-mapping":
+        return service.reject_identity_mapping(actor, args.mapping_id, args.reason)
+    if command == "enrich":
+        # Enrichment only stages pending_review terminology proposals;
+        # it never verifies or publishes anything.
+        from dataclasses import asdict
+
+        from app.ingestion.identity_enrichment import IdentityEnrichmentService
+
+        service._require_reviewer(actor)
+        enrichment = IdentityEnrichmentService(service._repository)
+        return asdict(enrichment.enrich_medicine(args.medicine_id, actor=actor.name))
     raise ValueError(f"unknown command {command}")
 
 

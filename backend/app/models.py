@@ -54,6 +54,22 @@ SOURCE_REVIEW_STATUSES = ("pending_review", "verified", "rejected")
 # Licence/reuse decision for a source, distinct from authenticity review.
 LICENCE_STATUSES = ("unknown", "permitted", "restricted")
 
+# RxNorm identity-enrichment mappings (Phase 2.6). Terminology only: an
+# accepted mapping records that an RxCUI denotes a medicine's identity. It
+# creates no clinical claims and never verifies or publishes anything.
+IDENTITY_MAPPING_KINDS = ("generic", "brand", "ingredient")
+
+IDENTITY_MAPPING_CLASSIFICATIONS = (
+    "exact_name",
+    "approximate",
+    "ambiguous",
+    "deprecated_remapped",
+    "strength_form_mismatch",
+    "related",
+)
+
+IDENTITY_MAPPING_REVIEW_STATUSES = ("pending_review", "accepted", "rejected")
+
 
 @dataclass(frozen=True)
 class IngredientRecord:
