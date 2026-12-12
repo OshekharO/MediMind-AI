@@ -1,7 +1,7 @@
 """Migration manifest consistency check (Phase 3.1, stdlib only).
 
-Verifies that supabase/migrations/ contains exactly the 13 expected
-files in the documented application order, prints a SHA-256 manifest,
+Verifies that supabase/migrations/ contains exactly the expected files
+in the documented application order, prints a SHA-256 manifest,
 and asserts the load-bearing fragments (search_path pinning, F3 RPC
 lockdown) plus the absence of data-destroying statements (DROP TABLE,
 DROP COLUMN, TRUNCATE, DELETE FROM) anywhere in the chain.
@@ -38,6 +38,8 @@ EXPECTED = [
     "20261212240000_phase49_evidence_artifacts.sql",
     # Phase 4.9.1 provider swap to Supabase Storage: prepared locally.
     "20261212250000_phase491_supabase_storage_provider.sql",
+    # Phase 4.10 Stage C artifact lifecycle removal: prepared locally.
+    "20261212260000_phase410_artifact_lifecycle.sql",
 ]
 
 DESTRUCTIVE_MARKERS = ("drop table", "drop column", "truncate", "delete from")
@@ -88,6 +90,13 @@ def main() -> int:
     snapshot = texts.get("20261212190000_phase29_identity_snapshot.sql", "")
     if "revoke all on function public.identity_candidates_for_terms(text[], text) from public;" not in snapshot:
         failures.append("phase29 snapshot migration missing PUBLIC revoke")
+
+    lifecycle = texts.get("20261212260000_phase410_artifact_lifecycle.sql", "")
+    for needle in ("artifact_purpose", "lifecycle_status", "synthetic_test",
+                   "artifacts.lifecycle.remove", "removal_requested",
+                   "removal_executed", "removal_verified", "removal_failed"):
+        if needle not in lifecycle:
+            failures.append(f"phase410 lifecycle migration missing {needle!r}")
 
     if failures:
         print("\nMANIFEST CHECK: FAIL")

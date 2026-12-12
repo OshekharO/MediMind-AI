@@ -7,7 +7,13 @@ import zipfile
 import pytest
 
 from app.ingestion.artifacts import (
+    LEGACY_B7_ARTIFACT_ID,
+    LEGACY_B7_FILENAME,
+    LEGACY_B7_SHA256,
+    LEGACY_B7_SIZE_BYTES,
+    LEGACY_B7_STORAGE_PROVIDER,
     ArtifactIntegrityError,
+    ArtifactService,
     ArtifactStoreUnavailable,
     ArtifactValidationFailed,
     LocalFilesystemStore,
@@ -81,6 +87,16 @@ def test_local_store_rejects_traversal_keys(tmp_path):
             store.get(bad)
 
 
+def test_local_store_remove_exact_key_only(tmp_path):
+    store = LocalFilesystemStore(tmp_path)
+    store.put(_KEY, PDF_BYTES)
+    assert store.remove(_KEY) is True
+    assert store.get(_KEY) is None
+    assert store.remove(_KEY) is False  # already absent: idempotent
+    with pytest.raises(ArtifactValidationFailed):
+        store.remove("../escape")
+
+
 def test_cli_refuses_without_explicit_database_url(monkeypatch):
     monkeypatch.delenv("DATABASE_URL", raising=False)
     assert artifacts_main(["inventory"]) == 2
@@ -128,6 +144,12 @@ class _FakeBucket:
 
     def exists(self, path):
         return path in self.objects
+
+    def remove(self, paths):
+        removed = [{"name": p} for p in paths if p in self.objects]
+        for path in paths:
+            self.objects.pop(path, None)
+        return removed
 
     def list(self, folder=None):
         folder = folder or ""
@@ -204,3 +226,46 @@ def test_supabase_store_rejects_bad_keys_and_unconfigured():
     unconfigured = SupabaseStorageStore("", "")
     with pytest.raises(ArtifactStoreUnavailable):
         unconfigured.get(_KEY)
+
+
+def test_supabase_store_remove_exact_key():
+    store, _client = _supabase_store()
+    other = "artifacts/" + "b" * 64 + "/12345678-1234-1234-1234-123456789abc"
+    store.put(_KEY, PDF_BYTES)
+    store.put(other, b"%PDF-1.7 other")
+    assert store.remove(_KEY) is True
+    assert store.get(_KEY) is None
+    assert store.get(other) == b"%PDF-1.7 other"  # untouched
+    assert store.remove(_KEY) is False  # already absent
+    with pytest.raises(ArtifactValidationFailed):
+        store.remove("artifacts/notasha/x")
+
+
+# --- Phase 4.10 Stage C: legacy B7 exception matcher -------------------------
+
+
+def _legacy_row(**overrides):
+    row = {
+        "id": LEGACY_B7_ARTIFACT_ID,
+        "original_filename": LEGACY_B7_FILENAME,
+        "sha256": LEGACY_B7_SHA256,
+        "file_size_bytes": LEGACY_B7_SIZE_BYTES,
+        "storage_provider": LEGACY_B7_STORAGE_PROVIDER,
+    }
+    row.update(overrides)
+    return row
+
+
+def test_legacy_b7_matcher_exact_only():
+    assert ArtifactService._is_legacy_b7(_legacy_row()) is True
+    deviations = [
+        {"id": "9c6d87a4-b0ef-4987-974e-90c26a2e4d63"},
+        {"original_filename": "other.pdf"},
+        {"sha256": "0" * 64},
+        {"file_size_bytes": LEGACY_B7_SIZE_BYTES + 1},
+        {"file_size_bytes": str(LEGACY_B7_SIZE_BYTES)},
+        {"storage_provider": "local"},
+        {"id": None},
+    ]
+    for deviation in deviations:
+        assert ArtifactService._is_legacy_b7(_legacy_row(**deviation)) is False, deviation

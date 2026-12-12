@@ -39,6 +39,7 @@ MIGRATIONS = [
     "20261212230000_phase48_review_workflow.sql",
     "20261212240000_phase49_evidence_artifacts.sql",
     "20261212250000_phase491_supabase_storage_provider.sql",
+    "20261212260000_phase410_artifact_lifecycle.sql",
 ]
 DSN = os.environ.get(
     "MEDIMIND_REHEARSAL_DATABASE_URL",
@@ -510,7 +511,7 @@ def main():
         " join public.admin_roles r on r.id=rp.role_id where r.name='Super Admin')"
     )
     roles_count, super_perms = cur.fetchone()
-    check("admin-seed-roles-permissions", roles_count == 5 and super_perms == 10,
+    check("admin-seed-roles-permissions", roles_count == 5 and super_perms == 11,
           f"(roles={roles_count}, super_admin_permissions={super_perms})")
     cur.execute("set role anon")
     expect_error(cur, "rls-anon-no-access-admin-users", "select id from public.admin_users")
@@ -598,6 +599,63 @@ def main():
         " (sha256, original_filename, storage_provider, object_key, mime_type, file_size_bytes)"
         " values (%s,'probe4.pdf','cloudflare_r2','artifacts/probe/key4','application/pdf',123)",
         ("c" * 64,),
+    )
+
+    # --- Phase 4.10 Stage C artifact lifecycle probes ---
+    cur.execute(
+        "select artifact_purpose, lifecycle_status from public.evidence_artifacts where id=%s",
+        (probe_artifact_id,),
+    )
+    check(
+        "evidence-artifact-lifecycle-columns",
+        cur.fetchone() == ("evidence", "active"),
+        "(pre-existing rows default to evidence/active; B7 qualifies only via "
+        "the narrow code-level legacy exception)",
+    )
+    expect_error(
+        cur, "evidence-artifact-purpose-whitelist",
+        "insert into public.evidence_artifacts"
+        " (sha256, original_filename, storage_provider, object_key, mime_type,"
+        " file_size_bytes, artifact_purpose)"
+        " values (%s,'probe5.pdf','local','artifacts/probe/key5','application/pdf',123,'bogus')",
+        ("d" * 64,),
+    )
+    expect_error(
+        cur, "evidence-artifact-lifecycle-whitelist",
+        "update public.evidence_artifacts set lifecycle_status='bogus' where id=%s",
+        (probe_artifact_id,),
+    )
+    cur.execute(
+        "update public.evidence_artifacts set lifecycle_status='removed' where id=%s"
+        " returning lifecycle_status",
+        (probe_artifact_id,),
+    )
+    check("evidence-artifact-lifecycle-removed-value", cur.fetchone()[0] == "removed")
+    cur.execute(
+        "update public.evidence_artifacts set lifecycle_status='active' where id=%s",
+        (probe_artifact_id,),
+    )
+    cur.execute(
+        "select r.name from public.admin_role_permissions rp"
+        " join public.admin_roles r on r.id=rp.role_id"
+        " join public.admin_permissions p on p.id=rp.permission_id"
+        " where p.name='artifacts.lifecycle.remove'"
+    )
+    check(
+        "artifact-lifecycle-permission-super-admin-only",
+        [r[0] for r in cur.fetchall()] == ["Super Admin"],
+    )
+    cur.execute(
+        "insert into public.evidence_artifact_events (artifact_id, actor_id, event_type)"
+        " values (%s,%s,'removal_requested') returning id",
+        (probe_artifact_id, probe_user_id),
+    )
+    check("evidence-artifact-event-removal-types-accepted", cur.fetchone()[0] is not None)
+    expect_error(
+        cur, "evidence-artifact-event-bogus-rejected",
+        "insert into public.evidence_artifact_events (artifact_id, actor_id, event_type)"
+        " values (%s,%s,'bogus_event')",
+        (probe_artifact_id, probe_user_id),
     )
 
     failed = [name for name, ok in results if not ok]

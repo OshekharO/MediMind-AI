@@ -5,6 +5,11 @@ credentials, bucket names, or object keys, and there are no signed/public
 URLs. Every call requires a Phase 4.7 session + named permission;
 state-changing calls additionally require CSRF + Origin validation.
 Content responses are integrity-checked before a single byte is served.
+
+Phase 4.10 Stage C adds Super Admin-only synthetic-test lifecycle removal
+(`/removal/inspect`, `/removal/confirm`, permission
+`artifacts.lifecycle.remove`): evidence artifacts are never removable
+through this API.
 """
 
 from functools import lru_cache
@@ -22,6 +27,7 @@ from app.admin.router import (
 )
 from app.config import get_settings
 from app.ingestion.artifacts import (
+    ArtifactConflict,
     ArtifactIntegrityError,
     ArtifactMissing,
     ArtifactNotFound,
@@ -76,6 +82,8 @@ def _map_error(exc: Exception) -> HTTPException:
         return HTTPException(status_code=404, detail="Artifact not found.")
     if isinstance(exc, ArtifactMissing):
         return HTTPException(status_code=404, detail="Artifact document is missing from storage.")
+    if isinstance(exc, ArtifactConflict):
+        return HTTPException(status_code=409, detail=str(exc))
     if isinstance(exc, ArtifactIntegrityError):
         return HTTPException(status_code=409, detail="Artifact failed integrity verification.")
     if isinstance(exc, ArtifactValidationFailed):
@@ -107,6 +115,7 @@ async def upload(file: UploadFile = File(...),
                  publication_date: str | None = Form(default=None),
                  retrieved_at: str | None = Form(default=None),
                  jurisdiction: str = Form(default="IN"),
+                 purpose: str = Form(default="evidence"),
                  actor: Actor = Depends(require_permission("sources.manage")),
                  _csrf: None = Depends(csrf_protect),
                  service: ArtifactService = Depends(get_artifact_service)) -> dict:
@@ -118,6 +127,7 @@ async def upload(file: UploadFile = File(...),
             source_organisation=source_organisation, document_title=document_title,
             publication_date=publication_date or None,
             retrieved_at=retrieved_at or None, jurisdiction=jurisdiction,
+            purpose=purpose,
         )
     except (ArtifactValidationFailed, ArtifactStoreUnavailable,
             ArtifactIntegrityError) as exc:
@@ -145,6 +155,43 @@ def verify_artifact(artifact_id: str,
         raise _map_error(exc) from exc
 
 
+class RemovalConfirmRequest(BaseModel):
+    expected_sha256: str = Field(max_length=64)
+    removal_operation_id: str = Field(max_length=64)
+    reason: str = Field(max_length=1000)
+    confirmation_phrase: str = Field(max_length=128)
+
+
+@artifacts_router.post("/{artifact_id}/removal/inspect")
+def inspect_artifact_removal(artifact_id: str,
+                             actor: Actor = Depends(require_permission("artifacts.lifecycle.remove")),
+                             _csrf: None = Depends(csrf_protect),
+                             service: ArtifactService = Depends(get_artifact_service)) -> dict:
+    try:
+        return service.inspect_removal(artifact_id, str(actor.user_id))
+    except (ArtifactNotFound, ArtifactValidationFailed, ArtifactConflict,
+            ArtifactIntegrityError, ArtifactStoreUnavailable) as exc:
+        raise _map_error(exc) from exc
+
+
+@artifacts_router.post("/{artifact_id}/removal/confirm")
+def confirm_artifact_removal(artifact_id: str, body: RemovalConfirmRequest,
+                             actor: Actor = Depends(require_permission("artifacts.lifecycle.remove")),
+                             _csrf: None = Depends(csrf_protect),
+                             service: ArtifactService = Depends(get_artifact_service)) -> dict:
+    try:
+        return service.confirm_removal(
+            artifact_id, str(actor.user_id),
+            expected_sha256=body.expected_sha256,
+            removal_operation_id=body.removal_operation_id,
+            reason=body.reason,
+            confirmation_phrase=body.confirmation_phrase,
+        )
+    except (ArtifactNotFound, ArtifactValidationFailed, ArtifactConflict,
+            ArtifactIntegrityError, ArtifactStoreUnavailable) as exc:
+        raise _map_error(exc) from exc
+
+
 class LinkRequest(BaseModel):
     item_id: str = Field(max_length=128)
     locator: str = Field(default="", max_length=500)
@@ -157,7 +204,7 @@ def link_artifact(artifact_id: str, body: LinkRequest,
                   service: ArtifactService = Depends(get_artifact_service)) -> dict:
     try:
         return service.link(artifact_id, body.item_id, body.locator, str(actor.user_id))
-    except ArtifactNotFound as exc:
+    except (ArtifactNotFound, ArtifactConflict) as exc:
         raise _map_error(exc) from exc
 
 
