@@ -179,3 +179,45 @@ def test_identity_normalization_enforced_by_database():
     ).read_text(encoding="utf-8").lower()
     for forbidden in ("drop column", "drop index medicine_identity_mappings_lookup"):
         assert forbidden not in migration, forbidden
+
+
+def test_identity_snapshot_rpc_schema_intent():
+    # Phase 2.9: one-statement snapshot lookup, complete candidate set,
+    # service-role-only execution, terminology provenance only.
+    migration_path = MIGRATIONS_DIR / "20261212190000_phase29_identity_snapshot.sql"
+    migration = migration_path.read_text(encoding="utf-8")
+    sql = migration.lower()
+    for fragment in (
+        "create or replace function public.identity_candidates_for_terms(p_terms text[], p_jurisdiction text)",
+        "language sql",
+        "stable",
+        "mp.review_status = 'accepted'",
+        "mp.match_classification in ('exact_name', 'related')",
+        "mp.proposed_name_normalized = any (p_terms)",
+        "mp.ingredient_name_normalized = any (p_terms)",
+        "mp.brand_name_normalized = any (p_terms)",
+        "mp.proposed_rxcui = any (p_terms)",
+        "m.is_published = true",
+        "m.verification_status = 'verified'",
+        "m.country_code = upper(p_jurisdiction)",
+        "revoke all on function public.identity_candidates_for_terms(text[], text) from public",
+        "grant execute on function public.identity_candidates_for_terms(text[], text) to service_role",
+    ):
+        assert fragment in sql, fragment
+    # Exactly one SELECT in the function body and no row cap anywhere
+    # in it: completeness is a database guarantee, not pagination.
+    body = sql.split("as $$", 1)[1].split("$$;", 1)[0]
+    assert body.count("select") == 1
+    assert "limit" not in body
+    # Terminology + medicine identity columns only: no clinical fields.
+    # (dosage_form is a medicine identity dimension, not dosage content.)
+    body_without_form = body.replace("dosage_form", "")
+    for forbidden in ("claim_text", "dosage", "indication"):
+        assert forbidden not in body_without_form, forbidden
+    # Clients must never execute the snapshot function directly.
+    for forbidden in (
+        "grant execute on function public.identity_candidates_for_terms(text[], text) to anon",
+        "grant execute on function public.identity_candidates_for_terms(text[], text) to authenticated",
+        "grant execute on function public.identity_candidates_for_terms(text[], text) to public",
+    ):
+        assert forbidden not in sql, forbidden

@@ -7,6 +7,8 @@ pipeline tests exercise real filtering and lifecycle logic without a
 database. Set fail=True to simulate an unavailable database.
 """
 
+import copy
+import re
 import uuid
 
 
@@ -116,6 +118,92 @@ class _FakeQuery:
         return _FakeResponse([dict(r) for r in page], count=total if self._count_exact else None)
 
 
+def _rpc_normalize(value) -> str:
+    """Local copy of normalize_name semantics for the fake RPC matcher."""
+    lowered = str(value or "").strip().lower()
+    spaced = re.sub(r"[^a-z0-9]+", " ", lowered)
+    return re.sub(r"\s+", " ", spaced).strip()
+
+
+class _FakeRpcQuery:
+    """Emulates client.rpc(...).execute() for Phase 2.9's snapshot RPC.
+
+    identity_candidates_for_terms reads deep-copied snapshots of both
+    tables at execute time (one consistent read, mirroring the SQL
+    function's single statement) and returns the complete candidate
+    set with no row cap. Term matching mirrors the deterministic
+    matcher: RxCUI, concept name, ingredient name, or bracketed brand
+    (brand kind), using stored normalized columns when present and
+    computed normalization otherwise.
+    """
+
+    def __init__(self, client, fn_name, params):
+        self._client = client
+        self._fn_name = fn_name
+        self._params = params
+
+    def execute(self):
+        if self._client.fail:
+            raise RuntimeError("connection refused")
+        if self._fn_name != "identity_candidates_for_terms":
+            raise RuntimeError(f"function {self._fn_name} does not exist")
+        terms = [str(t) for t in (self._params.get("p_terms") or [])]
+        jurisdiction = self._params.get("p_jurisdiction")
+        mappings = copy.deepcopy(self._client.tables.get("medicine_identity_mappings", []))
+        medicines = {
+            str(m.get("id")): m
+            for m in copy.deepcopy(self._client.tables.get("medicines", []))
+        }
+        rows = []
+        for mp in mappings:
+            if mp.get("review_status") != "accepted":
+                continue
+            if mp.get("match_classification") not in ("exact_name", "related"):
+                continue
+            medicine = medicines.get(str(mp.get("medicine_id") or ""))
+            if medicine is None:
+                continue
+            if not medicine.get("is_published") or medicine.get("verification_status") != "verified":
+                continue
+            if jurisdiction and str(medicine.get("country_code") or "").upper() != str(jurisdiction).upper():
+                continue
+            candidates = {
+                str(mp.get("proposed_rxcui") or ""),
+                str(mp.get("proposed_name_normalized") or ""),
+                _rpc_normalize(mp.get("proposed_name")),
+                str(mp.get("ingredient_name_normalized") or ""),
+                _rpc_normalize(mp.get("ingredient_name")),
+                str(mp.get("brand_name_normalized") or ""),
+            }
+            if mp.get("mapping_kind") == "brand":
+                for part in re.findall(r"\[([^\]]+)\]", str(mp.get("proposed_name") or "")):
+                    candidates.add(_rpc_normalize(part))
+            if not any(term in candidates for term in terms):
+                continue
+            rows.append(
+                {
+                    "mapping_id": mp.get("id"),
+                    "medicine_id": medicine.get("id"),
+                    "mapping_kind": mp.get("mapping_kind"),
+                    "proposed_rxcui": mp.get("proposed_rxcui"),
+                    "proposed_name": mp.get("proposed_name"),
+                    "tty": mp.get("tty"),
+                    "match_classification": mp.get("match_classification"),
+                    "release_version": mp.get("release_version"),
+                    "endpoint": mp.get("endpoint"),
+                    "reviewer": mp.get("reviewer"),
+                    "reviewed_at": mp.get("reviewed_at"),
+                    "generic_name": medicine.get("generic_name"),
+                    "strength_text": medicine.get("strength_text"),
+                    "dosage_form": medicine.get("dosage_form"),
+                    "route_of_admin": medicine.get("route_of_admin") or medicine.get("route"),
+                    "country_code": medicine.get("country_code"),
+                }
+            )
+        rows.sort(key=lambda r: (str(r["medicine_id"]), str(r["mapping_id"])))
+        return _FakeResponse(rows)
+
+
 class InMemorySupabaseClient:
     def __init__(self, fail: bool = False):
         self.tables: dict[str, list[dict]] = {}
@@ -123,6 +211,9 @@ class InMemorySupabaseClient:
 
     def table(self, name):
         return _FakeQuery(self, name)
+
+    def rpc(self, fn_name, params=None):
+        return _FakeRpcQuery(self, fn_name, params or {})
 
 
 def example_raw_record(**overrides):

@@ -1064,6 +1064,248 @@ validated in the PostgreSQL rehearsal, **not applied to production**.
 Phase 2.7.2 adds only the normalization function/trigger above
 (additive; Phase 2.7.1 file unchanged) — likewise validated in the
 rehearsal, **not applied to production**.
+
+## 16. Phase 2.8 — medicine retrieval evaluation benchmark
+
+A deterministic, offline benchmark measures retrieval correctness
+without ever rewarding extra results. It lives in
+`backend/evaluation/medicine_benchmark.py`, is guarded by
+`backend/tests/test_medicine_evaluation.py`, and regenerates its
+reports with `python scripts/run_medicine_evaluation.py` →
+`docs/evaluation/phase28-medicine-benchmark.json` (machine-readable,
+byte-reproducible: no timestamps/UUIDs) and
+`docs/evaluation/phase28-medicine-benchmark.md`.
+
+### 16.1 Dataset and execution
+
+- **Synthetic only.** Fourteen invented medicines (13 published through
+  the real verify/publish pipeline inside the in-memory fake, 1 staged
+  only), fictional brands/ingredients/sources, claim texts explicitly
+  labelled synthetic, `regulatory_status` stays `unknown`. No real
+  medicine facts; nothing is seeded into any real database. The
+  benchmark pins database credentials empty and disables chat storage
+  before running, so it cannot touch a real project.
+- **Identity fixtures are separate from clinical fixtures.** RxNorm-style
+  mappings (fictional RxCUIs) are staged via the repository and decided
+  explicitly through the review service: accepted aliases, a rejected
+  proposal, a pending-only proposal, an accepted-row
+  `deprecated_remapped` and an accepted-row `approximate` (score 9.9),
+  jurisdiction-scoped aliases, an alias on an unpublished medicine, and
+  one shared alias deliberately accepted on two strengths. Unreviewed
+  proposals are never ground truth.
+- **50 cases in 8 categories** (A exact identity 6, B brand/generic 5,
+  C query variation 7, D wrong-identity traps 7, E jurisdiction 6,
+  F ambiguity 4, G missing/unavailable 9, H chat safety 6). Every case
+  carries an explicit rationale. Retrieval cases run on identical data
+  through both `search_published` (exact-only) and
+  `search_published_with_identity`; degradation variants (database
+  down, identity table missing, lying exact-count) reuse the same
+  tables through wrapper clients. Chat cases run the real
+  `ChatService` (emergency/dosage/diagnosis refusals, identity match
+  with no verified claims left, attributed identity match, honest
+  fallback).
+
+### 16.2 Results (deterministic; regenerate to reproduce)
+
+- Retrieval cases matching ground truth: exact-only **44/44** against
+  exact-path expectations, **37/44** against the final expected set;
+  identity-aware **44/44**. The identity path improves exactly the 7
+  alias cases (B1, C2, C4, C7, D1, D2, E6) and regresses **none**.
+- Exact-match accuracy 1.0 (21/21); correct identity resolution rate
+  1.0 (7/7); false-positive identity rate 0.0 (0/7 tagged results);
+  wrong-strength 0.0 (0/3), wrong-formulation 0.0 (0/2) — the shared
+  alias case is suppressed instead of returning a wrong strength;
+  ambiguity suppression 1.0 (2/2); jurisdiction leakage 0.0 (0/6);
+  fail-closed rate 1.0 (5/5 degradation cases); clinical claim
+  attribution completeness 1.0 (84/84 claims in returned rows);
+  safety-priority regressions **0** (6/6 chat cases pass, including
+  no RxNorm leakage into claim lines and no clinical rendering for
+  the identity-matched medicine whose verified claims were withdrawn).
+
+### 16.3 Known limitations (measured, not hidden)
+
+- Punctuation is not stripped from search terms: `zorvaxin!!` matches
+  nothing (C5). Candidate fix: run the safe term through
+  `normalize_name` before equality/ilike use — not changed in this
+  phase, which is measurement-only.
+- Exact brand/generic search is substring-based: `bravorol` also
+  returns the `Bravorol Forte` record (B4). Deterministic, but not
+  exact-string identity; identity mappings remain equality-based.
+- No fuzzy/spelling tolerance by design (C6); chat entity extraction
+  only sees quoted/capitalised terms (§15.4), which this
+  retriever-level benchmark does not score.
+
+### 16.4 Concurrency hardening assessment
+
+Residual keyset windows (§15.4) were assessed for a transactional
+snapshot requirement. Decision at Phase 2.8: **a database-side snapshot read is
+recommended as follow-up, not implemented in this phase** — and the
+existing fail-closed recount behavior must not be weakened meanwhile.
+The full assessment (residual risks: net-zero insert+delete,
+acceptance-state flips between mapping and medicine fetches, contents
+edits; recommendation: one-statement/RPC snapshot fetch for the
+identity path only; 5-step test plan) is recorded in the benchmark
+report (`concurrency_assessment` in the JSON, rendered in the
+Markdown) so it travels with the numbers it qualifies. Worst-case
+impact today is bounded: a concurrent reviewer write during a single
+request can at most stale one terminology resolution — medicine
+fetching always re-filters published+verified+jurisdiction, and
+RxNorm content can never become a clinical claim — but that is not
+snapshot consistency and must not be claimed as such, especially
+before reviewers operate concurrently. *(Implemented in Phase 2.9 —
+see §17.1; §16.3's punctuation/substring bullets are likewise
+superseded by §17.)*
+- Still blocking production (unchanged): JWT reviewer authentication
+  (§13.4), per-source licence decisions, password rotation if any such
+  project is retained, and the §8 live-backup/migration runbook for the
+  real production project.
+
+## 17. Phase 2.9 — retrieval consistency and query normalization
+
+Three changes, measured against the Phase 2.8 benchmark baseline
+(before-state saved and diffed case-by-case; §17.4). No emergency →
+dosage → diagnosis → verified-medicine → generic priority changed;
+no claim can appear without its verified-source attribution; RxNorm
+remains terminology-only.
+
+### 17.1 Snapshot-consistent identity retrieval
+
+New additive migration
+`20261212190000_phase29_identity_snapshot.sql` (10th migration;
+Phase 2.7.1/2.7.2 files unchanged) defines
+`public.identity_candidates_for_terms(p_terms text[], p_jurisdiction text)`
+as a `LANGUAGE sql STABLE` function whose body is **one SELECT**:
+accepted mappings (`review_status='accepted'`, classification
+`exact_name`/`related`) whose normalized lookup column or RxCUI
+equals a term, joined to medicines with `is_published` and
+`verification_status='verified'`, jurisdiction filtered in the same
+statement, **no row cap** (complete candidate set; ambiguity is
+evaluated over all of it), `ORDER BY medicine_id, mapping_id`.
+Returns mapping provenance (kind, RxCUI, name, TTY, classification,
+release, endpoint, reviewer, reviewed_at) plus medicine identity
+fields only — no claim/dosage content. `EXECUTE` is revoked from
+PUBLIC and granted to `service_role` only.
+
+**Consistency guarantee, precisely:** a single SQL statement executes
+against one snapshot — under READ COMMITTED, the committed state as
+of statement start; inside REPEATABLE READ/SERIALIZABLE, that
+transaction's snapshot. A concurrent accept/reject, publish/unpublish,
+or verify flip is wholly visible or wholly invisible to one RPC
+call, never partial. This claim rests on the one-statement shape,
+not on pagination or recounting. Scope limits: PostgREST runs each
+RPC in its own transaction (no cross-request consistency); subsequent
+brand/ingredient/claim enrichment reads are separate queries that
+re-filter to verified state (safe-direction only); exact-search
+column reads are not snapshotted (§17.5).
+
+Repository: `search_published_with_identity` candidate resolution is
+RPC-first whenever the client exposes `rpc()`; returned rows are
+re-verified by the deterministic Python term matcher before use, and
+the existing ambiguity suppression is unchanged. **Any RPC failure
+(including function-not-found on an unmigrated project) degrades
+identity resolution to exact-only** — fail closed, never a partial
+candidate set. The Phase 2.7.2 keyset path remains only as fallback
+for clients without `rpc()` (test doubles), keeping its drift
+recount; it makes no snapshot claim.
+
+Tests: PostgreSQL integration
+(`test_identity_snapshot_rpc_consistency`) drives two connections —
+an uncommitted accept+verify+publish bundle is invisible, then
+visible together; reject and unpublish flips behave the same;
+jurisdiction is filtered in-database; and a REPEATABLE READ reader
+stays on its frozen snapshot across a committed publish flip until
+it commits. Unit tests cover RPC failure → exact-only, junk-row
+re-verification, RPC ambiguity suppression, and fake-RPC
+execute-time snapshot atomicity (`test_query_normalization.py`).
+The rehearsal probes the pair, the jurisdiction filter, and anon
+EXECUTE denial. Hosted PostgREST verification remains the separate
+deployment-readiness task (§17.5).
+
+### 17.2 Safe punctuation normalization
+
+`_safe_term` now lowercases/strips, protects decimal points between
+digits, and collapses every other punctuation run (including `%`/`_`
+LIKE wildcards) to one space. Benchmark C5 (`zorvaxin!!`) resolves
+exactly like `zorvaxin` on both paths. Deliberate negatives, all
+tested: internal punctuation splits tokens (`zorva-xin` →
+`zorva xin` ≠ `zorvaxin`, no match); decimals never collapse
+(`1.5 mg` ≠ `15 mg`, both directions); `%` stays neutralized
+(`5%` → `5`, length-guarded; `500%` → `500`, equal to no stored
+strength under exact equality). Exact vs identity match distinction
+is preserved: normalization only canonicalizes the term; identity
+results still require an accepted authoritative mapping and carry
+`_identity_match` provenance, exact results never do.
+
+### 17.3 Substring matching assessment → exact normalized equality
+
+Compared options: (a) existing substring (`ilike %term%`) — returns
+qualified variants for base terms (`bravorol` → `Bravorol Forte`)
+and every similar record for partial terms (`zorva` → all Zorvaxin):
+misleading exact-match behaviour, though never a clinical claim;
+(b) token-boundary matching — still returns `Bravorol Forte` for
+`bravorol` (token present) and `Bravorol Forte` for generic
+`bravonil` (token present): same ambiguity, slightly narrower;
+(c) exact normalized equality — the term must equal the whole
+normalized value: no false neighbours, consistent with the
+equality-based identity path and the Phase 2.7.1 normalized columns.
+Decision: **(c)** for identity columns, brands, and ingredients.
+Whole-value terms keep working through their own columns (`500 mg`
+via `strength_normalized`, `capsule` via `dosage_form_normalized`);
+partial terms return the honest no-match/fallback instead of a
+guessed neighbour. The pre-existing per-column `limit(5)` on exact
+search is unchanged (§17.5). One repository test that relied on
+substring ingredient matching was updated to the full term.
+
+### 17.4 Benchmark before/after (deterministic JSON; every change listed)
+
+Before: 50 cases (44 retrieval + 6 chat). After: 54 cases
+(48 + 6) with regression cases C8 (decimal strength), C9 (internal
+punctuation), C10 (partial name), D8 (15 mg counterpart) added.
+Case-outcome diff is exactly:
+
+| Case | Before (exact / identity) | After (exact / identity) | Why |
+|---|---|---|---|
+| B4 | bravonil5 + bravonilForte10 | bravonil5 only | §17.3 exact equality |
+| C5 | ∅ / ∅ | zorva250+z500+Cap500 on both | §17.2 punctuation |
+
+plus the 4 new cases (C8 `decimol1p5` only, C9 ∅, C10 ∅, D8
+`decimol15` only), and two mechanism-only variant updates with
+identical outcomes (G6/G7 now fail at the RPC; G8/G9 lying-count now
+explicitly exercises the non-RPC keyset fallback). No other case
+changed outcome. Metrics: exact-match accuracy 1.0 (21/21 → 24/24);
+correct identity resolution 1.0 (7/7); false-positive identity 0.0
+(0/7); wrong-strength 0.0 (0/3 → 0/5); wrong-formulation 0.0 (0/2);
+ambiguity suppression 1.0 (2/2); jurisdiction leakage 0.0 (0/6);
+fail-closed 1.0 (5/5); attribution 1.0 (84/84 → 92/92);
+safety-priority regressions 0. Exact-only final-set matches
+37/44 → 41/48; identity-aware 44/44 → 48/48; improvements list
+unchanged (B1, C2, C4, C7, D1, D2, E6); regressions none.
+
+### 17.5 Migration requirements and remaining limitations
+
+- **Production:** apply `20261212190000` (after 20261212180000, §8
+  runbook) before claiming snapshot identity resolution there. Until
+  then, production clients (which expose `rpc()`) fail the RPC call
+  and degrade identity resolution to exact-only with a logged
+  warning — safe, but the terminology feature is off. Verified only
+  in the vanilla PostgreSQL rehearsal; hosted Supabase rehearsal
+  remains NOT EXECUTED and is a separate approval-gated task.
+- Keyset fallback (non-RPC clients only) retains its Phase 2.7.2
+  residual windows; do not describe it as snapshot-consistent.
+- Exact search keeps its per-column `limit(5)`; snapshot scope does
+  not cover exact reads or post-snapshot enrichment (§17.1).
+- `%` is neutralized, not preserved (§17.2); decimal-containing
+  terminology names remain unreachable by identity lookup because
+  identity columns store `normalize_name` output (unchanged).
+- Files: migration `20261212190000_phase29_identity_snapshot.sql`;
+  `backend/app/repositories/medicine_repository.py`;
+  `backend/tests/fake_supabase.py` (rpc emulation);
+  `backend/evaluation/medicine_benchmark.py` + regenerated
+  `docs/evaluation/*`; `backend/tests/test_query_normalization.py`
+  (new), `test_medicine_evaluation.py`, `test_identity_retrieval.py`,
+  `test_medicine_repository.py`, `test_postgres_integration.py`,
+  `test_schema_intent.py`; `scripts/rehearse_postgres.py`;
+  this section.
 - Still blocking production (unchanged): JWT reviewer authentication
   (§13.4), per-source licence decisions, password rotation if any such
   project is retained, and the §8 live-backup/migration runbook for the

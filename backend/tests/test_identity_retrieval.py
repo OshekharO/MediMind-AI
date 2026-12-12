@@ -205,6 +205,10 @@ def test_identity_table_failure_degrades_to_exact(world):
     mid = publish(client, generic_name="Paracetamol")
 
     class IdentityTableFailingClient(InMemorySupabaseClient):
+        # rpc hidden so this exercises the keyset fallback failing on
+        # the missing table (the RPC failure mode is covered separately).
+        rpc = None
+
         def table(self, name):
             if name == "medicine_identity_mappings":
                 raise RuntimeError("relation does not exist")
@@ -362,6 +366,9 @@ def test_pagination_count_mismatch_fails_closed_to_exact(world):
     add_mapping(repo, review, reviewer, mid)
 
     class LyingCountClient(InMemorySupabaseClient):
+        # rpc hidden: this test targets the keyset fallback's recount.
+        rpc = None
+
         def table(self, name):
             query = super().table(name)
             if name == "medicine_identity_mappings":
@@ -402,6 +409,9 @@ def test_insert_during_pagination_fails_closed_to_exact(world):
 
     class InsertingClient(InMemorySupabaseClient):
         """Inserts a matching row behind the keyset cursor after page 1."""
+
+        # rpc hidden: this test targets the keyset fallback's drift detection.
+        rpc = None
 
         def __init__(self):
             super().__init__()

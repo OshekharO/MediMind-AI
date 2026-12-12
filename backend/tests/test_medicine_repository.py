@@ -66,7 +66,9 @@ def test_search_matches_generic_brand_and_ingredient():
     by_brand = repository.search_published(["examplebrand"])
     assert [row["generic_name"] for row in by_brand] == ["ExampleTablet"]
 
-    by_ingredient = repository.search_published(["ingredient"])
+    # Phase 2.9: exact normalized equality — a partial ingredient term
+    # no longer substring-matches (see test_query_normalization.py).
+    by_ingredient = repository.search_published(["example ingredient"])
     assert [row["generic_name"] for row in by_ingredient] == ["ExampleTablet"]
 
 

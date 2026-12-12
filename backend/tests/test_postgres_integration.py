@@ -164,6 +164,109 @@ def test_rls_roles(conn):
         cur.execute("delete from public.medicines where id = any(%s)", ([published_id, pending_id],))
 
 
+def test_identity_snapshot_rpc_consistency(conn):
+    # Phase 2.9: identity_candidates_for_terms reads mappings+medicines
+    # in ONE statement snapshot. Verified: (a) a writer transaction's
+    # accept+verify+publish bundle is never partially visible,
+    # (b) reject/unpublish flips behave the same way, (c) jurisdiction
+    # is filtered inside the database, and (d) a REPEATABLE READ
+    # reader's snapshot stays frozen across a committed writer flip --
+    # the function obeys the calling transaction's snapshot.
+    cur = conn.cursor()
+    medicine_id, _ = _make_medicine(cur, "SnapshotProbe")
+    cur.execute(
+        """
+        insert into public.medicine_identity_mappings (medicine_id, mapping_kind,
+          proposed_rxcui, proposed_name, tty, match_classification,
+          release_version, endpoint, retrieved_at)
+        values (%s, 'generic', '424242', 'Snapshot Term', 'IN', 'exact_name',
+          'synthetic', '/REST/rxcui/424242/properties', now())
+        returning id
+        """,
+        (medicine_id,),
+    )
+    mapping_id = cur.fetchone()[0]
+
+    def rpc(cursor, jurisdiction=None):
+        cursor.execute(
+            "select medicine_id from public.identity_candidates_for_terms(%s::text[], %s)",
+            (["snapshot term"], jurisdiction),
+        )
+        return cursor.fetchall()
+
+    reader = psycopg.connect(DSN, autocommit=False)
+    writer = psycopg.connect(DSN, autocommit=False)
+    rr = None
+    try:
+        rcur, wcur = reader.cursor(), writer.cursor()
+        assert rpc(rcur) == []
+        reader.commit()
+
+        # Uncommitted accept+verify+publish bundle: reader sees nothing
+        # (never mapping-without-medicine or medicine-without-mapping).
+        wcur.execute(
+            "update public.medicine_identity_mappings set review_status='accepted', "
+            "reviewer='Snapshot Writer', reviewed_at=now() where id=%s",
+            (mapping_id,),
+        )
+        wcur.execute(
+            "update public.medicines set verification_status='verified', "
+            "verified_by='Snapshot Writer', verified_at=now(), is_published=true where id=%s",
+            (medicine_id,),
+        )
+        assert rpc(rcur) == []
+        writer.commit()
+        assert rpc(rcur) == [(medicine_id,)]  # both flips visible together
+        reader.commit()
+
+        # Jurisdiction is enforced inside the statement.
+        assert rpc(rcur, "US") == []
+        assert rpc(rcur, "IN") == [(medicine_id,)]
+        reader.commit()
+
+        # Reject flip: invisible while uncommitted, visible after commit.
+        wcur.execute(
+            "update public.medicine_identity_mappings set review_status='rejected' where id=%s",
+            (mapping_id,),
+        )
+        assert rpc(rcur) == [(medicine_id,)]
+        writer.commit()
+        assert rpc(rcur) == []
+        reader.commit()
+
+        # Unpublish flip likewise (mappings accepted again first).
+        wcur.execute(
+            "update public.medicine_identity_mappings set review_status='accepted' where id=%s",
+            (mapping_id,),
+        )
+        writer.commit()
+        assert rpc(rcur) == [(medicine_id,)]
+        reader.commit()
+        wcur.execute("update public.medicines set is_published=false where id=%s", (medicine_id,))
+        assert rpc(rcur) == [(medicine_id,)]
+        writer.commit()
+        assert rpc(rcur) == []
+        reader.commit()
+
+        # REPEATABLE READ: writer publishes; frozen reader still sees
+        # the old snapshot until it commits.
+        rr = psycopg.connect(DSN, autocommit=False)
+        rr.set_isolation_level(psycopg.IsolationLevel.REPEATABLE_READ)
+        rrcur = rr.cursor()
+        assert rpc(rrcur) == []
+        wcur.execute("update public.medicines set is_published=true where id=%s", (medicine_id,))
+        writer.commit()
+        assert rpc(rrcur) == []  # frozen snapshot governs the function
+        rr.commit()
+        assert rpc(rrcur) == [(medicine_id,)]
+        rr.commit()
+    finally:
+        for connection in (rr, reader, writer):
+            if connection is not None:
+                connection.close()
+        cur.execute("delete from public.medicines where id=%s", (medicine_id,))
+
+
 def test_identity_mapping_normalization_trigger(conn):
     # Phase 2.7.2: the database trigger recomputes the normalized lookup
     # columns on every write, whatever the client sent (direct SQL here

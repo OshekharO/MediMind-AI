@@ -32,6 +32,7 @@ MIGRATIONS = [
     "20261212160000_phase26_rxnorm_identity.sql",
     "20261212170000_phase271_identity_lookup.sql",
     "20261212180000_phase272_identity_normalization.sql",
+    "20261212190000_phase29_identity_snapshot.sql",
 ]
 DSN = os.environ.get(
     "MEDIMIND_REHEARSAL_DATABASE_URL",
@@ -352,6 +353,40 @@ def main():
     cur.execute("update public.medicines set is_published=true where id=%s", (med_id,))
     cur.execute("select is_published, verification_status from public.medicines where id=%s", (med_id,))
     check("e2e-medicine-published", cur.fetchone() == (True, "verified"))
+
+    # Phase 2.9: snapshot RPC returns the accepted pair for the
+    # published medicine, nothing under a mismatched jurisdiction,
+    # and anon cannot execute it.
+    cur.execute(
+        """
+        insert into public.medicine_identity_mappings (medicine_id, mapping_kind,
+          proposed_rxcui, proposed_name, tty, match_classification,
+          release_version, endpoint, retrieved_at,
+          review_status, reviewer, reviewed_at)
+        values (%s, 'generic', '161', 'Rehearsal Alias', 'IN', 'exact_name',
+          'synthetic', '/REST/rxcui/161/properties', now(),
+          'accepted', 'Rehearsal Reviewer', now())
+        returning id
+        """,
+        (med_id,),
+    )
+    snapshot_mapping_id = cur.fetchone()[0]
+    cur.execute(
+        "select medicine_id from public.identity_candidates_for_terms(array['rehearsal alias'], null)"
+    )
+    check("snapshot-rpc-returns-pair", cur.fetchall() == [(med_id,)])
+    cur.execute(
+        "select medicine_id from public.identity_candidates_for_terms(array['rehearsal alias'], 'US')"
+    )
+    check("snapshot-rpc-jurisdiction-filter", cur.fetchall() == [])
+    cur.execute(
+        "select has_function_privilege('anon', "
+        "'public.identity_candidates_for_terms(text[], text)', 'execute')"
+    )
+    check("snapshot-rpc-anon-denied", cur.fetchone()[0] is False)
+    cur.execute(
+        "delete from public.medicine_identity_mappings where id=%s", (snapshot_mapping_id,)
+    )
 
     # Correction: supersede claim 0 with a pending corrected version.
     cur.execute(

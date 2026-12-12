@@ -45,9 +45,36 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+_DECIMAL_POINT_RE = re.compile(r"(\d)\.(\d)")
+_DECIMAL_PLACEHOLDER = "\u0001"
+_NON_TERM_CHARS_RE = re.compile(r"[^a-z0-9" + _DECIMAL_PLACEHOLDER + r"]+")
+_WHITESPACE_RUN_RE = re.compile(r"\s+")
+
+
 def _safe_term(term: str) -> str:
-    # Strip LIKE wildcards so user text cannot widen the search.
-    return term.replace("%", " ").replace("_", " ").strip().lower()
+    """Normalize a user search term for deterministic matching (Phase 2.9).
+
+    Lowercases/strips, protects decimal points between digits (so
+    strength expressions like ``1.5 mg`` survive intact instead of
+    collapsing to ``1 5 mg`` or, worse, ``15 mg``), and collapses
+    every other punctuation run — including the LIKE wildcards ``%``
+    and ``_`` — to a single space. Consequences, all deliberate:
+    punctuation around a term never changes identity (``zorvaxin!!``
+    matches ``zorvaxin``); punctuation inside a term splits tokens
+    (``zorva-xin`` -> ``zorva xin``) and therefore does not match
+    ``zorvaxin``; ``%`` is never preserved (wildcard neutralization,
+    as before — a bare ``5%`` reduces to ``5`` and is length-guarded
+    out by callers). Identity-column values are stored through
+    ``normalize_name`` (which has no decimal notion), so decimal-
+    containing concept names remain unreachable by identity lookup
+    exactly as before this change; strength columns use
+    ``strength_key``, which is what the decimal protection serves.
+    """
+    text = str(term).strip().lower()
+    text = _DECIMAL_POINT_RE.sub(r"\1" + _DECIMAL_PLACEHOLDER + r"\2", text)
+    text = _NON_TERM_CHARS_RE.sub(" ", text)
+    text = _WHITESPACE_RUN_RE.sub(" ", text).strip()
+    return text.replace(_DECIMAL_PLACEHOLDER, ".")
 
 
 _BRACKETED_RE = re.compile(r"\[([^\]]+)\]")
@@ -106,9 +133,14 @@ class MedicineRepository:
                 continue
             # Core identity search. A failure here fails the whole search
             # closed rather than returning partially filtered results.
+            # Phase 2.9: exact normalized equality (not substring):
+            # partial terms return no exact match instead of misleading
+            # candidates such as a base brand also returning its
+            # qualified variant. Whole-value terms still match via
+            # their own columns (e.g. '500 mg' via strength_normalized).
             try:
                 for column in _IDENTITY_COLUMNS:
-                    rows = self._published_query(jurisdiction).ilike(column, f"%{safe}%").limit(5).execute().data or []
+                    rows = self._published_query(jurisdiction).eq(column, safe).limit(5).execute().data or []
                     for row in rows:
                         add(row)
             except Exception as exc:
@@ -121,7 +153,7 @@ class MedicineRepository:
                 brand_rows = (
                     self._client.table("medicine_brands")
                     .select("medicine_id")
-                    .ilike("normalized_brand_name", f"%{safe}%")
+                    .eq("normalized_brand_name", safe)
                     .limit(5)
                     .execute()
                     .data
@@ -134,7 +166,7 @@ class MedicineRepository:
                 ingredient_rows = (
                     self._client.table("ingredients")
                     .select("id")
-                    .ilike("normalized_name", f"%{safe}%")
+                    .eq("normalized_name", safe)
                     .limit(5)
                     .execute()
                     .data
@@ -188,16 +220,19 @@ class MedicineRepository:
     ) -> list[dict]:
         """Exact published search plus accepted-RxNorm-identity matches.
 
-        The exact path (`search_published`) runs first and unchanged.
-        Identity resolution then adds at most one extra medicine: when
+        The exact path (`search_published`) runs first. Identity
+        resolution then adds at most one extra medicine: when
         accepted mappings resolve a term to several distinct medicines
         (e.g. two strengths sharing one RxCUI), the identity additions
         are suppressed entirely rather than guessing — the safe
         no-match outcome for that path. Added rows are tagged
         `_identity_match` (match_kind `identity`) with the mapping's
         provenance kept separate from clinical claim sources. Any
-        identity-path failure degrades to the exact results alone;
-        with no database configured the result is [] (fail closed).
+        identity-path failure (including RPC failure) degrades to the
+        exact results alone; with no database configured the result
+        is [] (fail closed). Candidate mapping+medicine pairs are
+        read in one database snapshot via the Phase 2.9 RPC whenever
+        the client supports it.
         """
         exact = self.search_published(terms, jurisdiction)
         if self._client is None:
@@ -316,12 +351,94 @@ class MedicineRepository:
     ) -> list[tuple[dict, dict]]:
         """Published+verified medicines reachable via accepted mappings.
 
+        Primary path (Phase 2.9): one snapshot RPC —
+        `identity_candidates_for_terms` reads accepted authoritative
+        mappings and their published+verified medicines in a single
+        SQL statement (see the migration for the precise guarantee)
+        and returns the complete candidate set with no row cap, so
+        ambiguity suppression always sees every candidate. Any RPC
+        failure raises to the caller, which degrades to exact-only.
+        Clients without an `rpc` method (legacy test doubles) use the
+        Phase 2.7.2 keyset fallback below, which is fail-closed on
+        drift but is NOT snapshot-consistent.
+        """
+        rpc = getattr(self._client, "rpc", None)
+        if callable(rpc):
+            return self._candidates_via_rpc(terms, jurisdiction)
+        return self._candidates_via_keyset(terms, jurisdiction)
+
+    def _candidates_via_rpc(
+        self, terms: list[str], jurisdiction: str | None = None
+    ) -> list[tuple[dict, dict]]:
+        safe_terms: list[str] = []
+        for term in terms:
+            safe = _safe_term(term)
+            if len(safe) >= 3 and safe not in safe_terms:
+                safe_terms.append(safe)
+        if not safe_terms:
+            return []
+        response = self._client.rpc(
+            "identity_candidates_for_terms",
+            {
+                "p_terms": safe_terms,
+                "p_jurisdiction": jurisdiction.strip().upper() if jurisdiction else None,
+            },
+        ).execute()
+        candidates: list[tuple[dict, dict]] = []
+        seen_mappings: set[str] = set()
+        used_medicines: set[str] = set()
+        for row in response.data or []:
+            mapping = {
+                "id": row.get("mapping_id"),
+                "medicine_id": row.get("medicine_id"),
+                "mapping_kind": row.get("mapping_kind"),
+                "proposed_rxcui": row.get("proposed_rxcui"),
+                "proposed_name": row.get("proposed_name"),
+                "tty": row.get("tty"),
+                "match_classification": row.get("match_classification"),
+                "release_version": row.get("release_version"),
+                "endpoint": row.get("endpoint"),
+                "reviewer": row.get("reviewer"),
+                "reviewed_at": row.get("reviewed_at"),
+            }
+            # Defense in depth: re-verify the deterministic term match
+            # in Python even though the database already filtered.
+            if not any(_mapping_matches_term(safe, mapping) for safe in safe_terms):
+                continue
+            mapping_key = str(mapping["id"] or "") or "|".join(
+                str(mapping.get(k) or "")
+                for k in ("medicine_id", "mapping_kind", "proposed_rxcui", "release_version")
+            )
+            medicine_id = str(mapping["medicine_id"] or "")
+            if mapping_key in seen_mappings or not medicine_id or medicine_id in used_medicines:
+                continue
+            seen_mappings.add(mapping_key)
+            used_medicines.add(medicine_id)
+            medicine = {
+                "id": mapping["medicine_id"],
+                "generic_name": row.get("generic_name"),
+                "strength_text": row.get("strength_text"),
+                "dosage_form": row.get("dosage_form"),
+                "route_of_admin": row.get("route_of_admin"),
+                "country_code": row.get("country_code"),
+            }
+            candidates.append((medicine, mapping))
+        return candidates
+
+    def _candidates_via_keyset(
+        self, terms: list[str], jurisdiction: str | None = None
+    ) -> list[tuple[dict, dict]]:
+        """Legacy fallback for clients without RPC (Phase 2.7.2 path).
+
         Fetched through `_published_query`, so the same publication,
         verification, and jurisdiction rules as exact search apply.
         Candidate mappings are located by term-scoped equality on the
         normalized lookup columns (never a global scan), then verified
         again by the deterministic term matcher. Returns (medicine_row,
-        mapping) pairs, at most one per medicine.
+        mapping) pairs, at most one per medicine. Keyset pagination +
+        exact-count recount fail closed on drift, but successive
+        fetches are not one snapshot — use the RPC path wherever the
+        client supports it.
         """
         matched: list[tuple[str, dict]] = []
         seen_mapping_ids: set[str] = set()
