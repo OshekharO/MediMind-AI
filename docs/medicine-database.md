@@ -1,4 +1,4 @@
-# MediMind AI — Verified Medicine Database (Phases 2.1–2.2)
+# MediMind AI — Verified Medicine Database (Phases 2.1–2.3)
 
 Status: **architecture implemented, database empty.** Phase 2.1 adds the
 schema, models, repository, ingestion pipeline, and retrieval integration;
@@ -305,7 +305,10 @@ Migration order: `20261211170000_phase1_schema.sql` (applied),
 `20261211170100_seed_safety_rules.sql` (applied), then the unapplied
 Phase 2 set in timestamp order: `20261212120000_phase2_medicine_schema.sql`,
 `20261212130000_phase22_jurisdiction.sql`,
-`20261212140000_phase22_provenance.sql`. All are additive and seed nothing.
+`20261212140000_phase22_provenance.sql`,
+`20261212150000_phase23_review_workflow.sql` (Phase 2.3 claim states,
+correction chain, source licence/review status, expanded audit actions;
+its constraint replacements are documented in the migration header). All are additive and seed nothing.
 
 **Preflight evidence (2026-12-12, read-only inspection via the backend's
 service-role client):** `medicines`, `medicine_sources`, `ingredients`, and
@@ -458,3 +461,96 @@ the RxClass/SNOMED CT and proprietary-source-atom endpoints (licence
 exceptions). Indian-market identity still comes from CDSCO/manual
 submission. Implementation is deferred to a Phase 2.3 terminology task;
 no RxNorm data is ingested today.
+
+## 11. Phase 2.3 — curation, verification & publishing workflow
+
+Central rule: **no medicine or clinical claim becomes available to users
+merely because it came from an official source or passed ingestion
+validation.** Staged records are invisible until a human reviewer verifies
+the evidence claim by claim and an admin publishes.
+
+```mermaid
+flowchart TD
+    A[Staged: pending_review, unverified] --> B{Source review}
+    B -->|licence restricted| X[Source rejected / restricted]
+    B -->|authenticity verified| C[Per-claim review]
+    C -->|verified| D{All claims decided?}
+    C -->|rejected| D
+    C -->|needs_correction| E[Corrected claim: new pending version,<br/>old superseded, history kept]
+    E --> C
+    X --> A
+    D -->|yes: no pending/needs_correction,<br/>verified sources + jurisdiction match| F[Medicine verified]
+    D -->|no| C
+    F -->|admin publishes; evidence re-checked| G[Published: retrieval may serve<br/>verified, attributed claims only]
+    G -->|rollback / reject| A
+```
+
+### Review states
+
+- **Claims**: `pending_review → verified | rejected | needs_correction`;
+  corrected claims become `superseded`. Each claim row retains text, type,
+  medicine + jurisdiction, source (via FK: title, URL, identifier, version,
+  effective date, hash), reviewer + timestamp, decision notes/reason, and
+  its correction link (`supersedes_claim_id` / `superseded_by_claim_id`,
+  `data_version`).
+- **Sources** are reviewed on three separate axes that must never be
+  conflated: **licence** (`licence_status`: unknown/permitted/restricted — a
+  restricted source cannot be verified as evidence), **authenticity**
+  (`verification_status`/`is_verified` + reviewer), and the submitter's
+  **attestation** (`submitted_by`, CDSCO — authority to submit, never proof
+  of accuracy). Verifying a source never verifies its claims.
+- **Medicines**: `pending_review → verified → published` (or `rejected`).
+
+### Publication requirements (enforced in the repository, Phase 2.3)
+
+`verify_medicine()` and `publish_medicine()` both re-run the same evidence
+check (`_assert_publishable`), so publication cannot ride on stale state:
+
+1. at least one **verified source**;
+2. at least one **verified claim**;
+3. **zero undecided claims** (`pending_review`/`needs_correction` block —
+   one verified claim is never enough);
+4. every verified claim rests on a **verified source**;
+5. every verified claim's **jurisdiction matches** the medicine's country.
+
+Retrieval additionally serves only claims that are verified *and*
+attributed to a source *and* jurisdiction-matched to the medicine.
+Pending, rejected, superseded, and needs-correction claims never appear.
+Corrections to a verified claim supersede it immediately (it leaves
+retrieval at once) and the replacement must be verified on its own —
+verified text is never edited in place.
+
+### Permissions and interface
+
+There is **no HTTP review surface**. Review happens through
+`ReviewService` (`backend/app/review/service.py`) via the operator CLI
+(`python -m app.review.cli`, server-side only, service-role client never
+exposed to a browser). Every command requires an identified actor from
+`MEDIMIND_REVIEWER_NAME` + `MEDIMIND_REVIEWER_ROLE`:
+
+| Action | reviewer | admin |
+| --- | --- | --- |
+| Queue/dossier inspection, source & claim decisions, corrections, licence decisions, medicine verify/reject | ✓ | ✓ |
+| Publish, rollback publication/run | — | ✓ |
+
+Unauthorized roles (or a missing name) are refused before any write.
+The CLI prints JSON dossiers including associated sources, per-claim
+states, conflicting claims (same type, differing texts/jurisdictions), and
+missing metadata (e.g. undecided licence, absent reference/access dates).
+
+### Audit model
+
+Every decision writes a `medicine_audit_log` row with actor, timestamp
+(row `created_at`), related medicine/claim/source/run ids, previous and
+new values where applicable, and the reason: `staged`, `source_verified`,
+`source_rejected`, `updated` (licence), `claim_verified`, `claim_rejected`,
+`claim_correction_requested`, `claim_corrected` (old/new claim ids and
+texts), `verified`, `published`, `rejected`, `rolled_back`.
+
+### Corrections and supersession
+
+`correct_claim` inserts a new claim (next `data_version`, `pending_review`,
+same source/type/jurisdiction, `supersedes_claim_id` set, reviewer reason
+in notes) and marks the old claim `superseded` with `superseded_by_claim_id`
+set. The old row's text, reviewer, and timestamps are preserved untouched.
+Superseded claims cannot be verified, rejected, corrected, or served.

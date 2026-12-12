@@ -30,7 +30,11 @@ def test_publish_requires_verification_first():
         repository.verify_medicine(medicine_id, "Reviewer")  # no verified claim yet
 
     claim_id = client.tables["medicine_claims"][0]["id"]
-    repository.verify_claim(claim_id)
+    repository.verify_claim(claim_id, "Reviewer")
+    # Phase 2.3: one verified claim is not enough while another is undecided.
+    with pytest.raises(ValueError, match="undecided"):
+        repository.verify_medicine(medicine_id, "Reviewer")
+    repository.verify_claim(client.tables["medicine_claims"][1]["id"], "Reviewer")
     repository.verify_medicine(medicine_id, "Reviewer")
     repository.publish_medicine(medicine_id, "Operator")
 
@@ -38,7 +42,14 @@ def test_publish_requires_verification_first():
     assert published["is_published"] is True
     assert published["verification_status"] == "verified"
     actions = [row["action"] for row in client.tables["medicine_audit_log"]]
-    assert actions == ["staged", "verified", "published"]
+    assert actions == [
+        "staged",
+        "source_verified",
+        "claim_verified",
+        "claim_verified",
+        "verified",
+        "published",
+    ]
 
 
 def test_search_matches_generic_brand_and_ingredient():
@@ -79,7 +90,15 @@ def test_search_excludes_unpublished_pending_and_rejected():
     assert row["is_published"] is False
     assert row["data_version"] == 2
     actions = [r["action"] for r in client.tables["medicine_audit_log"] if r["medicine_id"] == third_id]
-    assert actions == ["staged", "verified", "published", "rolled_back"]
+    assert actions == [
+        "staged",
+        "source_verified",
+        "claim_verified",
+        "claim_verified",
+        "verified",
+        "published",
+        "rolled_back",
+    ]
     assert pending_id != third_id
 
 

@@ -239,6 +239,14 @@ class MedicineRepository:
                     source = sources_by_id.get(str(claim.get("source_id", "")))
                     if source is None:
                         continue  # unattributed claims are never returned
+                    claim_jurisdiction = claim.get("jurisdiction")
+                    medicine_country = row.get("country_code")
+                    if (
+                        claim_jurisdiction
+                        and medicine_country
+                        and str(claim_jurisdiction).upper() != str(medicine_country).upper()
+                    ):
+                        continue  # foreign-jurisdiction claim is not this record's evidence
                     claims.append(
                         {
                             "claim_type": claim.get("claim_type"),
@@ -289,7 +297,11 @@ class MedicineRepository:
         try:
             claim_rows = (
                 self._client.table("medicine_claims")
-                .select("claim_type,claim_text,source_id,jurisdiction,reviewer,reviewed_at")
+                .select(
+                    "id,claim_type,claim_text,source_id,jurisdiction,reviewer,reviewed_at,"
+                    "review_notes,is_verified,verification_status,data_version,"
+                    "supersedes_claim_id,superseded_by_claim_id"
+                )
                 .eq("medicine_id", medicine_id)
                 .execute()
                 .data
@@ -312,12 +324,19 @@ class MedicineRepository:
                 source = sources_by_id.get(str(claim.get("source_id", "")))
                 claims.append(
                     {
+                        "id": claim.get("id"),
+                        "source_id": claim.get("source_id"),
                         "claim_type": claim.get("claim_type"),
                         "claim_text": claim.get("claim_text"),
                         "jurisdiction": claim.get("jurisdiction"),
                         "reviewer": claim.get("reviewer"),
                         "reviewed_at": claim.get("reviewed_at"),
+                        "review_notes": claim.get("review_notes"),
                         "is_verified": claim.get("is_verified", False),
+                        "verification_status": claim.get("verification_status", "pending_review"),
+                        "data_version": claim.get("data_version"),
+                        "supersedes_claim_id": claim.get("supersedes_claim_id"),
+                        "superseded_by_claim_id": claim.get("superseded_by_claim_id"),
                         "source": source,
                     }
                 )
@@ -448,6 +467,8 @@ class MedicineRepository:
                         "source_hash": source.source_hash,
                         "effective_at": source.effective_at,
                         "submitted_by": source.submitted_by,
+                        "licence_status": source.licence_status,
+                        "verification_status": "pending_review",
                     }
                 )
                 .execute()
@@ -508,33 +529,287 @@ class MedicineRepository:
         )
         return str(inserted[0]["id"])
 
+    def sources_for_medicine(self, medicine_id: str) -> list[dict]:
+        if self._client is None:
+            return []
+        try:
+            return (
+                self._client.table("medicine_sources")
+                .select("*")
+                .eq("medicine_id", medicine_id)
+                .execute()
+                .data
+                or []
+            )
+        except Exception as exc:
+            logger.warning("sources_for_medicine failed: %s", type(exc).__name__)
+            return []
+
+    def list_pending_medicines(self, jurisdiction: str | None = None, limit: int = 50) -> list[dict]:
+        if self._client is None:
+            return []
+        try:
+            query = (
+                self._client.table("medicines")
+                .select("*")
+                .eq("verification_status", "pending_review")
+                .eq("is_published", False)
+            )
+            if jurisdiction:
+                query = query.eq("country_code", jurisdiction.strip().upper())
+            return query.limit(limit).execute().data or []
+        except Exception as exc:
+            logger.warning("list_pending_medicines failed: %s", type(exc).__name__)
+            return []
+
     # -- review / publication transitions -----------------------------------
+    # Phase 2.3: every decision is audited with actor and reason; verified
+    # claims/sources are never silently modified (corrections supersede).
 
-    def verify_source(self, source_id: str, reviewer: str) -> dict:
-        updated = self._update("medicine_sources", source_id, {
-            "is_verified": True,
-            "verified_at": _now_iso(),
-            "reviewer": reviewer,
-        })
-        if not updated:
+    def verify_source(self, source_id: str, reviewer: str, notes: str | None = None) -> dict:
+        source = self._fetch_one("medicine_sources", source_id)
+        if source is None:
             raise ValueError(f"source {source_id} not found")
-        return updated
-
-    def verify_claim(self, claim_id: str, reviewer: str | None = None) -> dict:
-        # Claim-level verification only: records the individual reviewer and
-        # never derives verification from the parent source. Callers that
-        # verify a claim should pass who reviewed it.
+        if source.get("licence_status") == "restricted":
+            raise ValueError("source licence is restricted; it cannot serve as claim evidence")
         payload = {
             "is_verified": True,
             "verification_status": "verified",
+            "verified_at": _now_iso(),
+            "reviewer": reviewer,
+        }
+        if notes:
+            payload["review_notes"] = notes
+        updated = self._update("medicine_sources", source_id, payload)
+        self._record_audit(
+            source.get("medicine_id"),
+            "source_verified",
+            reviewer,
+            {"source_id": source_id, "reviewer": reviewer, "notes": notes},
+        )
+        return updated
+
+    def reject_source(self, source_id: str, reviewer: str, reason: str) -> dict:
+        source = self._fetch_one("medicine_sources", source_id)
+        if source is None:
+            raise ValueError(f"source {source_id} not found")
+        updated = self._update("medicine_sources", source_id, {
+            "is_verified": False,
+            "verification_status": "rejected",
+            "verified_at": None,
+            "reviewer": reviewer,
+            "review_notes": reason,
+        })
+        self._record_audit(
+            source.get("medicine_id"),
+            "source_rejected",
+            reviewer,
+            {"source_id": source_id, "reviewer": reviewer, "reason": reason},
+        )
+        return updated
+
+    def set_source_licence(self, source_id: str, reviewer: str, licence_status: str, notes: str | None = None) -> dict:
+        """Record the licence/reuse decision, separate from authenticity."""
+        if licence_status not in ("unknown", "permitted", "restricted"):
+            raise ValueError("licence_status must be one of unknown, permitted, restricted")
+        source = self._fetch_one("medicine_sources", source_id)
+        if source is None:
+            raise ValueError(f"source {source_id} not found")
+        payload = {"licence_status": licence_status}
+        if notes:
+            payload["licence_notes"] = notes
+        updated = self._update("medicine_sources", source_id, payload)
+        self._record_audit(
+            source.get("medicine_id"),
+            "updated",
+            reviewer,
+            {
+                "source_id": source_id,
+                "reviewer": reviewer,
+                "previous_licence_status": source.get("licence_status", "unknown"),
+                "licence_status": licence_status,
+                "notes": notes,
+            },
+        )
+        return updated
+
+    def verify_claim(self, claim_id: str, reviewer: str | None = None, notes: str | None = None) -> dict:
+        # Claim-level verification only: records the individual reviewer and
+        # never derives verification from the parent source. Callers that
+        # verify a claim should pass who reviewed it.
+        claim = self._fetch_one("medicine_claims", claim_id)
+        if claim is None:
+            raise ValueError(f"claim {claim_id} not found")
+        previous_status = claim.get("verification_status", "pending_review")
+        if previous_status in ("rejected", "superseded"):
+            raise ValueError(f"cannot verify a {previous_status} claim")
+        payload = {
+            "is_verified": True,
+            "verification_status": "verified",
+            "reviewed_at": _now_iso(),
         }
         if reviewer:
             payload["reviewer"] = reviewer
-            payload["reviewed_at"] = _now_iso()
+        if notes:
+            payload["review_notes"] = notes
         updated = self._update("medicine_claims", claim_id, payload)
-        if not updated:
-            raise ValueError(f"claim {claim_id} not found")
+        self._record_audit(
+            claim.get("medicine_id"),
+            "claim_verified",
+            reviewer,
+            {"claim_id": claim_id, "reviewer": reviewer, "notes": notes, "previous_status": previous_status},
+        )
         return updated
+
+    def reject_claim(self, claim_id: str, reviewer: str, reason: str) -> dict:
+        claim = self._fetch_one("medicine_claims", claim_id)
+        if claim is None:
+            raise ValueError(f"claim {claim_id} not found")
+        previous_status = claim.get("verification_status", "pending_review")
+        if previous_status == "superseded":
+            raise ValueError("cannot reject a superseded claim")
+        updated = self._update("medicine_claims", claim_id, {
+            "is_verified": False,
+            "verification_status": "rejected",
+            "reviewer": reviewer,
+            "reviewed_at": _now_iso(),
+            "review_notes": reason,
+        })
+        self._record_audit(
+            claim.get("medicine_id"),
+            "claim_rejected",
+            reviewer,
+            {"claim_id": claim_id, "reviewer": reviewer, "reason": reason, "previous_status": previous_status},
+        )
+        return updated
+
+    def request_correction(self, claim_id: str, reviewer: str, notes: str) -> dict:
+        claim = self._fetch_one("medicine_claims", claim_id)
+        if claim is None:
+            raise ValueError(f"claim {claim_id} not found")
+        previous_status = claim.get("verification_status", "pending_review")
+        if previous_status == "superseded":
+            raise ValueError("cannot request correction of a superseded claim")
+        updated = self._update("medicine_claims", claim_id, {
+            "is_verified": False,
+            "verification_status": "needs_correction",
+            "reviewer": reviewer,
+            "reviewed_at": _now_iso(),
+            "review_notes": notes,
+        })
+        self._record_audit(
+            claim.get("medicine_id"),
+            "claim_correction_requested",
+            reviewer,
+            {"claim_id": claim_id, "reviewer": reviewer, "notes": notes, "previous_status": previous_status},
+        )
+        return updated
+
+    def correct_claim(self, claim_id: str, reviewer: str, new_text: str, reason: str) -> dict:
+        """Supersede a claim with a corrected new version; history preserved.
+
+        The old claim's text, reviewer, and timestamps are never edited. It
+        becomes `superseded` (and immediately leaves retrieval), and the new
+        claim starts again as `pending_review` at the next data_version.
+        """
+        old = self._fetch_one("medicine_claims", claim_id)
+        if old is None:
+            raise ValueError(f"claim {claim_id} not found")
+        if old.get("verification_status") == "superseded":
+            raise ValueError("cannot correct a superseded claim")
+        cleaned = new_text.strip() if isinstance(new_text, str) else ""
+        if not cleaned or len(cleaned) > 2000:
+            raise ValueError("corrected claim text is required (at most 2000 characters)")
+        inserted = (
+            self._client.table("medicine_claims")
+            .insert(
+                {
+                    "medicine_id": old.get("medicine_id"),
+                    "source_id": old.get("source_id"),
+                    "claim_type": old.get("claim_type"),
+                    "claim_text": cleaned,
+                    "jurisdiction": old.get("jurisdiction"),
+                    "is_verified": False,
+                    "verification_status": "pending_review",
+                    "data_version": (old.get("data_version") or 1) + 1,
+                    "review_notes": f"Correction by {reviewer}: {reason}",
+                    "supersedes_claim_id": claim_id,
+                }
+            )
+            .execute()
+            .data
+            or []
+        )
+        if not inserted:
+            raise RuntimeError("corrected claim insert returned no row")
+        new_claim = inserted[0]
+        new_claim_id = str(new_claim["id"])
+        self._update("medicine_claims", claim_id, {
+            "is_verified": False,
+            "verification_status": "superseded",
+            "superseded_by_claim_id": new_claim_id,
+        })
+        self._record_audit(
+            old.get("medicine_id"),
+            "claim_corrected",
+            reviewer,
+            {
+                "old_claim_id": claim_id,
+                "new_claim_id": new_claim_id,
+                "previous_text": old.get("claim_text"),
+                "new_text": cleaned,
+                "reason": reason,
+                "reviewer": reviewer,
+            },
+        )
+        return new_claim
+
+    def _assert_publishable(self, medicine: dict) -> None:
+        """Enforce medicine-level publication evidence (Phase 2.3).
+
+        One verified claim is never enough: there must be a verified source,
+        at least one verified claim, no undecided claims left, every verified
+        claim must rest on a verified source, and every verified claim's
+        jurisdiction must match the medicine's country.
+        """
+        medicine_id = str(medicine["id"])
+        sources = (
+            self._client.table("medicine_sources").select("*").eq("medicine_id", medicine_id).execute().data or []
+        )
+        claims = (
+            self._client.table("medicine_claims").select("*").eq("medicine_id", medicine_id).execute().data or []
+        )
+        sources_by_id = {str(s.get("id")): s for s in sources}
+        errors: list[str] = []
+        if not any(s.get("is_verified") for s in sources):
+            errors.append("medicine has no verified source")
+        verified_claims = [c for c in claims if c.get("verification_status") == "verified" and c.get("is_verified")]
+        if not verified_claims:
+            errors.append("medicine has no verified claim")
+        undecided = [
+            c for c in claims if c.get("verification_status", "pending_review") in ("pending_review", "needs_correction")
+        ]
+        if undecided:
+            errors.append(f"medicine has {len(undecided)} undecided claim(s) awaiting review")
+        unverified_source_claims = [
+            str(c.get("id"))
+            for c in verified_claims
+            if not (sources_by_id.get(str(c.get("source_id", ""))) or {}).get("is_verified")
+        ]
+        if unverified_source_claims:
+            errors.append("verified claim(s) rely on unverified sources: " + ", ".join(unverified_source_claims))
+        country = str(medicine.get("country_code") or "").upper()
+        mismatched = [
+            str(c.get("id"))
+            for c in verified_claims
+            if c.get("jurisdiction") and str(c["jurisdiction"]).upper() != country
+        ]
+        if mismatched:
+            errors.append(
+                f"verified claim(s) jurisdiction does not match medicine country {country}: " + ", ".join(mismatched)
+            )
+        if errors:
+            raise ValueError("; ".join(errors))
 
     def verify_medicine(self, medicine_id: str, reviewer: str, actor: str | None = None) -> dict:
         medicine = self._fetch_one("medicines", medicine_id)
@@ -542,30 +817,7 @@ class MedicineRepository:
             raise ValueError(f"medicine {medicine_id} not found")
         if medicine.get("verification_status") == "rejected":
             raise ValueError("rejected medicines cannot be verified")
-        verified_sources = (
-            self._client.table("medicine_sources")
-            .select("id")
-            .eq("medicine_id", medicine_id)
-            .eq("is_verified", True)
-            .limit(1)
-            .execute()
-            .data
-            or []
-        )
-        if not verified_sources:
-            raise ValueError("medicine has no verified source")
-        verified_claims = (
-            self._client.table("medicine_claims")
-            .select("id")
-            .eq("medicine_id", medicine_id)
-            .eq("is_verified", True)
-            .limit(1)
-            .execute()
-            .data
-            or []
-        )
-        if not verified_claims:
-            raise ValueError("medicine has no verified claim")
+        self._assert_publishable(medicine)
         updated = self._update("medicines", medicine_id, {
             "verification_status": "verified",
             "verified_by": reviewer,
@@ -580,6 +832,9 @@ class MedicineRepository:
             raise ValueError(f"medicine {medicine_id} not found")
         if medicine.get("verification_status") != "verified":
             raise ValueError("only verified medicines can be published")
+        # Re-check evidence at publication time: a claim corrected or a
+        # source rejected after verification must stop publication.
+        self._assert_publishable(medicine)
         updated = self._update("medicines", medicine_id, {"is_published": True})
         self._record_audit(medicine_id, "published", actor, {"data_version": medicine.get("data_version")})
         return updated

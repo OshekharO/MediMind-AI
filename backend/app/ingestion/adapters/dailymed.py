@@ -241,6 +241,9 @@ class DailyMedAdapter:
                     "jurisdiction": "US",
                     "source_hash": source_hash,
                     "effective_at": effective_at,
+                    # US federal label works are generally public domain
+                    # (see docs §3); a reviewer can still restrict this.
+                    "licence_status": "permitted",
                 }
             ],
             "claims": claims,

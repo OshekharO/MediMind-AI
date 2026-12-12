@@ -39,6 +39,21 @@ JURISDICTIONS = ("IN", "US", "GB", "EU")
 
 VERIFICATION_STATUSES = ("pending_review", "verified", "rejected")
 
+# Phase 2.3 claim review states. Corrections supersede: the old claim moves
+# to `superseded` and a new `pending_review` claim carries the corrected text.
+CLAIM_REVIEW_STATUSES = (
+    "pending_review",
+    "verified",
+    "rejected",
+    "needs_correction",
+    "superseded",
+)
+
+SOURCE_REVIEW_STATUSES = ("pending_review", "verified", "rejected")
+
+# Licence/reuse decision for a source, distinct from authenticity review.
+LICENCE_STATUSES = ("unknown", "permitted", "restricted")
+
 
 @dataclass(frozen=True)
 class IngredientRecord:
@@ -83,6 +98,9 @@ class SourceRecord:
     effective_at: str | None = None
     # Operator who submitted a manual document; never a verification reviewer.
     submitted_by: str | None = None
+    # Licence/reuse decision; `unknown` until a reviewer decides. Distinct
+    # from authenticity verification and from the submitter's attestation.
+    licence_status: str = "unknown"
 
 
 @dataclass(frozen=True)

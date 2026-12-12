@@ -13,6 +13,7 @@ from datetime import date, datetime
 from app.models import (
     CLAIM_TYPES,
     JURISDICTIONS,
+    LICENCE_STATUSES,
     REGULATORY_STATUSES,
     SOURCE_TYPES,
     ClaimRecord,
@@ -192,6 +193,10 @@ def validate_record(raw) -> tuple[StagedMedicine | None, list[str]]:
                 effective_at = _iso_date(effective_at)
                 if effective_at is None:
                     errors.append(f"sources[{index}].effective_at must be an ISO date or datetime")
+            licence_status = item.get("licence_status", "unknown")
+            if licence_status not in LICENCE_STATUSES:
+                errors.append(f"sources[{index}].licence_status must be one of {', '.join(LICENCE_STATUSES)}")
+                licence_status = "unknown"
             sources.append(
                 SourceRecord(
                     title=title.strip() if isinstance(title, str) else "",
@@ -208,6 +213,7 @@ def validate_record(raw) -> tuple[StagedMedicine | None, list[str]]:
                     source_hash=source_hash,
                     effective_at=effective_at,
                     submitted_by=_optional_text(item, "submitted_by", errors, f"sources[{index}].submitted_by"),
+                    licence_status=licence_status,
                 )
             )
 
