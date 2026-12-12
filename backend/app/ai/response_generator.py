@@ -1,12 +1,54 @@
 """Response generation.
 
-Phase 1 returns safe, template-based placeholder responses. It never
-diagnoses, prescribes, or states a dosage. A future generator (trained
-models plus retrieval over verified sources) must keep the safety engine
-in front of it and keep this module free of invented medical facts.
+Returns deterministic, template-based replies. It never diagnoses,
+prescribes, or states a dosage. Medicine answers are built only from
+retrieved rows that the repository already filtered to published +
+verified records, and every rendered claim carries its source
+attribution. The safety engine runs in front of this module and over
+its output, and this module contains no invented medical facts.
 """
 
 from app.ai.safety_engine import EMERGENCY_NOTICE, SafetyAssessment
+from app.models import CLAIM_TYPES
+
+_CLAIM_SECTIONS = (
+    ("indication", "Verified uses (from cited sources)"),
+    ("contraindication", "Contraindications (from cited sources)"),
+    ("warning", "Warnings and precautions (from cited sources)"),
+    ("interaction", "Known interactions (from cited sources)"),
+    ("side_effect", "Side effects recorded in verified sources"),
+    ("storage", "Storage (from cited sources)"),
+)
+
+
+def _attributed_claim_lines(retrieved: list[dict]) -> list[str]:
+    """Render verified claims grouped by type, each with its source.
+
+    Only claims whose type is in CLAIM_TYPES and that carry a source with
+    a title and URL are rendered; anything else (unattributed rows, unknown
+    or dosage-like types) is dropped. Conflicting claims from different
+    sources are all kept, each with its own attribution.
+    """
+    grouped: dict[str, list[str]] = {}
+    for row in retrieved:
+        for claim in row.get("claims") or []:
+            claim_type = claim.get("claim_type")
+            if claim_type not in CLAIM_TYPES:
+                continue
+            text = str(claim.get("claim_text", "")).strip()
+            source = claim.get("source") or {}
+            title = str(source.get("title", "")).strip()
+            url = str(source.get("url", "")).strip()
+            if not text or not title or not url:
+                continue
+            grouped.setdefault(claim_type, []).append(f"- {text} (Source: {title} — {url})")
+    lines: list[str] = []
+    for claim_type, heading in _CLAIM_SECTIONS:
+        items = grouped.get(claim_type)
+        if items:
+            lines.append(f"{heading}:")
+            lines.extend(items)
+    return lines
 
 
 def generate_response(
@@ -70,12 +112,26 @@ def generate_response(
             if str(row.get("generic_name", "")).strip()
         )
         if names:
-            return (
-                f"I found published record(s) matching your question{subject}: "
-                f"{names}. Phase 1 shows names only and gives no dosage or "
-                "treatment advice. Please confirm details with the medicine "
-                "label, a pharmacist, or your clinician."
-            )
+            lines = [
+                f"I found published, verified record(s) matching your question{subject}: "
+                f"{names}. MediMind shows only information backed by the cited "
+                "verified sources and gives no dosage or treatment advice."
+            ]
+            claim_lines = _attributed_claim_lines(retrieved)
+            if claim_lines:
+                lines.extend(claim_lines)
+                lines.append(
+                    "Information not listed above was not found in verified "
+                    "sources; absence from verified sources does not mean a "
+                    "medicine is safe. Please confirm details with the medicine "
+                    "label, a pharmacist, or your clinician."
+                )
+            else:
+                lines.append(
+                    "Please confirm details with the medicine label, a "
+                    "pharmacist, or your clinician."
+                )
+            return "\n".join(lines)
         return (
             f"I cannot confirm details{subject} yet. The Phase 1 medicine "
             "database contains no verified, published records, so there is "

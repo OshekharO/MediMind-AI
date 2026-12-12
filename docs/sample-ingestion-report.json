@@ -1,0 +1,84 @@
+{
+  "note": "Generated from the synthetic fixtures in backend/tests/test_adapters.py against an in-memory fake client. IDs are fixture UUIDs; no real medicine facts and no live database were involved.",
+  "dailymed_first_run": {
+    "received": 1,
+    "staged": 1,
+    "rejected": 0,
+    "duplicates": 0,
+    "staged_ids": [
+      "9305d23a-5f4a-489f-ba2d-5da1a8162eda"
+    ],
+    "rejections": [],
+    "duplicate_of": [],
+    "adapter_errors": [],
+    "conflicts": [],
+    "license_restricted": [],
+    "missing_fields": [
+      {
+        "setid": "example-setid-1",
+        "field": "contraindication"
+      },
+      {
+        "setid": "example-setid-1",
+        "field": "interaction"
+      },
+      {
+        "setid": "example-setid-1",
+        "field": "warning"
+      }
+    ]
+  },
+  "dailymed_retry_run": {
+    "received": 1,
+    "staged": 0,
+    "rejected": 0,
+    "duplicates": 1,
+    "staged_ids": [],
+    "rejections": [],
+    "duplicate_of": [
+      {
+        "index": 0,
+        "generic_name": "example ingredient",
+        "existing_medicine_id": "9305d23a-5f4a-489f-ba2d-5da1a8162eda"
+      }
+    ],
+    "adapter_errors": [],
+    "conflicts": [],
+    "license_restricted": [],
+    "missing_fields": [
+      {
+        "setid": "example-setid-1",
+        "field": "contraindication"
+      },
+      {
+        "setid": "example-setid-1",
+        "field": "interaction"
+      },
+      {
+        "setid": "example-setid-1",
+        "field": "warning"
+      }
+    ]
+  },
+  "cdsco_manual_run": {
+    "received": 1,
+    "staged": 1,
+    "rejected": 0,
+    "duplicates": 0,
+    "staged_ids": [
+      "4e406cd4-9285-49a0-ac24-59026540febd"
+    ],
+    "rejections": [],
+    "duplicate_of": [],
+    "adapter_errors": [],
+    "conflicts": [],
+    "license_restricted": [
+      {
+        "index": 1,
+        "url": "https://www.medicines.org.uk/emc/product/1/smpc",
+        "reason": "www.medicines.org.uk label text is manufacturer copyright under MHRA/EMA approval and is not licensed for bulk reuse; licence review required"
+      }
+    ],
+    "missing_fields": []
+  }
+}

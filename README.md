@@ -163,4 +163,6 @@ DESIGN.md              Design tokens and layout rationale
 See `docs/phase-1-roadmap.md`: curated source-backed medicine data,
 custom NLP training with clinician-reviewed data, Supabase Auth and
 chat history, then safety evaluation before any public launch.
-Architecture details live in `docs/architecture.md`.
+Architecture details live in `docs/architecture.md`. The Phase 2.1
+verified medicine database (schema, sources, ingestion, review workflow)
+is documented in `docs/medicine-database.md`.
