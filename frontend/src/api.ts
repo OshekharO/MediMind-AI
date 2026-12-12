@@ -2,9 +2,17 @@ import type { ChatResponse, HealthResponse } from "./types";
 
 // Browser-safe configuration only: VITE_ variables are public by design.
 // The service role key and database URL must never be added here.
-const API_BASE =
-  ((import.meta.env.VITE_API_BASE_URL as string | undefined) ??
-    "http://127.0.0.1:8000").replace(/\/+$/, "");
+// VITE_API_BASE_URL is inlined at build time. Development builds fall back
+// to the local backend when it is unset; production builds fall back to
+// same-origin (relative). The DEV-only branch is eliminated from
+// production bundles, so no localhost URL ever ships to visitors.
+let devFallback = "";
+if (import.meta.env.DEV) {
+  devFallback = "http://127.0.0.1:8000";
+}
+const API_BASE = (
+  (import.meta.env.VITE_API_BASE_URL as string | undefined) ?? devFallback
+).replace(/\/+$/, "");
 
 async function fetchWithTimeout(
   path: string,
@@ -20,7 +28,9 @@ async function fetchWithTimeout(
       throw new Error("The request timed out. Please check the backend and try again.");
     }
     throw new Error(
-      "Cannot reach the MediMind AI backend. Start it on http://127.0.0.1:8000 and try again.",
+      import.meta.env.DEV
+        ? "Cannot reach the MediMind AI backend. Start it on http://127.0.0.1:8000 and try again."
+        : "Cannot reach the MediMind AI backend. Please try again later.",
     );
   } finally {
     window.clearTimeout(timer);

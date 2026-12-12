@@ -153,8 +153,17 @@ def test_rls_roles(conn):
             assert visible == {published_id}
 
             cur.execute("set role authenticated")
-            with pytest.raises(Exception):
+            # Grant models differ (vanilla PG: no UPDATE grant, raises;
+            # Supabase default privileges: grant exists but RLS has no
+            # UPDATE policy, so zero rows are affected). Either way the
+            # invariant is that the row must remain unpublished.
+            try:
                 cur.execute("update public.medicines set is_published=true where id=%s", (pending_id,))
+            except Exception:
+                pass
+            cur.execute("reset role")
+            cur.execute("select is_published from public.medicines where id=%s", (pending_id,))
+            assert cur.fetchone()[0] is False
         finally:
             try:
                 cur.execute("reset role")

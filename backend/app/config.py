@@ -6,6 +6,7 @@ must never be copied into frontend code or VITE_-prefixed variables.
 """
 
 from functools import lru_cache
+from urllib.parse import urlparse
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -40,6 +41,38 @@ class Settings(BaseSettings):
     @property
     def database_configured(self) -> bool:
         return bool(self.database_url or self.supabase_configured)
+
+    @property
+    def is_production(self) -> bool:
+        return self.app_env.strip().lower() == "production"
+
+    def require_production_config(self) -> None:
+        """Fail fast in production when required configuration is absent.
+
+        Development keeps the deliberate degraded-without-database
+        behaviour (honest not_configured health, fail-closed retrieval).
+        Production must not silently start in that state: a deploy
+        missing its Supabase pair, or still pointing CORS at localhost,
+        is a misconfiguration, not a degraded mode. The error names
+        variables only, never values.
+        """
+        if not self.is_production:
+            return
+        missing: list[str] = []
+        if not self.supabase_url:
+            missing.append("SUPABASE_URL")
+        if not self.supabase_service_role_key:
+            missing.append("SUPABASE_SERVICE_ROLE_KEY")
+        local_hosts = {"localhost", "127.0.0.1", "::1"}
+        origins = self.cors_origin_list
+        if not origins or any(
+            (urlparse(origin).hostname or "") in local_hosts for origin in origins
+        ):
+            missing.append("CORS_ORIGINS (deployed frontend origin, no localhost)")
+        if missing:
+            raise RuntimeError(
+                "Missing required production configuration: " + ", ".join(missing)
+            )
 
 
 @lru_cache

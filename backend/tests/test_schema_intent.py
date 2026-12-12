@@ -221,3 +221,53 @@ def test_identity_snapshot_rpc_schema_intent():
         "grant execute on function public.identity_candidates_for_terms(text[], text) to public",
     ):
         assert forbidden not in sql, forbidden
+
+
+def test_function_search_path_pinned_and_schema_create_revoked():
+    # Phase 3.0 Stage A: every public function carries a fixed
+    # search_path, and untrusted roles cannot create objects in public.
+    migration = (
+        MIGRATIONS_DIR / "20261212200000_phase30_function_search_path.sql"
+    ).read_text(encoding="utf-8").lower()
+    for fragment in (
+        "alter function public.set_updated_at()",
+        "alter function public.normalize_identity_name(text)",
+        "alter function public.medicine_identity_mappings_normalize()",
+        "alter function public.identity_candidates_for_terms(text[], text)",
+        "set search_path = pg_catalog, public",
+        "revoke create on schema public from public",
+        "revoke create on schema public from anon, authenticated",
+    ):
+        assert fragment in migration, fragment
+    assert migration.count("alter function public.") == 4
+    assert migration.count("set search_path = pg_catalog, public") == 4
+    for forbidden in (
+        "security definer",
+        "grant create on schema public",
+        "grant all on schema public to public",
+        "grant all on schema public to anon",
+        "revoke usage on schema public",
+    ):
+        assert forbidden not in migration, forbidden
+
+
+def test_identity_rpc_execute_lockdown_revokes_default_privileges():
+    # Phase 3.0 Stage B (local-stack finding): Supabase default
+    # privileges grant EXECUTE to anon/authenticated when the function
+    # is created, so the Phase 2.9 "revoke from public" alone left the
+    # RPC callable by untrusted clients via PostgREST. The lockdown
+    # migration must revoke EXECUTE from public, anon, authenticated.
+    migration = (
+        MIGRATIONS_DIR / "20261212210000_phase30_rpc_execute_lockdown.sql"
+    ).read_text(encoding="utf-8").lower()
+    for fragment in (
+        "revoke execute on function public.identity_candidates_for_terms(text[], text) from public, anon, authenticated",
+        "grant execute on function public.identity_candidates_for_terms(text[], text) to service_role",
+    ):
+        assert fragment in migration, fragment
+    for forbidden in (
+        "grant execute on function public.identity_candidates_for_terms(text[], text) to anon",
+        "grant execute on function public.identity_candidates_for_terms(text[], text) to authenticated",
+        "grant execute on function public.identity_candidates_for_terms(text[], text) to public",
+    ):
+        assert forbidden not in migration, forbidden

@@ -1310,3 +1310,380 @@ unchanged (B1, C2, C4, C7, D1, D2, E6); regressions none.
   (§13.4), per-source licence decisions, password rotation if any such
   project is retained, and the §8 live-backup/migration runbook for the
   real production project.
+
+## 18. Phase 3.0 — local Supabase stack verification (EXECUTED locally; hosted NOT EXECUTED)
+
+### 18.1 Scope and method
+
+Verification only, against the official Supabase CLI local stack
+(CLI 3.6.0, Docker 29.10.1, project `MediMind-AI`): PostgreSQL 17,
+Kong, GoTrue, and PostgREST containers only (all other services
+excluded at start). No production credentials were used (well-known
+local demo keys, scoped to individual test shells), no `--remote`, no
+production connection, migration, or write, no hosted resource
+changes, and no commits, pushes, or deployment. `supabase init`
+created `config.jsonc`, `.gitignore`, and `README.md` (no config
+existed; the migrations directory was untouched), plus a comment-only
+`seed.sql` (safety rules arrive via migration). Disposable hosted
+credentials (`MEDIMIND_DISPOSABLE_SUPABASE_URL`,
+`_SERVICE_ROLE_KEY`, `_ANON_KEY`, `MEDIMIND_DISPOSABLE_DATABASE_URL`,
+`MEDIMIND_DISPOSABLE_CONFIRMED`, `SUPABASE_ACCESS_TOKEN`) remain unset,
+so the hosted disposable rehearsal is **NOT EXECUTED** in this phase.
+
+### 18.2 Stage B — clean apply and schema verification
+
+`supabase db reset` applied the full chain from an empty database
+with zero errors: first the 11 pre-existing migrations, then (after
+the F3 fix below) all 12 including
+`20261212210000_phase30_rpc_execute_lockdown.sql`. Live catalog
+checks: 12 public tables, RLS enabled on every one, 14 policies,
+triggers including `medicine_identity_mappings_normalize` and the
+`set_updated_at` family, partial identity lookup indexes present, 4
+seeded safety rules, 12 rows in migration history. All four
+application functions carry `search_path = pg_catalog, public`
+(Stage A migration `20261212200000`, verified live via `proconfig`;
+`pg_trgm` extension functions are extension-owned and out of scope).
+
+**Finding F3 (real defect, fixed locally).** Supabase default
+privileges grant EXECUTE on new public functions to `anon` and
+`authenticated`. The Phase 2.9 migration revoked PUBLIC and granted
+`service_role`, which left those default grants in place: the
+function ACL was `{postgres, anon, authenticated, service_role}` and
+an anon PostgREST call to the RPC returned HTTP 200. Impact was
+limited (the RPC only ever exposes published+verified identity data,
+which anon can already read), but it broke the intended
+service-role-only boundary. Fix: migration `20261212210000` revokes
+EXECUTE from PUBLIC, `anon`, and `authenticated` and re-grants
+`service_role`. Re-verified: ACL `{postgres, service_role}`;
+PostgREST returns 200 for `service_role`, 401 for `anon`, 403 for an
+authenticated user. Any project that already applied
+`20261212190000` must also apply `20261212210000`; assume affected
+until checked (check `has_function_privilege` per §18.6).
+
+The disposable hosted suite (8 tests: end-to-end
+stage/review/publish/retrieve/correct/rollback, anon visibility,
+anon/authenticated write denial incl. forged `user_metadata`,
+snapshot RPC round-trip, RPC denial for untrusted roles, RPC-failure
+exact-only fallback, jurisdiction isolation) passes **8/8 against
+local PostgREST**. Two Stage B test corrections were needed:
+untrusted-role UPDATEs under RLS with no UPDATE policy affect zero
+rows and do not raise (Supabase default table grants are broad; RLS
+is the boundary), so the tests now assert the stored row is unchanged
+rather than expecting an exception. The previous medicines-update
+assertions were vacuous (nonexistent `status` column) and the claims
+inserts omitted NOT NULL `source_id`; both now use valid shapes so
+only RLS/permission logic can reject them. Fixture cleanup after the
+suite: medicines, sources, claims, mappings, and brands all at 0
+rows; local-only residue is 1 ingredient master row, 20
+`ingestion_runs`, and 124 `medicine_audit_log` rows (append-only
+history by design), removed by reset/volume teardown.
+
+### 18.3 Stage C — backup and restore
+
+Seeded through the real pipeline/review path: one published+verified
+IN medicine with an accepted identity mapping (RxCUI 161) and one
+unpublished draft. Pre-dump RPC: `IN` returns 1 row, `US` returns 0.
+`pg_dump -n public` (94,169 bytes) was restored into a fresh
+`postgres:17-alpine` container after pre-creating the
+`anon`/`authenticated`/`service_role` roles, `pg_trgm`, and
+`auth.uid()`/`auth.users` stubs. Restore exited 0 with 13 benign
+ERROR lines (schema `public` already exists; `supabase_admin`
+ownership statements). A 579-line manifest (tables, RLS flags,
+policies including qual/with-check text, functions with `proconfig`,
+triggers, index definitions, constraints, table grants, per-table
+counts, representative medicine/claim/mapping rows, audit-action
+multiset, safety-rule keys, RPC rows) is **identical before and
+after (diff 0)**. The first restore attempt, without the
+`auth.users` stub, differed by exactly one line: the
+`chat_sessions_user_fk` foreign key into Supabase's `auth` schema,
+which a public-schema dump cannot carry. RPC on the restored DB:
+`IN` 1, `US` 0. The PostgreSQL integration suite against the
+restored DB passes **6/6** (`test_rls_roles` now asserts the
+unpublished-row invariant, for the grant-model reason in §18.2).
+The restore container was removed; dump and manifests are kept
+outside the repository as phase artifacts.
+
+### 18.4 Stage D — regression
+
+- Full backend suite: **214 passed, 15 skipped** (disposable suites),
+  2 known deprecation warnings (PyPDF2 to pypdf; Starlette/TestClient).
+- Benchmark regenerated deterministically (JSON SHA-256 unchanged):
+  54 cases, exact-only 48/48, identity-aware 48/48, chat safety 6/6,
+  false-positive identity 0/7, jurisdiction leakage 0/6, safety
+  regressions 0.
+- Vanilla PostgreSQL rehearsal: **53/53 checks** (script migration
+  list extended through `20261212210000`).
+- Frontend: build PASS, lint PASS, Playwright **9/9**.
+
+### 18.5 Local vs hosted: what local success does not prove
+
+- **Versions.** Local stack: PostgreSQL 17 (config
+  `major_version: 17`), PostgREST v16.7, GoTrue v2.199.0, Kong 2.8.1.
+  Production PostgreSQL major version is not recorded here; migrations
+  were also proven on vanilla PG16 (§18.4) and the dump restored
+  PG17-to-PG17. Verify hosted majors before applying anything.
+- **Default privileges.** The local CLI seeds Supabase default ACLs
+  (broad table grants; function EXECUTE to `anon`/`authenticated`).
+  Hosted projects use the same mechanism, but per-project defaults
+  must be checked on a disposable hosted project; F3's fix must be
+  applied and ACL-verified everywhere `20261212190000` landed.
+- **Keys and auth settings.** Local demo JWT keys and the CLI's new
+  `sb_publishable_`/`sb_secret_` keys are not production key material.
+  Local GoTrue defaults (confirmations off, signup on) differ from
+  production auth configuration; only the forged-metadata rejection
+  behaviour was verified, locally.
+- **Managed schemas.** `supabase_migrations` history, `auth`,
+  `storage`, and `supabase_admin` ownership are platform-managed and
+  were not part of the public dump/restore (§18.3 stubs were needed).
+- **Untested hosted surfaces.** TLS, pooler (supavisor) behaviour,
+  hosted backups/PITR, extension versions, and project network
+  settings remain unverified. Local success must not be described as
+  hosted verification.
+
+### 18.6 Production assessment: NO-GO
+
+Local verification is complete and green, including one real defect
+found and fixed locally (§18.2 F3). Production deployment/migration
+remains **NO-GO** until all of the following close:
+
+1. **Hosted disposable rehearsal (NOT EXECUTED).** Run the 8-test
+   suite plus the F3 ACL check against a disposable hosted project
+   with disposable credentials. Local PASS does not transfer.
+2. **Production migrations unapplied.** Apply the chain through
+   `20261212210000` (search-path pinning and RPC lockdown included)
+   under the §8 runbook with a live backup first, then verify
+   function ACLs and `proconfig` on the production project.
+3. **Reviewer authentication (§13.4).** Env-asserted reviewer identity
+   is not authentication; server-side Supabase Auth JWT verification
+   with server-controlled roles is required before any
+   network-exposed review endpoint exists.
+4. **Per-source licence decisions** (CDSCO, manufacturer, emc, IPC)
+   before first real ingestion; only the DailyMed basis is documented.
+5. **Secret rotation.** Rotate the previously shared database
+   password and update the gitignored `backend/.env`.
+6. **Empty verified database.** By design; no medicine-specific
+   answers until controlled ingestion publishes verified records.
+
+Known trust-boundary notes carried from Stage A: audit-log
+append-only behaviour and verified-claim immutability rely partly on
+backend discipline because `service_role` direct SQL is trusted
+server-side access; untrusted roles are constrained by grants + RLS
+as verified above.
+
+### 18.7 Files changed in Phase 3.0
+
+- Migrations: `20261212200000_phase30_function_search_path.sql`
+  (Stage A), `20261212210000_phase30_rpc_execute_lockdown.sql`
+  (Stage B, F3). Chain length is now 12.
+- `supabase/config.jsonc`, `supabase/.gitignore`, `supabase/README.md`
+  (CLI init), `supabase/seed.sql` (comment-only).
+- Tests: `test_schema_intent.py` (search-path + lockdown intent),
+  `test_supabase_integration.py` (RPC/jurisdiction coverage; write
+  denial assertions strengthened per §18.2),
+  `test_postgres_integration.py` (`test_rls_roles` invariant form).
+- `scripts/rehearse_postgres.py` (migration list through
+  `20261212210000`).
+- This section. Benchmark reports regenerated byte-identical.
+
+## 19. Phase 3.1 — production deployment preparation
+
+Preparation, audit, and hardening only: no production connection,
+migration, write, deployment, credential rotation, or live ingestion
+was performed. Companion documents: `docs/production-readiness.md`
+(audit dispositions, env-var reference, rotation checklist) and
+`docs/production-runbook.md` (backup/recovery, architecture,
+deployment/rollback runbook).
+
+### 19.1 Final 12-migration manifest
+
+Apply strictly in filename order. Consistency is machine-checked by
+`python scripts/check_migration_manifest.py` (exact file set/order,
+SHA-256 prefixes, hardening fragments, no data-destroying markers).
+
+| # | Migration | Purpose | Destructive or data-changing behaviour | Depends on |
+|---|-----------|---------|----------------------------------------|------------|
+| 1 | `20261211170000_phase1_schema.sql` | Foundation tables, `set_updated_at()`, RLS + base grants | None (additive DDL). FK to `auth.users` is existence-guarded | Extensions `pgcrypto`, `pg_trgm`; Supabase `auth` schema |
+| 2 | `20261211170100_seed_safety_rules.sql` | Seed 4 safety rules | `INSERT ... ON CONFLICT DO NOTHING` only | 1 |
+| 3 | `20261212120000_phase2_medicine_schema.sql` | Identity/lifecycle columns; `medicine_claims`, `ingestion_runs`, `medicine_audit_log` | Drops index `medicines_normalized_name_unique` (superseded by composite identity unique). No row changes | 1 |
+| 4 | `20261212130000_phase22_jurisdiction.sql` | `country_code` in identity key; jurisdiction columns/indexes | Drops and recreates `medicines_identity_unique` including `country_code`. No row changes | 3 |
+| 5 | `20261212140000_phase22_provenance.sql` | Source hash/effective date/submitter; claim reviewer fields | None (additive columns + constraints) | 3, 4 |
+| 6 | `20261212150000_phase23_review_workflow.sql` | Claim correction chain, source verification state, audit actions | Drops and recreates 3 CHECK constraints with expanded values (no data loss). One intended backfill: `medicine_sources.verification_status` derived from legacy `is_verified` | 3, 4, 5 |
+| 7 | `20261212160000_phase26_rxnorm_identity.sql` | `medicine_identity_mappings` (RxNorm proposals) | None (additive). Audit-action CHECK expanded | 3 |
+| 8 | `20261212170000_phase271_identity_lookup.sql` | Normalized lookup columns + partial indexes | Backfill of the 3 new normalized columns from existing values (deterministic repair) | 7 |
+| 9 | `20261212180000_phase272_identity_normalization.sql` | DB-enforced normalization function + trigger | `DROP TRIGGER IF EXISTS` + recreate (idempotent replacement); repair `UPDATE` assigning each name to itself solely to fire the trigger. No semantic change | 7 |
+| 10 | `20261212190000_phase29_identity_snapshot.sql` | `identity_candidates_for_terms` snapshot RPC; EXECUTE revoked from PUBLIC, granted `service_role` | None to data. Note: the PUBLIC revoke alone does not remove Supabase default-privilege grants to `anon`/`authenticated` (see 12) | 3, 7 |
+| 11 | `20261212200000_phase30_function_search_path.sql` | Pin `search_path = pg_catalog, public` on all 4 application functions; revoke CREATE on `public` from PUBLIC/`anon`/`authenticated` | Metadata/privilege narrowing only; function bodies unchanged | 1, 9, 10 |
+| 12 | `20261212210000_phase30_rpc_execute_lockdown.sql` | EXECUTE on the snapshot RPC for `service_role` only | Privilege narrowing only: `revoke execute ... from public, anon, authenticated` | 10 |
+
+Chain properties, verified by inspection and
+`scripts/check_migration_manifest.py`:
+
+- No `DROP TABLE`, `DROP COLUMN`, `TRUNCATE`, or `DELETE FROM`
+  anywhere. The only UPDATEs are the intended backfills in 6, 8, 9.
+- No migration publishes, verifies, or deletes any medicine record.
+  The only seeded data is the 4 safety rules (migration 2). Existing
+  production rows, if any, are not deleted or republished by design;
+  6/8/9 touch only derived columns as noted.
+- RLS is enabled on all 12 public tables. Untrusted roles hold
+  SELECT-only policies on published data (plus own-chat policies);
+  all write paths are `service_role` (trusted server-side) or the
+  operator CLI. Explicit grants to `anon`/`authenticated` never
+  exceed SELECT on medicine-domain tables (chat tables: own-session
+  CRUD as designed in migration 1).
+- **Production applied-state: UNVERIFIED.** §8 of this document says
+  the chain is unapplied; §13.7 records six migrations applied to a
+  project on 2026-12-12. Phase 3.1 did not connect to production and
+  does not resolve the contradiction. The operator establishes ground
+  truth with the preflight script (§19.2) before any deployment step.
+
+### 19.2 Read-only preflight script
+
+`scripts/production_preflight.sql` emits one row per check
+(`check_name`, `status` PASS/FAIL/WARN, `detail`) inside a
+`READ ONLY` transaction and modifies nothing. It covers: 12 tables,
+RLS enablement, the 14 expected policies, critical indexes, key
+constraints, 4 functions, `search_path` pinning on all four, RPC
+EXECUTE ACL (`service_role` only), CREATE denial on schema `public`,
+8 triggers, normalized identity columns, `pg_trgm`, migration
+history (12 versions in `supabase_migrations`), safety-rule seed
+count, non-SELECT policy count for untrusted roles (WARN if not the
+expected 4), and published-medicine count (WARN if non-zero before
+first governed ingestion).
+
+Run it with `psql` against the target database, or paste it into the
+Supabase SQL editor, **before** applying migrations (FAIL rows name
+what is missing), **after** applying (all PASS expected), and during
+rollback assessment. Any FAIL row blocks deployment until explained.
+It assumes a Supabase-provisioned database; role/history checks fail
+with explicit detail on a vanilla restore.
+
+### 19.3 Medicine source approval and licensing matrix
+
+Public availability never implies redistribution permission. Nothing
+below authorizes ingestion; each row ends at an operator decision.
+Code-enforced guardrails regardless of source: `medicines.org.uk`
+host is refused (`license_restricted`); RxNorm is terminology-only;
+no dosage claim type exists; every claim needs per-claim provenance
+and individual verification; a licence attestation (`submitted_by`)
+is never reviewer proof.
+
+| Source | Jurisdiction | Data type | Official location | Licence / terms status | Redistribution | Permitted usage in this system | Operator decision required |
+|--------|--------------|-----------|-------------------|------------------------|----------------|--------------------------------|----------------------------|
+| DailyMed SPL (NLM) | US | Official drug labels (SPL XML sections) | `dailymed.nlm.nih.gov` | US federal label works generally public domain; adapter stamps `licence_status=permitted` with that basis (reviewer may still restrict) | Permitted on documented basis; re-confirm current terms at decision time | Adapter ingestion into staging only; per-claim verification; SPL dosage section deliberately unmapped; `regulatory_status` stays `unknown` | **Recommended first source.** Approve terms snapshot, then small-batch onboarding (§19.4) |
+| CDSCO (India) | IN | Regulator PDFs/labels, manual submission only (no public API) | `cdsco.gov.in` documents obtained by operator | Reuse rights not established; adapter requires per-submission `licence_attestation`, forces IN/`regulator`, never stamps permitted | **Not established** | Manual-submission adapter → staging (`pending_review`, unverified); claims are operator transcription, never scraped text | Licence basis decision **before any IN ingestion** |
+| Manufacturer labels | Per label | Brand/generic label PDFs | Manufacturer site or operator-supplied document | Varies; public availability is not permission | Unknown per manufacturer | Same manual path as CDSCO; licence decision per source | Written licence basis per manufacturer |
+| medicines.org.uk (emc SmPC/PIL) | GB | Summaries of product characteristics / patient leaflets | `medicines.org.uk` | Hard-refused by adapter (`LICENSE_RESTRICTED_HOSTS`): not licensed for bulk reuse | **Refused in code** | None until permission obtained | Obtain licence or keep excluded |
+| IPC (Indian Pharmacopoeia) | IN | Pharmacopoeial monographs | `ipc.gov.in` | Rights not established in this project | Unknown | None planned; manual path only if licensed | Decision required before any use |
+| RxNorm / RxNav (NLM) | US terminology | Concept identity only (RxCUIs, names) | `rxnav.nlm.nih.gov` | Terminology enrichment only, by project policy | Identity proposals only; **never clinical evidence** | `IdentityEnrichmentService` proposals; reviewer accepts `exact_name`/`related` only | Already approved for terminology-only use; boundary must stay |
+
+### 19.4 Initial dataset onboarding strategy (not executed)
+
+The verified medicine database is intentionally empty. First real
+data should be a **small US DailyMed batch**, because it is the only
+source with a documented permitted basis today:
+
+1. **Select** a handful (order 5–15) of single-source labels with
+   unambiguous identity (generic + strength + form + route) and no
+   jurisdictional ambiguity. IN sources wait for §19.3 licence
+   decisions.
+2. **Ingest to staging only** via the DailyMed adapter. Confirm
+   provenance fields land per claim (`source_hash`, `effective_at`,
+   `data_version`, jurisdiction US, `licence_status=permitted` with
+   basis recorded). Dosage sections produce no claims by design.
+3. **Review per claim, not per document.** Verify source, then each
+   claim individually against the label section, then the medicine,
+   then publish (reviewer and admin are distinct operator identities;
+   until JWT auth exists per §13.4 this remains operator attestation
+   and must stay off any network-exposed surface).
+4. **Identity separately.** RxNorm proposals are reviewed on their
+   own; only accepted `exact_name`/`related` mappings can ever
+   resolve identity at retrieval time.
+5. **Acceptance checks before publish:** allowed claim types only
+   (`indication`, `contraindication`, `warning`, `interaction`,
+   `storage`, `side_effect`); claim text traceable to its label
+   section; no dosage content anywhere; US identity never answers IN
+   queries and vice versa.
+6. **Publish small, verify, expand.** After the first batch, run the
+   retrieval/attribution spot checks in the runbook, then grow the
+   corpus incrementally. Rollback is per ingestion run
+   (`rollback_run`), proven not to touch pre-existing records.
+7. **Never** seed fake verified data: benchmark fixtures stay
+   synthetic-only and are never published. No ingestion or
+   publishing was executed in Phase 3.1.
+
+### 19.5 Verification matrix (Phase 3.1 close-out)
+
+| Area | Verified locally (unit/fake/Docker PG) | Verified on local Supabase stack | Verified on hosted Supabase | Not verified / operator action |
+|------|------------------------------------------|----------------------------------|-----------------------------|--------------------------------|
+| Migrations 1–12 apply cleanly in order | Yes (vanilla PG rehearsal) | Yes (clean reset ×2) | **No** | Operator applies per runbook; preflight after |
+| RLS + grants + write denial | Yes (PG role tests) | Yes (PostgREST anon/authenticated suites) | **No** | Preflight policy/grant rows on hosted target |
+| RPC ACL lockdown (F3) | Yes (`has_function_privilege` in rehearsal logic) | Yes (live 200/401/403) | **No** | Preflight `rpc_acl_service_role_only` must PASS |
+| Backup / restore | Yes (vanilla rehearsal) | Yes (dump→fresh PG17, manifest diff 0) | **No** (managed backup/PITR untested) | Operator backup per runbook; PITR only if plan provides it |
+| Backend hardening (fail-fast config, `/ready`, body ceiling) | Yes (unit/API tests) | n/a | **No** | Set hosting env, smoke `/health` + `/ready` |
+| Frontend production build | Yes (local build/lint/e2e) | n/a | **No** | Build with production `VITE_API_BASE_URL`; verify served bundle origin |
+| Secrets hygiene | Tracked sweep clean | n/a | n/a | **Operator action:** rotate DB password + service key (§3 checklist) |
+| Medicine data | Benchmark fixtures only (synthetic) | Fixture publish/retrieve only | **No** | Governed onboarding per §19.4; DB starts empty |
+
+### 19.6 Phase 3.1 validation results and verdict
+
+Rerun in full during Phase 3.1 (exact counts):
+
+- Backend suite: **220 passed, 15 skipped** (disposable suites), 2
+  known deprecation warnings. Includes 6 new
+  `test_production_config.py` tests (fail-fast config, `/ready`,
+  body ceiling).
+- Benchmark: regenerated byte-identical (SHA-256
+  `1DB36EEF502C1A2C4BEB235F3DA612D7749E61AE1214BA668A1414C25CF322D1`):
+  54 cases, exact-only 48/48, identity-aware 48/48, chat safety 6/6,
+  false-positive identity 0/7, jurisdiction leakage 0/6, safety
+  regressions 0.
+- Vanilla PostgreSQL rehearsal (PG16): **53/53 checks**.
+- PostgreSQL integration: **6/6** on a fresh PG17 container with all
+  12 migrations applied file-by-file (`ON_ERROR_STOP=1`, zero
+  failures).
+- Local Supabase stack: clean reset applied 12/12;
+  `scripts/production_preflight.sql` returns **16/16 PASS** (a
+  `name[]` cast bug in the first live run was caught and fixed);
+  PostgREST suite **8/8**. Stack stopped and volumes removed after.
+- Frontend: build PASS, lint PASS, Playwright **9/9**. Bundle check:
+  built with a production `VITE_API_BASE_URL`, the bundle contains
+  that API URL and **zero** loopback references; built from the
+  operator dev `.env`, Vite inlines the dev value as designed, so
+  production builds must set the variable explicitly (runbook §4).
+- Manifest checker: **PASS**. SHA-256 prefixes (first 16 hex):
+  `77e46a297db58f7a`, `350423811b16cbae`, `9869803b6d1c3bc8`,
+  `f805aab591a8a559`, `61e06db973e07697`, `96cc1d7673dab1d4`,
+  `8e413fa3759c453a`, `c73e31b88693171f`, `747d0004a7eac5d9`,
+  `d9c4202399bacb9c`, `c09e6735e36a3c16`, `7943a24e18e667c1`.
+- Secret scan (tracked/working files, values never printed): 0
+  JWT-shaped strings, 0 `sb_secret_` values, 0 private keys in
+  backend/docs/scripts/supabase/frontend-src. DB-URL-with-password
+  pattern: 2 hits, both non-credentials
+  (`docs/production-readiness.md` placeholder `your-password`;
+  `scripts/rehearse_postgres.py` local rehearsal fixture). The
+  untracked root `.env` holds real credentials on the operator
+  machine only; rotation remains an operator action.
+
+**Production verdict: NO-GO (unchanged).** Verified locally and on
+the local Supabase stack; **not verified on hosted Supabase**.
+Remaining blockers before any production step: hosted disposable
+rehearsal NOT EXECUTED; production applied-state UNVERIFIED (§8 vs
+§13.7 conflict) and chain through migration 12 unapplied there;
+reviewer JWT authentication absent (§13.4); per-source licence
+decisions pending (§19.3); DB password and service-role rotation
+pending operator approval (`production-readiness.md` §3); verified
+medicine database empty by design. Phase 3.1 stops here: any
+production connection, rotation, migration, deployment, or live
+ingestion requires explicit approval first.
+
+Phase 3.1 files: `backend/app/config.py`, `backend/app/main.py`
+(fail-fast production config, `/ready`, body ceiling),
+`backend/tests/test_production_config.py` (new),
+`backend/requirements.txt` + root `requirements.txt` (unused
+`scikit-learn` removed), `frontend/src/api.ts` (production-safe API
+base fallback), `frontend/src/App.tsx` (clear-button label),
+`.env.example` (`APP_ENV`, corrected frontend section),
+`scripts/production_preflight.sql` (new, read-only),
+`scripts/check_migration_manifest.py` (new),
+`docs/production-readiness.md` (new), `docs/production-runbook.md`
+(new), and this section.

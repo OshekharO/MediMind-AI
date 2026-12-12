@@ -1,0 +1,1 @@
+-- Empty local seed. Safety rules are seeded by migration 20261211170100_seed_safety_rules.sql.

@@ -2,6 +2,7 @@
 
 Endpoints:
   GET  /health     liveness plus (credential-free) database status
+  GET  /ready      readiness: 503 until the database is reachable
   GET  /api/info   public product information
   POST /api/chat   Phase 1 placeholder chat with safety checks
 
@@ -10,6 +11,7 @@ No endpoint returns environment values, keys, or connection strings.
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
 from app import db
 from app.ai.safety_engine import DISCLAIMER
@@ -20,6 +22,42 @@ from app.services.chat_service import get_chat_service
 VERSION = "0.1.0"
 
 settings = get_settings()
+# Fail fast on production misconfiguration (missing Supabase pair or
+# localhost CORS). Development keeps degraded-without-database mode.
+settings.require_production_config()
+
+
+class MaxRequestBodyMiddleware:
+    """Reject oversized request bodies before routing (413).
+
+    Chat payloads are small (the message field is capped at 4000
+    characters), so a 64 KiB ceiling is generous. Only an explicit
+    Content-Length is checked; chunked bodies without the header are
+    left to the server/proxy, which must enforce its own limit in
+    production (see the deployment runbook).
+    """
+
+    def __init__(self, app, max_bytes: int = 65_536) -> None:
+        self.app = app
+        self.max_bytes = max_bytes
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope.get("type") == "http":
+            for name, value in scope.get("headers", []):
+                if name.lower() == b"content-length":
+                    try:
+                        size = int(value)
+                    except ValueError:
+                        size = 0
+                    if size > self.max_bytes:
+                        response = JSONResponse(
+                            {"detail": "Request body too large"}, status_code=413
+                        )
+                        await response(scope, receive, send)
+                        return
+                    break
+        await self.app(scope, receive, send)
+
 
 app = FastAPI(
     title="MediMind AI",
@@ -37,6 +75,8 @@ app.add_middleware(
     allow_methods=["GET", "POST"],
     allow_headers=["Content-Type"],
 )
+
+app.add_middleware(MaxRequestBodyMiddleware)
 
 
 @app.get("/", include_in_schema=False)
@@ -56,6 +96,19 @@ def health() -> HealthResponse:
     )
 
 
+@app.get("/ready", include_in_schema=False)
+def ready() -> JSONResponse:
+    # Readiness for deploy smoke probes: unlike /health liveness, this
+    # fails (503) until a database is both configured and reachable.
+    database = db.check_database_connection()
+    if database.get("configured") and database.get("status") == "ok":
+        return JSONResponse({"status": "ready", "database": database})
+    return JSONResponse(
+        {"status": "not_ready", "database": database},
+        status_code=503,
+    )
+
+
 @app.get("/api/info", response_model=InfoResponse)
 def info() -> InfoResponse:
     return InfoResponse(
@@ -69,6 +122,7 @@ def info() -> InfoResponse:
         disclaimer=DISCLAIMER,
         endpoints={
             "health": "GET /health",
+            "ready": "GET /ready",
             "info": "GET /api/info",
             "chat": "POST /api/chat",
         },

@@ -197,12 +197,18 @@ def test_anon_restricted_tables_and_writes(world, anon_client):
         except Exception:
             pass  # PostgREST permission error is also an acceptable denial
 
-    with pytest.raises(Exception):
-        anon_client.table("medicines").update({"status": "published"}).eq("id", medicine_id).execute()
+    # No UPDATE policy exists for anon, so PostgREST returns success
+    # with zero rows affected rather than raising. Assert the stored
+    # row is unchanged instead of expecting an exception.
+    anon_client.table("medicines").update({"is_published": True}).eq("id", medicine_id).execute()
+    row = client.table("medicines").select("is_published").eq("id", medicine_id).execute().data
+    assert row and row[0]["is_published"] is False
+    source_id = client.table("medicine_sources").select("id").eq("medicine_id", medicine_id).execute().data[0]["id"]
     with pytest.raises(Exception):
         anon_client.table("medicine_claims").insert(
             {
                 "medicine_id": medicine_id,
+                "source_id": source_id,
                 "claim_type": "warning",
                 "claim_text": "Anon injected claim.",
                 "verification_status": "pending_review",
@@ -248,12 +254,18 @@ def test_authenticated_user_cannot_forge_role_or_write(world, anon_client):
         assert app_metadata.get("role") != "admin"
         assert "admin" not in app_metadata.get("roles", [])
 
-        with pytest.raises(Exception):
-            user_client.table("medicines").update({"status": "published"}).eq("id", medicine_id).execute()
+        # No UPDATE policy exists for authenticated, so PostgREST
+        # returns success with zero rows affected rather than raising.
+        # Assert the stored row is unchanged instead.
+        user_client.table("medicines").update({"is_published": True}).eq("id", medicine_id).execute()
+        row = client.table("medicines").select("is_published").eq("id", medicine_id).execute().data
+        assert row and row[0]["is_published"] is False
+        source_id = client.table("medicine_sources").select("id").eq("medicine_id", medicine_id).execute().data[0]["id"]
         with pytest.raises(Exception):
             user_client.table("medicine_claims").insert(
                 {
                     "medicine_id": medicine_id,
+                    "source_id": source_id,
                     "claim_type": "warning",
                     "claim_text": "Authenticated injected claim.",
                     "verification_status": "verified",
@@ -287,10 +299,21 @@ def test_authenticated_user_cannot_forge_role_or_write(world, anon_client):
         except Exception:
             pytest.skip("medicine_identity_mappings missing (apply 20261212160000 migration)")
         mapping_id = staged_mappings[0]["id"]
-        with pytest.raises(Exception):
-            user_client.table("medicine_identity_mappings").update(
-                {"review_status": "accepted", "reviewer": "mallory"}
-            ).eq("id", mapping_id).execute()
+        # No UPDATE policy exists for authenticated: PostgREST reports
+        # success with zero rows affected, so assert the stored mapping
+        # was not accepted instead of expecting an exception.
+        user_client.table("medicine_identity_mappings").update(
+            {"review_status": "accepted", "reviewer": "mallory"}
+        ).eq("id", mapping_id).execute()
+        stored = (
+            client.table("medicine_identity_mappings")
+            .select("review_status, reviewer")
+            .eq("id", mapping_id)
+            .execute()
+            .data
+        )
+        assert stored and stored[0]["review_status"] != "accepted"
+        assert stored[0]["reviewer"] != "mallory"
         client.table("medicine_identity_mappings").delete().eq("id", mapping_id).execute()
     finally:
         if user_client is not None:
@@ -300,4 +323,210 @@ def test_authenticated_user_cannot_forge_role_or_write(world, anon_client):
                 pass
         if user_id:
             client.auth.admin.delete_user(user_id)
+
+
+# ---------------------------------------------------------------------------
+# Phase 3.0 Stage A — snapshot RPC through hosted PostgREST + jurisdiction
+# ---------------------------------------------------------------------------
+
+
+def _accepted_alias(world, label, alias_name, rxcui="161"):
+    from app.review.service import ReviewerIdentity
+
+    client, repository, service, pipeline, created_ids, run_ids = world
+    medicine_id, generic = _stage(pipeline, created_ids, label)
+    _publish_via_service(client, service, medicine_id)
+    staged = repository.stage_identity_mappings(
+        medicine_id,
+        [
+            {
+                "mapping_kind": "generic",
+                "proposed_rxcui": rxcui,
+                "proposed_name": alias_name,
+                "tty": "IN",
+                "match_classification": "exact_name",
+                "match_score": None,
+                "ingredient_rxcui": None,
+                "ingredient_name": None,
+                "ndc_count": None,
+                "release_version": "rehearsal",
+                "endpoint": f"/REST/rxcui/{rxcui}/properties",
+                "retrieved_at": "2026-12-12T00:00:00+00:00",
+                "review_notes": None,
+            }
+        ],
+        "integration-test",
+    )["staged"]
+    assert len(staged) == 1
+    reviewer = ReviewerIdentity(name="Rita Reviewer", role="reviewer")
+    service.accept_identity_mapping(reviewer, staged[0]["id"])
+    return medicine_id, generic, staged[0]["id"]
+
+
+def test_service_role_snapshot_rpc_round_trip(world):
+    client, repository, service, pipeline, created_ids, run_ids = world
+    suffix = uuid.uuid4().hex[:8]
+    alias = f"HostedAlias{suffix}"
+    medicine_id, generic, mapping_id = _accepted_alias(world, "RpcTablet", alias)
+
+    # The Phase 2.9 RPC through real PostgREST (service-role client):
+    # one snapshot statement, complete candidate set, provenance fields.
+    data = (
+        client.rpc(
+            "identity_candidates_for_terms",
+            {"p_terms": [alias.lower()], "p_jurisdiction": None},
+        )
+        .execute()
+        .data
+        or []
+    )
+    assert len(data) == 1
+    row = data[0]
+    assert str(row["medicine_id"]) == str(medicine_id)
+    assert str(row["mapping_id"]) == str(mapping_id)
+    assert row["proposed_rxcui"] == "161"
+    assert row["reviewer"] == "Rita Reviewer"
+    assert row["generic_name"] == generic
+
+    # Repository identity path over PostgREST resolves and tags it.
+    results = repository.search_published_with_identity([alias.lower()])
+    assert [str(r["id"]) for r in results] == [str(medicine_id)]
+    assert results[0]["_identity_match"]["proposed_rxcui"] == "161"
+
+
+def test_untrusted_roles_cannot_execute_identity_rpc(world, anon_client):
+    client, repository, service, pipeline, created_ids, run_ids = world
+    suffix = uuid.uuid4().hex[:8]
+    alias = f"RpcDenied{suffix}"
+    _accepted_alias(world, "RpcDeniedTablet", alias)
+    params = {"p_terms": [alias.lower()], "p_jurisdiction": None}
+
+    # Anonymous (anon key): EXECUTE revoked by the Phase 3.0 lockdown.
+    with pytest.raises(Exception):
+        anon_client.rpc("identity_candidates_for_terms", params).execute()
+
+    # Authenticated ordinary user: same denial (no role forgery path).
+    email = f"rpc-denied-{uuid.uuid4().hex[:8]}@integration.invalid"
+    password = f"Pw-{uuid.uuid4().hex}!"
+    user_id = None
+    user_client = None
+    try:
+        created = client.auth.admin.create_user(
+            {
+                "email": email,
+                "password": password,
+                "email_confirm": True,
+                "user_metadata": {"role": "admin"},
+            }
+        )
+        user_id = created.user.id if getattr(created, "user", None) else created.id
+        user_client = supabase_module.create_client(URL, ANON_KEY)
+        user_client.auth.sign_in_with_password({"email": email, "password": password})
+        with pytest.raises(Exception):
+            user_client.rpc("identity_candidates_for_terms", params).execute()
+    finally:
+        if user_client is not None:
+            try:
+                user_client.auth.sign_out()
+            except Exception:
+                pass
+        if user_id:
+            client.auth.admin.delete_user(user_id)
+
+
+def test_rpc_failure_falls_back_to_exact_only(world):
+    from app.repositories.medicine_repository import MedicineRepository
+
+    client, repository, service, pipeline, created_ids, run_ids = world
+    suffix = uuid.uuid4().hex[:8]
+    alias = f"RpcFallback{suffix}"
+    medicine_id, generic, _mapping_id = _accepted_alias(world, "RpcFallbackTablet", alias)
+
+    class BrokenRpcClient:
+        """Delegates everything to the real client except rpc()."""
+
+        def __init__(self, inner):
+            self._inner = inner
+
+        def rpc(self, *args, **kwargs):
+            raise RuntimeError("function identity_candidates_for_terms missing")
+
+        def table(self, name):
+            return self._inner.table(name)
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    degraded = MedicineRepository(BrokenRpcClient(client))
+    exact = degraded.search_published_with_identity([generic.lower()])
+    assert [str(r["id"]) for r in exact] == [str(medicine_id)]
+    assert "_identity_match" not in exact[0]
+    # Identity term: exact-only fallback finds nothing, never raises.
+    assert degraded.search_published_with_identity([alias.lower()]) == []
+
+
+def test_hosted_jurisdiction_isolation(world):
+    from fake_supabase import example_raw_record
+
+    client, repository, service, pipeline, created_ids, run_ids = world
+    suffix = uuid.uuid4().hex[:8]
+    generic = f"JurisdictionTablet{suffix}"
+    ids = {}
+    for country in ("IN", "US"):
+        report = pipeline.ingest_records(
+            [
+                example_raw_record(
+                    generic_name=generic,
+                    country_code=country,
+                    brands=[f"JurisdictionBrand{country}{suffix}"],
+                )
+            ],
+            source_name="Integration rehearsal",
+            operator="Operator",
+        )
+        assert report.staged == 1, (country, report)
+        ids[country] = report.staged_ids[0]
+        created_ids.append(report.staged_ids[0])
+        _publish_via_service(client, service, report.staged_ids[0])
+
+    by_in = repository.search_published([generic.lower()], jurisdiction="IN")
+    assert [str(r["id"]) for r in by_in] == [str(ids["IN"])]
+    by_us = repository.search_published([generic.lower()], jurisdiction="US")
+    assert [str(r["id"]) for r in by_us] == [str(ids["US"])]
+    both = repository.search_published([generic.lower()])
+    assert {str(r["id"]) for r in both} == {str(ids["IN"]), str(ids["US"])}
+
+    # An IN-scoped alias must not resolve under US scope (the filter
+    # lives inside the snapshot RPC statement itself).
+    alias = f"JurisdictionAlias{suffix}"
+    from app.review.service import ReviewerIdentity
+
+    staged = repository.stage_identity_mappings(
+        ids["IN"],
+        [
+            {
+                "mapping_kind": "generic",
+                "proposed_rxcui": "777",
+                "proposed_name": alias,
+                "tty": "IN",
+                "match_classification": "exact_name",
+                "match_score": None,
+                "ingredient_rxcui": None,
+                "ingredient_name": None,
+                "ndc_count": None,
+                "release_version": "rehearsal",
+                "endpoint": "/REST/rxcui/777/properties",
+                "retrieved_at": "2026-12-12T00:00:00+00:00",
+                "review_notes": None,
+            }
+        ],
+        "integration-test",
+    )["staged"]
+    reviewer = ReviewerIdentity(name="Rita Reviewer", role="reviewer")
+    service.accept_identity_mapping(reviewer, staged[0]["id"])
+
+    assert repository.search_published_with_identity([alias.lower()], jurisdiction="US") == []
+    resolved = repository.search_published_with_identity([alias.lower()], jurisdiction="IN")
+    assert [str(r["id"]) for r in resolved] == [str(ids["IN"])]
+    assert resolved[0]["_identity_match"]["match_kind"] == "identity"
 

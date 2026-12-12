@@ -1,0 +1,94 @@
+"""Migration manifest consistency check (Phase 3.1, stdlib only).
+
+Verifies that supabase/migrations/ contains exactly the 12 expected
+files in the documented application order, prints a SHA-256 manifest,
+and asserts the load-bearing fragments (search_path pinning, F3 RPC
+lockdown) plus the absence of data-destroying statements (DROP TABLE,
+DROP COLUMN, TRUNCATE, DELETE FROM) anywhere in the chain.
+
+Exit code 0 means the manifest is consistent. This script reads files
+only; it never connects to a database.
+"""
+
+import hashlib
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+MIGRATIONS_DIR = ROOT / "supabase" / "migrations"
+
+EXPECTED = [
+    "20261211170000_phase1_schema.sql",
+    "20261211170100_seed_safety_rules.sql",
+    "20261212120000_phase2_medicine_schema.sql",
+    "20261212130000_phase22_jurisdiction.sql",
+    "20261212140000_phase22_provenance.sql",
+    "20261212150000_phase23_review_workflow.sql",
+    "20261212160000_phase26_rxnorm_identity.sql",
+    "20261212170000_phase271_identity_lookup.sql",
+    "20261212180000_phase272_identity_normalization.sql",
+    "20261212190000_phase29_identity_snapshot.sql",
+    "20261212200000_phase30_function_search_path.sql",
+    "20261212210000_phase30_rpc_execute_lockdown.sql",
+]
+
+DESTRUCTIVE_MARKERS = ("drop table", "drop column", "truncate", "delete from")
+
+
+def main() -> int:
+    failures: list[str] = []
+
+    actual_files = sorted(p.name for p in MIGRATIONS_DIR.glob("*.sql"))
+    if actual_files != EXPECTED:
+        failures.append(
+            "migration file set mismatch: "
+            f"missing={sorted(set(EXPECTED) - set(actual_files))} "
+            f"extra={sorted(set(actual_files) - set(EXPECTED))} "
+            f"order_ok={actual_files == sorted(EXPECTED)}"
+        )
+
+    texts: dict[str, str] = {}
+    for position, filename in enumerate(EXPECTED, start=1):
+        path = MIGRATIONS_DIR / filename
+        if not path.exists():
+            continue
+        raw = path.read_bytes()
+        text = raw.decode("utf-8")
+        texts[filename] = text.lower()
+        digest = hashlib.sha256(raw).hexdigest()[:16]
+        print(f"{position:2d}. {filename} sha256:{digest}...")
+        for marker in DESTRUCTIVE_MARKERS:
+            if marker in text.lower():
+                failures.append(f"{filename}: destructive marker {marker!r} present")
+
+    search_path = texts.get("20261212200000_phase30_function_search_path.sql", "")
+    if search_path.count("set search_path = pg_catalog, public") != 4:
+        failures.append("phase30 search_path migration does not pin exactly 4 functions")
+    if "revoke create on schema public from anon, authenticated" not in search_path:
+        failures.append("phase30 search_path migration missing CREATE revoke")
+
+    lockdown = texts.get("20261212210000_phase30_rpc_execute_lockdown.sql", "")
+    needle = (
+        "revoke execute on function public.identity_candidates_for_terms"
+        "(text[], text) from public, anon, authenticated;"
+    )
+    if needle not in lockdown:
+        failures.append("F3 lockdown migration missing exact EXECUTE revoke")
+    if "grant execute on function public.identity_candidates_for_terms(text[], text) to service_role;" not in lockdown:
+        failures.append("F3 lockdown migration missing service_role grant")
+
+    snapshot = texts.get("20261212190000_phase29_identity_snapshot.sql", "")
+    if "revoke all on function public.identity_candidates_for_terms(text[], text) from public;" not in snapshot:
+        failures.append("phase29 snapshot migration missing PUBLIC revoke")
+
+    if failures:
+        print("\nMANIFEST CHECK: FAIL")
+        for failure in failures:
+            print(f"  - {failure}")
+        return 1
+    print("\nMANIFEST CHECK: PASS (12 migrations, order and hardening fragments intact)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

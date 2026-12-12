@@ -33,6 +33,8 @@ MIGRATIONS = [
     "20261212170000_phase271_identity_lookup.sql",
     "20261212180000_phase272_identity_normalization.sql",
     "20261212190000_phase29_identity_snapshot.sql",
+    "20261212200000_phase30_function_search_path.sql",
+    "20261212210000_phase30_rpc_execute_lockdown.sql",
 ]
 DSN = os.environ.get(
     "MEDIMIND_REHEARSAL_DATABASE_URL",
@@ -388,6 +390,25 @@ def main():
         "delete from public.medicine_identity_mappings where id=%s", (snapshot_mapping_id,)
     )
 
+    # Phase 3.0 Stage A: search_path pinned on all public functions;
+    # untrusted roles hold no CREATE on schema public.
+    cur.execute(
+        """
+        select count(*) from pg_proc p
+        join pg_namespace n on n.oid = p.pronamespace
+        where n.nspname = 'public'
+          and p.proname in ('set_updated_at', 'normalize_identity_name',
+            'medicine_identity_mappings_normalize', 'identity_candidates_for_terms')
+          and 'search_path=pg_catalog, public' = any (coalesce(p.proconfig, array[]::text[]))
+        """
+    )
+    check("function-search-path-pinned", cur.fetchone()[0] == 4)
+    cur.execute(
+        "select has_schema_privilege('anon', 'public', 'CREATE'), "
+        "has_schema_privilege('authenticated', 'public', 'CREATE')"
+    )
+    check("schema-public-create-denied", cur.fetchone() == (False, False))
+
     # Correction: supersede claim 0 with a pending corrected version.
     cur.execute(
         """
@@ -438,6 +459,10 @@ def main():
     cur.execute("set role anon")
     expect_error(cur, "rls-anon-no-access-ingestion-runs", "select id from public.ingestion_runs")
     expect_error(cur, "rls-anon-no-access-audit-log", "select id from public.medicine_audit_log")
+    expect_error(
+        cur, "anon-cannot-create-in-public",
+        "create table public.phase30_probe_denied (id int)",
+    )
     cur.execute("reset role")
 
     cur.execute("set role service_role")

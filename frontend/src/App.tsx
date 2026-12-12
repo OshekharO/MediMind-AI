@@ -478,6 +478,7 @@ export default function App() {
             </div>
             <button
               type="button"
+              aria-label="Clear conversation"
               onClick={handleClear}
               disabled={messages.length === 0 || loading}
               className="flex min-h-11 items-center gap-2 rounded-full border border-slate-200 bg-white px-3.5 text-sm font-semibold text-slate-700 transition hover:border-slate-300 hover:bg-slate-50 disabled:opacity-45"
