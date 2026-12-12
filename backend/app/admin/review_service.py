@@ -1,0 +1,505 @@
+"""Phase 4.8 hosted review service (dashboard backend).
+
+Single source of truth remains the Phase 4.6 engine in
+`app.ingestion.review_queue` (build/validate/apply/QA). This service adds
+the hosted persistence layer the dashboard needs:
+
+- Items: immutable snapshot synced once from the Phase 4.6
+  `review_items.json` into `admin_review_items` (insert-if-missing only;
+  decisions never rewrite item payloads).
+- Decisions: append-only rows in `admin_review_decisions`, each bound to
+  the authenticated actor (from the Phase 4.7 session — never request
+  bodies), with a per-item monotonic version for optimistic concurrency
+  and a unique idempotency key for safe retries. The latest version is
+  the current decision; history is preserved.
+- Validation is delegated to `review_queue.validate_decision` so the CLI
+  (`scripts/phase46_review.py`) and this API enforce identical rules,
+  including vocabulary per item type and mandatory reasons.
+
+Apply-preview and QA are strictly read-only: they run the Phase 4.6
+in-memory engine over adapter records and never write medicine rows.
+Evidence endpoints never fetch URLs (no SSRF surface); they report only
+server-stored metadata and hash verification against preserved local
+documents, honestly distinguishing verified / mismatch / unavailable.
+"""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+
+import psycopg
+from psycopg.rows import dict_row
+
+from app.admin.service import Actor
+from app.ingestion.review_queue import (
+    allowed_decisions_for,
+    apply_approved,
+    automated_evidence_qa,
+    validate_decision,
+)
+
+BACKEND_DIR = Path(__file__).resolve().parents[2]
+DEFAULT_ITEMS_PATH = BACKEND_DIR / "var" / "review" / "review_items.json"
+DEFAULT_QUEUE_PATH = BACKEND_DIR / "var" / "enrichment" / "review_queue.json"
+PIB_PDF = BACKEND_DIR / "var" / "source_documents" / "pib" / "pib-pmbjp-annexure-2110-medicines-2025-12-31.pdf"
+PIB_URL = "https://static.pib.gov.in/WriteReadData/specificdocs/documents/2026/feb/doc202626781701.pdf"
+
+SHA_FILES = {
+    "nlem2022": BACKEND_DIR / "var" / "source_documents" / "nlem" / "cdsco-nlem-2022.pdf",
+    "gujarat_edl": BACKEND_DIR / "var" / "source_documents" / "gmscl-gujarat" / "gujarat-edl-2025-2026.pdf",
+    "nppa_compendium": BACKEND_DIR / "var" / "source_documents" / "nppa" / "nppa-compendium-of-prices-2022.pdf",
+}
+
+
+class ReviewNotFound(Exception):
+    pass
+
+
+class VersionConflict(Exception):
+    def __init__(self, current_version: int) -> None:
+        super().__init__("decision version conflict")
+        self.current_version = current_version
+
+
+class IdempotencyConflict(Exception):
+    pass
+
+
+class ReviewValidationFailed(Exception):
+    pass
+
+
+def _iso(value):
+    return value.isoformat() if value is not None else None
+
+
+class ReviewService:
+    def __init__(self, database_url: str, *, items_path: Path | None = None,
+                 queue_path: Path | None = None) -> None:
+        self._url = database_url
+        self._items_path = Path(items_path) if items_path else Path(
+            os.environ.get("MEDIMIND_REVIEW_ITEMS_PATH") or DEFAULT_ITEMS_PATH)
+        self._queue_path = Path(queue_path) if queue_path else Path(
+            os.environ.get("MEDIMIND_REVIEW_QUEUE_PATH") or DEFAULT_QUEUE_PATH)
+
+    def _connect(self):
+        return psycopg.connect(self._url, row_factory=dict_row)
+
+    # -- item sync -------------------------------------------------------------
+
+    def sync_items(self, items: list[dict]) -> int:
+        """Insert missing items only; returns number newly inserted."""
+        inserted = 0
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                for item in items:
+                    cur.execute(
+                        "insert into public.admin_review_items"
+                        " (item_id, item_type, priority, tier_label, reference_identifier, payload)"
+                        " values (%s,%s,%s,%s,%s,%s)"
+                        " on conflict (item_id) do nothing returning item_id",
+                        (item["item_id"], item["item_type"], int(item.get("priority", 4)),
+                         item.get("tier_label"), item.get("reference_identifier"),
+                         json.dumps(item, ensure_ascii=False)),
+                    )
+                    if cur.fetchone() is not None:
+                        inserted += 1
+                conn.commit()
+        return inserted
+
+    def sync_items_from_file(self) -> int:
+        if not self._items_path.exists():
+            return 0
+        data = json.loads(self._items_path.read_text(encoding="utf-8"))
+        return self.sync_items(data.get("items", []))
+
+    def ensure_synced(self) -> None:
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute("select count(*) as n from public.admin_review_items")
+                count = int(cur.fetchone()["n"])
+        if count == 0:
+            self.sync_items_from_file()
+
+    # -- queries ---------------------------------------------------------------
+
+    _LATEST_JOIN = (
+        "left join lateral ("
+        " select d.decision, d.version, d.actor_id, d.created_at, d.reason"
+        " from public.admin_review_decisions d"
+        " where d.item_id = i.item_id order by d.version desc limit 1"
+        ") latest on true"
+    )
+
+    def summary(self) -> dict:
+        from app.ingestion.source_registry import list_sources
+
+        self.ensure_synced()
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute("select count(*) as n from public.admin_review_items")
+                total = int(cur.fetchone()["n"])
+                cur.execute(
+                    "select i.item_type, count(*) as n,"
+                    " count(latest.decision) as decided,"
+                    " count(*) filter (where latest.decision is null) as pending"
+                    f" from public.admin_review_items i {self._LATEST_JOIN}"
+                    " group by i.item_type order by i.item_type"
+                )
+                by_type = {
+                    r["item_type"]: {"total": int(r["n"]), "decided": int(r["decided"]),
+                                     "pending": int(r["pending"])}
+                    for r in cur.fetchall()
+                }
+                cur.execute(
+                    "select latest.decision as decision, count(*) as n"
+                    f" from public.admin_review_items i {self._LATEST_JOIN}"
+                    " where latest.decision is not null group by latest.decision"
+                    " order by latest.decision"
+                )
+                by_decision = {r["decision"]: int(r["n"]) for r in cur.fetchall()}
+                cur.execute(
+                    "select tier_label, count(*) as n from public.admin_review_items"
+                    " where item_type='conflict' group by tier_label order by tier_label"
+                )
+                conflicts_by_tier = {(r["tier_label"] or "other_conflict"): int(r["n"])
+                                     for r in cur.fetchall()}
+                cur.execute(
+                    "select coalesce(sum(case"
+                    " when payload->'display'->>'entry_count' is not null"
+                    " then (payload->'display'->>'entry_count')::int else 0 end),0) as n"
+                    " from public.admin_review_items where item_type='unresolved_group'"
+                )
+                unresolved_entries = int(cur.fetchone()["n"])
+                cur.execute(
+                    "select d.item_id, d.decision, d.created_at, u.email as actor_email,"
+                    " i.item_type from public.admin_review_decisions d"
+                    " join public.admin_users u on u.id = d.actor_id"
+                    " join public.admin_review_items i on i.item_id = d.item_id"
+                    " order by d.created_at desc limit 10"
+                )
+                recent = [
+                    {"item_id": r["item_id"], "item_type": r["item_type"],
+                     "decision": r["decision"], "actor_email": r["actor_email"],
+                     "decided_at": _iso(r["created_at"])}
+                    for r in cur.fetchall()
+                ]
+        registry = list_sources()
+        usage_counts: dict[str, int] = {}
+        for definition in registry:
+            usage_counts[definition.usage] = usage_counts.get(definition.usage, 0) + 1
+        return {
+            "total_items": total,
+            "by_type": by_type,
+            "pending_total": sum(v["pending"] for v in by_type.values()),
+            "decisions_by_value": by_decision,
+            "conflicts_by_tier": conflicts_by_tier,
+            "unresolved_entry_count": unresolved_entries,
+            "source_blockers": {
+                "total_sources": len(registry),
+                "by_usage": usage_counts,
+                "permission_required": usage_counts.get("permission_required", 0),
+                "manual_only": usage_counts.get("manual_only", 0),
+                "excluded": usage_counts.get("excluded", 0),
+            },
+            "recent_activity": recent,
+        }
+
+    def list_items(self, *, item_type=None, status=None, decision=None, search=None,
+                   priority=None, limit=50, offset=0) -> dict:
+        self.ensure_synced()
+        clauses: list[str] = []
+        params: list = []
+        if item_type:
+            clauses.append("i.item_type = %s"); params.append(item_type)
+        if priority is not None:
+            clauses.append("i.priority = %s"); params.append(priority)
+        if status == "pending":
+            clauses.append("latest.decision is null")
+        elif status == "decided":
+            clauses.append("latest.decision is not null")
+        if decision:
+            clauses.append("latest.decision = %s"); params.append(decision)
+        if search:
+            clauses.append("i.payload::text ilike %s"); params.append(f"%{search}%")
+        where = (" where " + " and ".join(clauses)) if clauses else ""
+        limit = max(1, min(int(limit), 200)); offset = max(0, int(offset))
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"select count(*) as n from public.admin_review_items i {self._LATEST_JOIN}{where}",
+                    params,
+                )
+                total = int(cur.fetchone()["n"])
+                cur.execute(
+                    "select i.item_id, i.item_type, i.priority, i.tier_label,"
+                    f" i.reference_identifier, i.payload, latest.decision, latest.version,"
+                    f" latest.created_at as decided_at, latest.actor_id"
+                    f" from public.admin_review_items i {self._LATEST_JOIN}{where}"
+                    " order by i.priority, i.item_id limit %s offset %s",
+                    [*params, limit, offset],
+                )
+                rows = cur.fetchall()
+        items = []
+        for r in rows:
+            items.append({
+                "item_id": r["item_id"], "item_type": r["item_type"], "priority": r["priority"],
+                "tier_label": r["tier_label"], "reference_identifier": r["reference_identifier"],
+                "display": r["payload"].get("display", {}),
+                "allowed_decisions": list(allowed_decisions_for(r["item_type"])),
+                "current_version": int(r["version"] or 0),
+                "latest_decision": None if r["decision"] is None else {
+                    "decision": r["decision"], "version": int(r["version"]),
+                    "decided_at": _iso(r["decided_at"]),
+                },
+            })
+        return {"total": total, "limit": limit, "offset": offset, "items": items}
+
+    def get_item(self, item_id: str) -> dict:
+        self.ensure_synced()
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "select payload from public.admin_review_items where item_id = %s", (item_id,),
+                )
+                row = cur.fetchone()
+                if row is None:
+                    raise ReviewNotFound(item_id)
+                payload = row["payload"]
+                cur.execute(
+                    "select d.id, d.decision, d.reason, d.version, d.created_at, u.email as actor_email"
+                    " from public.admin_review_decisions d"
+                    " join public.admin_users u on u.id = d.actor_id"
+                    " where d.item_id = %s order by d.version asc",
+                    (item_id,),
+                )
+                history = [
+                    {"id": str(h["id"]), "decision": h["decision"], "reason": h["reason"],
+                     "version": int(h["version"]), "actor_email": h["actor_email"],
+                     "decided_at": _iso(h["created_at"])}
+                    for h in cur.fetchall()
+                ]
+        return {
+            "item": payload,
+            "allowed_decisions": list(allowed_decisions_for(payload["item_type"])),
+            "current_version": history[-1]["version"] if history else 0,
+            "decisions": history,
+        }
+
+    def history(self, *, limit=50, offset=0, actor_id=None) -> dict:
+        limit = max(1, min(int(limit), 200)); offset = max(0, int(offset))
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "select count(*) as n from public.admin_review_decisions"
+                    " where (%s::uuid is null or actor_id = %s::uuid)",
+                    (actor_id, actor_id),
+                )
+                total = int(cur.fetchone()["n"])
+                cur.execute(
+                    "select d.id, d.item_id, i.item_type, d.decision, d.reason, d.version,"
+                    " d.created_at, u.email as actor_email"
+                    " from public.admin_review_decisions d"
+                    " join public.admin_users u on u.id = d.actor_id"
+                    " join public.admin_review_items i on i.item_id = d.item_id"
+                    " where (%s::uuid is null or d.actor_id = %s::uuid)"
+                    " order by d.created_at desc limit %s offset %s",
+                    (actor_id, actor_id, limit, offset),
+                )
+                rows = [
+                    {"id": str(r["id"]), "item_id": r["item_id"], "item_type": r["item_type"],
+                     "decision": r["decision"], "reason": r["reason"], "version": int(r["version"]),
+                     "actor_email": r["actor_email"], "decided_at": _iso(r["created_at"])}
+                    for r in cur.fetchall()
+                ]
+        return {"total": total, "limit": limit, "offset": offset, "decisions": rows}
+
+    # -- decisions ---------------------------------------------------------------
+
+    def decide(self, actor: Actor, item_id: str, decision: str, reason: str,
+               expected_version: int, idempotency_key: str | None,
+               correlation_id: str | None = None) -> dict:
+        reviewer = actor.email
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "select item_type, payload from public.admin_review_items"
+                    " where item_id = %s for update",
+                    (item_id,),
+                )
+                row = cur.fetchone()
+                if row is None:
+                    raise ReviewNotFound(item_id)
+                # Same engine rules as the CLI (vocabulary, reason, reviewer).
+                try:
+                    validate_decision({"item_type": row["item_type"]}, decision, reviewer, reason)
+                except ValueError as exc:
+                    raise ReviewValidationFailed(str(exc)) from exc
+
+                if idempotency_key:
+                    cur.execute(
+                        "select id, item_id, actor_id, decision, reason, version, created_at"
+                        " from public.admin_review_decisions where idempotency_key = %s",
+                        (idempotency_key,),
+                    )
+                    prior = cur.fetchone()
+                    if prior is not None:
+                        if (prior["item_id"] == item_id and str(prior["actor_id"]) == actor.user_id
+                                and prior["decision"] == decision
+                                and prior["reason"] == reason.strip()):
+                            return {"decision_id": str(prior["id"]), "item_id": item_id,
+                                    "decision": prior["decision"], "version": int(prior["version"]),
+                                    "decided_at": _iso(prior["created_at"]),
+                                    "actor_email": reviewer, "idempotent_replay": True}
+                        raise IdempotencyConflict("idempotency key already used for a different decision")
+
+                cur.execute(
+                    "select coalesce(max(version),0) as v from public.admin_review_decisions"
+                    " where item_id = %s",
+                    (item_id,),
+                )
+                current = int(cur.fetchone()["v"])
+                if int(expected_version) != current:
+                    raise VersionConflict(current)
+                cur.execute(
+                    "insert into public.admin_review_decisions"
+                    " (item_id, actor_id, decision, reason, version, idempotency_key, correlation_id)"
+                    " values (%s,%s,%s,%s,%s,%s,%s) returning id, created_at",
+                    (item_id, actor.user_id, decision, reason.strip(), current + 1,
+                     idempotency_key, correlation_id),
+                )
+                inserted = cur.fetchone()
+                cur.execute(
+                    "insert into public.admin_audit_logs"
+                    " (actor_id, event_type, outcome, target_type, target_id, reason, correlation_id)"
+                    " values (%s,'review_decision','success','admin_review_item',%s,%s,%s)",
+                    (actor.user_id, item_id, f"decision={decision};version={current + 1}",
+                     correlation_id),
+                )
+                conn.commit()
+                return {"decision_id": str(inserted["id"]), "item_id": item_id,
+                        "decision": decision, "version": current + 1,
+                        "decided_at": _iso(inserted["created_at"]),
+                        "actor_email": reviewer, "idempotent_replay": False}
+
+    def latest_decisions_map(self) -> dict[str, dict]:
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "select distinct on (item_id) item_id, decision"
+                    " from public.admin_review_decisions order by item_id, version desc"
+                )
+                return {r["item_id"]: {"decision": r["decision"]} for r in cur.fetchall()}
+
+    # -- evidence ------------------------------------------------------------------
+
+    def _sha_status(self, source_id: str | None, proposal_sha: str | None) -> dict:
+        if not proposal_sha:
+            return {"status": "unavailable", "detail": "no hash recorded on the proposal"}
+        path = SHA_FILES.get(source_id or "")
+        if path is None or not path.exists():
+            return {"status": "unavailable",
+                    "detail": "preserved document not present on this server; hash not re-verified"}
+        actual = hashlib.sha256(path.read_bytes()).hexdigest()
+        if actual.lower() == str(proposal_sha).lower():
+            return {"status": "verified", "detail": "recomputed SHA-256 matches the preserved document"}
+        return {"status": "mismatch",
+                "detail": "recomputed SHA-256 differs from the proposal hash; treat evidence as unverified"}
+
+    def evidence(self, item_id: str) -> dict:
+        detail = self.get_item(item_id)
+        payload = detail["item"]
+        display = payload.get("display", {})
+        proposal = payload.get("proposal")
+        result: dict = {
+            "item_id": item_id,
+            "item_type": payload["item_type"],
+            "reference_identifier": payload.get("reference_identifier"),
+            "display": display,
+            "current_version": detail["current_version"],
+            "decisions": detail["decisions"],
+        }
+        if proposal:
+            result["proposal"] = {
+                "field": proposal.get("field"),
+                "original_value": proposal.get("original_value"),
+                "proposed_value": proposal.get("proposed_value"),
+                "evidence_class": proposal.get("evidence_class"),
+                "reason": proposal.get("reason"),
+            }
+            result["source"] = {
+                "organisation": proposal.get("source_organisation"),
+                "title": proposal.get("document_title"),
+                "url": proposal.get("source_url"),
+                "locator": proposal.get("locator"),
+                "jurisdiction": proposal.get("jurisdiction"),
+                "publication_date": proposal.get("publication_date"),
+                "retrieved_at": proposal.get("retrieved_at"),
+                "sha256": proposal.get("sha256"),
+                "sha_status": self._sha_status(proposal.get("source_id"), proposal.get("sha256")),
+            }
+            result["conflicting_evidence"] = display.get("conflicting_evidence", [])
+        if payload["item_type"] == "conflict":
+            result["conflicts"] = display.get("conflicts", [])
+        if payload["item_type"] in ("duplicate_group", "non_medicine"):
+            result["group_evidence"] = display
+        result["note"] = (
+            "Evidence metadata as preserved at research time. The backend never "
+            "fetches source URLs; open the source link in your browser to inspect "
+            "the original document. sha_status 'unavailable' means the preserved "
+            "file is not on this server and the hash was NOT re-verified."
+        )
+        return result
+
+    # -- QA & apply preview (read-only) --------------------------------------------
+
+    def _load_records(self):
+        if not PIB_PDF.exists():
+            return None
+        from app.ingestion.document_adapters import build_adapter
+        return build_adapter("pib_pmbjp").build(
+            str(PIB_PDF), operator="Phase48 Review API", source_url=PIB_URL,
+            effective_at="2025-12-31",
+        ).records
+
+    def qa(self) -> dict:
+        if not self._queue_path.exists():
+            return {"available": False, "reason": "Phase 4.5 queue file not present on this server"}
+        records = self._load_records()
+        if records is None:
+            return {"available": False, "reason": "preserved PIB annexure not present on this server"}
+        queue = json.loads(self._queue_path.read_text(encoding="utf-8"))
+        by_ref = {}
+        for record in records:
+            ref = ((record.get("sources") or [{}])[0] or {}).get("reference_identifier")
+            if ref:
+                by_ref[ref] = record
+        expected = {}
+        for source_id, path in SHA_FILES.items():
+            if path.exists():
+                expected[source_id] = hashlib.sha256(path.read_bytes()).hexdigest()
+        report = automated_evidence_qa(queue, by_ref, expected)
+        return {"available": True, "records_loaded": len(records), "automated_qa": report,
+                "automated_qa_not_human_approval": True}
+
+    def apply_preview(self) -> dict:
+        records = self._load_records()
+        if records is None:
+            return {"available": False, "reason": "preserved PIB annexure not present on this server"}
+        self.ensure_synced()
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute("select payload from public.admin_review_items order by item_id")
+                items = [r["payload"] for r in cur.fetchall()]
+        decisions = self.latest_decisions_map()
+        _updated, report = apply_approved(records, items, decisions)
+        applied_refs = {entry["reference"] for entry in report.get("applied", [])}
+        return {
+            "available": True,
+            "records_loaded": len(records),
+            "report": report,
+            "would_change": report.get("applied", []),
+            "records_unchanged": len(records) - len(applied_refs),
+            "read_only": True,
+        }

@@ -1,0 +1,162 @@
+"""Phase 4.8 hosted identity-review API (`/api/admin/review`, `/api/admin/sources`).
+
+Thin HTTP layer over `ReviewService`, which delegates all decision rules
+to the Phase 4.6 engine (`app.ingestion.review_queue`). Guarantees:
+
+- Every endpoint requires a Phase 4.7 session + named permission
+  (deny-by-default; denials audited by the shared dependencies).
+- Decisions: actor identity from the session only (any reviewer fields in
+  the body are ignored by schema), mandatory reason, optimistic
+  concurrency via `expected_version` (409 on mismatch), optional
+  `Idempotency-Key` header/body field for safe retries.
+- State-changing calls use the Phase 4.7 CSRF + Origin dependencies.
+- QA and apply-preview are read-only computations over in-memory adapter
+  records; they write nothing (not even audit rows) by design.
+- Evidence responses contain only server-stored metadata. The backend
+  never fetches URLs supplied by anyone (no SSRF surface); user-supplied
+  query parameters cannot influence which source is returned.
+- No filesystem paths, session hashes, or secrets are exposed.
+"""
+
+from functools import lru_cache
+
+from fastapi import APIRouter, Depends, Header, HTTPException, Request
+from pydantic import BaseModel, Field
+
+from app.admin.review_service import (
+    IdempotencyConflict,
+    ReviewNotFound,
+    ReviewService,
+    ReviewValidationFailed,
+    VersionConflict,
+)
+from app.admin.router import (
+    NOT_CONFIGURED,
+    Actor,
+    _correlation_id,
+    csrf_protect,
+    get_current_actor,
+    require_any_permission,
+    require_permission,
+)
+from app.config import get_settings
+from app.ingestion.source_registry import list_sources
+
+review_router = APIRouter(prefix="/api/admin/review", tags=["admin-review"])
+sources_router = APIRouter(prefix="/api/admin", tags=["admin-sources"])
+
+
+@lru_cache(maxsize=4)
+def _review_service_for(database_url: str) -> ReviewService:
+    return ReviewService(database_url)
+
+
+def get_review_service() -> ReviewService:
+    settings = get_settings()
+    if not settings.database_url:
+        raise HTTPException(status_code=503, detail=NOT_CONFIGURED)
+    return _review_service_for(settings.database_url)
+
+
+class DecisionRequest(BaseModel):
+    decision: str = Field(max_length=64)
+    reason: str = Field(max_length=2000)
+    expected_version: int = Field(ge=0)
+    idempotency_key: str | None = Field(default=None, max_length=128)
+
+
+def _not_found() -> HTTPException:
+    return HTTPException(status_code=404, detail="Review item not found.")
+
+
+@review_router.get("/summary")
+def summary(actor: Actor = Depends(require_permission("records.view")),
+            service: ReviewService = Depends(get_review_service)) -> dict:
+    return service.summary()
+
+
+@review_router.get("/items")
+def list_items(item_type: str | None = None, status: str | None = None,
+               decision: str | None = None, search: str | None = None,
+               priority: int | None = None, limit: int = 50, offset: int = 0,
+               actor: Actor = Depends(require_permission("records.view")),
+               service: ReviewService = Depends(get_review_service)) -> dict:
+    if search is not None and len(search) > 200:
+        raise HTTPException(status_code=422, detail="Search term too long.")
+    if status not in (None, "pending", "decided"):
+        raise HTTPException(status_code=422, detail="status must be pending or decided.")
+    return service.list_items(item_type=item_type, status=status, decision=decision,
+                              search=search, priority=priority, limit=limit, offset=offset)
+
+
+@review_router.get("/items/{item_id}")
+def get_item(item_id: str, actor: Actor = Depends(require_permission("records.view")),
+             service: ReviewService = Depends(get_review_service)) -> dict:
+    try:
+        return service.get_item(item_id)
+    except ReviewNotFound:
+        raise _not_found()
+
+
+@review_router.get("/items/{item_id}/evidence")
+def get_evidence(item_id: str, actor: Actor = Depends(require_permission("evidence.view")),
+                 service: ReviewService = Depends(get_review_service)) -> dict:
+    try:
+        return service.evidence(item_id)
+    except ReviewNotFound:
+        raise _not_found()
+
+
+@review_router.post("/items/{item_id}/decision", status_code=201)
+def submit_decision(item_id: str, payload: DecisionRequest, request: Request,
+                    idempotency_key_header: str | None = Header(default=None, alias="Idempotency-Key"),
+                    actor: Actor = Depends(require_permission("review.identity.decide")),
+                    _: Actor = Depends(csrf_protect),
+                    service: ReviewService = Depends(get_review_service)) -> dict:
+    key = idempotency_key_header or payload.idempotency_key
+    try:
+        result = service.decide(
+            actor, item_id, payload.decision, payload.reason,
+            payload.expected_version, key, correlation_id=_correlation_id(request),
+        )
+    except ReviewNotFound:
+        raise _not_found()
+    except ReviewValidationFailed as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    except VersionConflict as exc:
+        raise HTTPException(status_code=409, detail={
+            "message": "This item changed since you loaded it; reload before deciding.",
+            "current_version": exc.current_version,
+        })
+    except IdempotencyConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    return result
+
+
+@review_router.get("/history")
+def history(limit: int = 50, offset: int = 0, actor_id: str | None = None,
+            actor: Actor = Depends(require_any_permission("audit.view", "review.identity.decide")),
+            service: ReviewService = Depends(get_review_service)) -> dict:
+    return service.history(limit=limit, offset=offset, actor_id=actor_id)
+
+
+@review_router.get("/qa")
+def qa(actor: Actor = Depends(require_permission("records.view")),
+       service: ReviewService = Depends(get_review_service)) -> dict:
+    return service.qa()
+
+
+@review_router.post("/apply-preview")
+def apply_preview(actor: Actor = Depends(require_permission("review.identity.decide")),
+                  _: Actor = Depends(csrf_protect),
+                  service: ReviewService = Depends(get_review_service)) -> dict:
+    return service.apply_preview()
+
+
+@sources_router.get("/sources")
+def sources(actor: Actor = Depends(require_permission("records.view"))) -> dict:
+    """Read-only registry view. Modifications require sources.manage and are
+    not exposed by any endpoint in this phase."""
+    entries = [d.to_dict() for d in list_sources()]
+    blockers = [e for e in entries if e["usage"] != "supported"]
+    return {"sources": entries, "total": len(entries), "eligibility_blockers": blockers}

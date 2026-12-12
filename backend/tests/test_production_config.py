@@ -63,8 +63,16 @@ def test_production_accepts_complete_config(monkeypatch):
         supabase_url="https://example.supabase.co",
         supabase_service_role_key="test-key",
         cors_origins="https://app.example.org",
+        # Phase 4.7: production also requires DATABASE_URL (admin service)
+        # and a Secure admin cookie (derived True in production by default).
+        database_url="postgresql://postgres.example:6543/postgres",
+        # Phase 4.9.1: production evidence storage must be the durable
+        # Supabase Storage store, never the local filesystem double.
+        artifact_store="supabase",
+        artifact_supabase_bucket="medimind-evidence",
     )
     settings.require_production_config()  # must not raise
+    assert settings.cookie_secure is True
 
 
 def test_production_rejects_wildcard_cors(monkeypatch):

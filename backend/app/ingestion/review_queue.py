@@ -183,13 +183,22 @@ def build_review_items(queue: dict) -> dict:
     return {"summary": summary, "items": items}
 
 
+def allowed_decisions_for(item_type: str) -> tuple[str, ...]:
+    """Decision vocabulary for an item type (Phase 4.8 dashboard shares this).
+
+    Single source of truth: `validate_decision` and the HTTP review API
+    both consult this mapping, so CLI and dashboard can never drift.
+    """
+    return _ALLOWED.get(item_type, ())
+
+
 def validate_decision(item: dict, decision: str, reviewer: str, reason: str) -> None:
     """Raise ValueError unless the decision is complete and lawful for the item."""
     if not reviewer or not str(reviewer).strip() or len(str(reviewer).strip()) < 3:
         raise ValueError("a real reviewer name (at least 3 characters) is required")
     if not reason or not str(reason).strip():
         raise ValueError("a decision reason is required for auditability")
-    allowed = _ALLOWED.get(item.get("item_type"), ())
+    allowed = allowed_decisions_for(item.get("item_type") or "")
     if decision not in allowed:
         raise ValueError(
             f"decision {decision!r} is not allowed for item_type {item.get('item_type')!r}; allowed: {list(allowed)}"

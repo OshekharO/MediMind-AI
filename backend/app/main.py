@@ -9,11 +9,14 @@ Endpoints:
 No endpoint returns environment values, keys, or connection strings.
 """
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from app import db
+from app.admin.artifact_router import artifacts_router, item_artifacts_router
+from app.admin.review_router import review_router, sources_router
+from app.admin.router import router as admin_router
 from app.ai.safety_engine import DISCLAIMER
 from app.config import get_settings
 from app.schemas import ChatRequest, ChatResponse, HealthResponse, InfoResponse
@@ -71,12 +74,38 @@ app = FastAPI(
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origin_list,
-    allow_credentials=False,
-    allow_methods=["GET", "POST"],
-    allow_headers=["Content-Type"],
+    # Credentialed CORS is required for the Phase 4.7 admin session cookie
+    # (Cloudflare Pages -> Render are different origins). Production config
+    # rejects wildcard/localhost origins, so credentials are only ever
+    # granted to exact allow-listed origins. The public chat API does not
+    # need credentials and ignores them.
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "PATCH"],
+    allow_headers=["Content-Type", "X-CSRF-Token", "X-Correlation-Id"],
 )
 
 app.add_middleware(MaxRequestBodyMiddleware)
+
+# Phase 4.7 admin auth API (fails closed with 503 until DATABASE_URL set).
+app.include_router(admin_router)
+# Phase 4.8 hosted identity-review API (same fail-closed posture).
+app.include_router(review_router)
+app.include_router(sources_router)
+# Phase 4.9 evidence artifact API (same fail-closed posture).
+app.include_router(artifacts_router)
+app.include_router(item_artifacts_router)
+
+
+@app.exception_handler(Exception)
+async def admin_db_failure_handler(request: Request, exc: Exception) -> JSONResponse:
+    """Admin DB failures (e.g. Phase 4.7 migration not yet applied) fail
+    closed with a generic 503 — never a 500 with internal detail. Public
+    routes keep default behaviour (re-raised)."""
+    if request.url.path.startswith("/api/admin"):
+        return JSONResponse(
+            {"detail": "Admin authentication is not configured."}, status_code=503
+        )
+    raise exc
 
 
 @app.get("/", include_in_schema=False)

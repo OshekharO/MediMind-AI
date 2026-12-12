@@ -35,6 +35,10 @@ MIGRATIONS = [
     "20261212190000_phase29_identity_snapshot.sql",
     "20261212200000_phase30_function_search_path.sql",
     "20261212210000_phase30_rpc_execute_lockdown.sql",
+    "20261212220000_phase47_admin_auth.sql",
+    "20261212230000_phase48_review_workflow.sql",
+    "20261212240000_phase49_evidence_artifacts.sql",
+    "20261212250000_phase491_supabase_storage_provider.sql",
 ]
 DSN = os.environ.get(
     "MEDIMIND_REHEARSAL_DATABASE_URL",
@@ -492,6 +496,108 @@ def main():
         "rollback-scoped-to-run",
         rolled == [med_id] and pre_still is True,
         f"(rolled={rolled}, preexisting_published={pre_still})",
+    )
+
+    # --- Phase 4.7 admin auth schema probes ---
+    cur.execute(
+        "select count(*) from information_schema.tables where table_schema='public' "
+        "and table_name like 'admin\\_%' escape '\\'"
+    )
+    check("admin-tables-exist", cur.fetchone()[0] == 11)
+    cur.execute(
+        "select (select count(*) from public.admin_roles), "
+        "(select count(*) from public.admin_role_permissions rp "
+        " join public.admin_roles r on r.id=rp.role_id where r.name='Super Admin')"
+    )
+    roles_count, super_perms = cur.fetchone()
+    check("admin-seed-roles-permissions", roles_count == 5 and super_perms == 10,
+          f"(roles={roles_count}, super_admin_permissions={super_perms})")
+    cur.execute("set role anon")
+    expect_error(cur, "rls-anon-no-access-admin-users", "select id from public.admin_users")
+    expect_error(cur, "rls-anon-no-access-admin-sessions", "select id from public.admin_sessions")
+    expect_error(cur, "rls-anon-no-access-admin-audit-logs", "select id from public.admin_audit_logs")
+    cur.execute("reset role")
+    cur.execute(
+        "insert into public.admin_audit_logs (event_type, outcome) values ('probe','success') returning id"
+    )
+    audit_probe_id = cur.fetchone()[0]
+    expect_error(
+        cur, "admin-audit-logs-append-only",
+        "update public.admin_audit_logs set outcome='failure' where id=%s", (audit_probe_id,),
+    )
+
+    cur.execute("set role anon")
+    expect_error(cur, "rls-anon-no-access-admin-review-items", "select item_id from public.admin_review_items")
+    expect_error(cur, "rls-anon-no-access-admin-review-decisions", "select id from public.admin_review_decisions")
+    cur.execute("reset role")
+    cur.execute(
+        "insert into public.admin_users (email, password_hash) values ('probe-rehearsal@example.org','x') returning id"
+    )
+    probe_user_id = cur.fetchone()[0]
+    cur.execute(
+        "insert into public.admin_review_items (item_id, item_type, payload)"
+        " values ('PROBE-001','proposal','{}') returning item_id"
+    )
+    cur.execute(
+        "insert into public.admin_review_decisions (item_id, actor_id, decision, reason, version)"
+        " values ('PROBE-001',%s,'approve','rehearsal probe',1) returning id",
+        (probe_user_id,),
+    )
+    probe_decision_id = cur.fetchone()[0]
+    expect_error(
+        cur, "admin-review-decisions-append-only",
+        "update public.admin_review_decisions set decision='reject' where id=%s", (probe_decision_id,),
+    )
+    expect_error(
+        cur, "admin-review-decisions-version-unique",
+        "insert into public.admin_review_decisions (item_id, actor_id, decision, reason, version)"
+        " values ('PROBE-001',%s,'reject','duplicate version',1)", (probe_user_id,),
+    )
+
+    # --- Phase 4.9 evidence artifact schema probes ---
+    cur.execute("set role anon")
+    expect_error(cur, "rls-anon-no-access-evidence-artifacts", "select id from public.evidence_artifacts")
+    expect_error(cur, "rls-anon-no-access-evidence-artifact-links", "select id from public.evidence_artifact_links")
+    expect_error(cur, "rls-anon-no-access-evidence-artifact-events", "select id from public.evidence_artifact_events")
+    cur.execute("reset role")
+    cur.execute(
+        "insert into public.evidence_artifacts"
+        " (sha256, original_filename, storage_provider, object_key, mime_type, file_size_bytes)"
+        " values (%s,'probe.pdf','local','artifacts/probe/key','application/pdf',123) returning id",
+        ("a" * 64,),
+    )
+    probe_artifact_id = cur.fetchone()[0]
+    expect_error(
+        cur, "evidence-artifacts-sha-unique",
+        "insert into public.evidence_artifacts"
+        " (sha256, original_filename, storage_provider, object_key, mime_type, file_size_bytes)"
+        " values (%s,'probe2.pdf','local','artifacts/probe/key2','application/pdf',123)", ("a" * 64,),
+    )
+    cur.execute(
+        "insert into public.evidence_artifact_events (artifact_id, actor_id, event_type)"
+        " values (%s,%s,'uploaded') returning id",
+        (probe_artifact_id, probe_user_id),
+    )
+    probe_event_id = cur.fetchone()[0]
+    expect_error(
+        cur, "evidence-artifact-events-append-only",
+        "update public.evidence_artifact_events set event_type='verified' where id=%s", (probe_event_id,),
+    )
+    # Phase 4.9.1: provider constraint now accepts supabase_storage only
+    # (plus local); the retired cloudflare_r2 value must be rejected.
+    cur.execute(
+        "insert into public.evidence_artifacts"
+        " (sha256, original_filename, storage_provider, object_key, mime_type, file_size_bytes)"
+        " values (%s,'probe3.pdf','supabase_storage','artifacts/probe/key3','application/pdf',123)",
+        ("b" * 64,),
+    )
+    check("evidence-artifacts-supabase-provider-accepted", True)
+    expect_error(
+        cur, "evidence-artifacts-r2-provider-rejected",
+        "insert into public.evidence_artifacts"
+        " (sha256, original_filename, storage_provider, object_key, mime_type, file_size_bytes)"
+        " values (%s,'probe4.pdf','cloudflare_r2','artifacts/probe/key4','application/pdf',123)",
+        ("c" * 64,),
     )
 
     failed = [name for name, ok in results if not ok]

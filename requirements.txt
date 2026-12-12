@@ -2,12 +2,16 @@
 # Canonical list lives in backend/requirements.txt; this mirror exists so
 # `pip install -r requirements.txt` also works from the repository root.
 fastapi>=0.115,<1.0
+python-multipart>=0.0.12,<1.0
 uvicorn[standard]>=0.32,<1.0
 pydantic>=2.9,<3.0
 pydantic-settings>=2.6,<3.0
 supabase>=2.10,<3.0
 SQLAlchemy>=2.0,<3.0
 psycopg[binary]>=3.2,<4.0
+argon2-cffi>=23.2,<26
+# Phase 4.9.1: evidence storage uses the existing supabase client
+# (private Supabase Storage bucket); no boto3/R2 dependency.
 pypdf>=4,<6
 openpyxl>=3.1,<4
 

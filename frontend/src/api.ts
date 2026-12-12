@@ -13,7 +13,7 @@ const rawBase = (import.meta.env.VITE_API_BASE_URL as string | undefined)?.trim(
 export const apiConfigured: boolean = import.meta.env.DEV || Boolean(rawBase);
 export const API_CONFIG_ERROR =
   "MediMind AI is not configured: the backend address (VITE_API_BASE_URL) was missing when this site was built, so it cannot reach the backend. If this is an emergency, call 112 (India) or go to the nearest hospital now. Do not wait for a chat reply.";
-const API_BASE = (rawBase || (import.meta.env.DEV ? "http://127.0.0.1:8000" : "")).replace(
+export const API_BASE = (rawBase || (import.meta.env.DEV ? "http://127.0.0.1:8000" : "")).replace(
   /\/+$/,
   "",
 );

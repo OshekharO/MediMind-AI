@@ -29,6 +29,40 @@ class Settings(BaseSettings):
     database_url: str | None = None
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
 
+    # --- Phase 4.7 admin auth (custom server-side sessions; no JWT) ---
+    # Session cookie defaults: Secure derives from production when unset;
+    # SameSite=lax suits same-site deployments, cross-site prod (Cloudflare
+    # Pages -> Render) sets ADMIN_COOKIE_SAMESITE=none (requires Secure).
+    admin_cookie_name: str = "mm_admin_session"
+    admin_cookie_secure: bool | None = None
+    admin_cookie_samesite: str = "lax"
+    admin_session_idle_minutes: int = 30
+    admin_session_absolute_hours: int = 12
+    admin_login_max_failures: int = 5
+    admin_login_window_minutes: int = 15
+    admin_invitation_ttl_hours: int = 48
+    admin_password_reset_ttl_hours: int = 2
+
+    # --- Phase 4.9/4.9.1 evidence artifact storage ---
+    # artifact_store: "local" (disposable/dev test double) or "supabase"
+    # (private Supabase Storage bucket, service-role client server-side
+    # only — reuses SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY above).
+    # Production refuses the local store.
+    artifact_store: str = "local"
+    artifact_local_root: str = ""
+    artifact_supabase_bucket: str = "medimind-evidence"
+    artifact_max_bytes: int = 25 * 1024 * 1024
+
+    @property
+    def cookie_secure(self) -> bool:
+        if self.admin_cookie_secure is not None:
+            return bool(self.admin_cookie_secure)
+        return self.is_production
+
+    @property
+    def cookie_samesite(self) -> str:
+        return self.admin_cookie_samesite.strip().lower()
+
     @property
     def cors_origin_list(self) -> list[str]:
         return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]
@@ -75,6 +109,24 @@ class Settings(BaseSettings):
             missing.append(
                 "CORS_ORIGINS (exact deployed frontend origin, no localhost or *)"
             )
+        # Phase 4.7: admin sessions need a secure cookie in production, and
+        # SameSite=None (cross-site Cloudflare->Render) is only lawful with
+        # Secure. DATABASE_URL is required for the admin service to exist
+        # at all (its endpoints fail closed with 503 without it).
+        if not self.database_url:
+            missing.append("DATABASE_URL (required for admin auth service)")
+        if not self.cookie_secure:
+            missing.append("ADMIN_COOKIE_SECURE (must be true in production)")
+        if self.cookie_samesite not in {"lax", "strict", "none"}:
+            missing.append("ADMIN_COOKIE_SAMESITE (must be lax, strict or none)")
+        elif self.cookie_samesite == "none" and not self.cookie_secure:
+            missing.append("ADMIN_COOKIE_SECURE (required when SameSite=none)")
+        # Phase 4.9: production evidence must live in durable private object
+        # storage. The local filesystem store is a dev/test double only.
+        if self.artifact_store.strip().lower() != "supabase":
+            missing.append("ARTIFACT_STORE=supabase (local store is not durable in production)")
+        elif not self.artifact_supabase_bucket:
+            missing.append("ARTIFACT_SUPABASE_BUCKET (private evidence bucket)")
         if missing:
             raise RuntimeError(
                 "Missing required production configuration: " + ", ".join(missing)

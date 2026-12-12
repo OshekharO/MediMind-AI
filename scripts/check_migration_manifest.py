@@ -1,6 +1,6 @@
 """Migration manifest consistency check (Phase 3.1, stdlib only).
 
-Verifies that supabase/migrations/ contains exactly the 12 expected
+Verifies that supabase/migrations/ contains exactly the 13 expected
 files in the documented application order, prints a SHA-256 manifest,
 and asserts the load-bearing fragments (search_path pinning, F3 RPC
 lockdown) plus the absence of data-destroying statements (DROP TABLE,
@@ -30,6 +30,14 @@ EXPECTED = [
     "20261212190000_phase29_identity_snapshot.sql",
     "20261212200000_phase30_function_search_path.sql",
     "20261212210000_phase30_rpc_execute_lockdown.sql",
+    # Phase 4.7 admin auth: prepared locally, NOT applied to production.
+    "20261212220000_phase47_admin_auth.sql",
+    # Phase 4.8 review workflow storage: prepared locally, NOT applied.
+    "20261212230000_phase48_review_workflow.sql",
+    # Phase 4.9 evidence artifact metadata: prepared locally, NOT applied.
+    "20261212240000_phase49_evidence_artifacts.sql",
+    # Phase 4.9.1 provider swap to Supabase Storage: prepared locally.
+    "20261212250000_phase491_supabase_storage_provider.sql",
 ]
 
 DESTRUCTIVE_MARKERS = ("drop table", "drop column", "truncate", "delete from")
@@ -86,7 +94,7 @@ def main() -> int:
         for failure in failures:
             print(f"  - {failure}")
         return 1
-    print("\nMANIFEST CHECK: PASS (12 migrations, order and hardening fragments intact)")
+    print(f"\nMANIFEST CHECK: PASS ({len(EXPECTED)} migrations, order and hardening fragments intact)")
     return 0
 
 

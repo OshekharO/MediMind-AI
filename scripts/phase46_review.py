@@ -7,6 +7,7 @@
     python scripts/phase46_review.py status
     python scripts/phase46_review.py qa
     python scripts/phase46_review.py apply-preview [--out applied_records.json]
+    python scripts/phase46_review.py sync-db   # Phase 4.8: import items into PostgreSQL
 
 Safety rules:
 - `decide` requires an explicit reviewer name and reason typed by the
@@ -174,6 +175,35 @@ def cmd_qa(args) -> int:
     return 0 if report["failed"] == 0 else 1
 
 
+def cmd_sync_db(args) -> int:
+    """Phase 4.8: sync review items into PostgreSQL for the hosted dashboard.
+
+    Uses the same ReviewService/engine as the HTTP API. Insert-if-missing
+    only: existing items and all recorded decisions are never overwritten.
+    Requires DATABASE_URL (disposable/local for testing; never production
+    without explicit approval).
+    """
+    import os as _os
+
+    from app.admin.review_service import ReviewService
+
+    # Require an explicit DATABASE_URL in the process environment. Never
+    # fall back to settings/.env files: silently syncing against whichever
+    # database a local .env happens to point at (e.g. production) would be
+    # a serious operator accident. Callers pass the intended DSN explicitly.
+    database_url = _os.environ.get("DATABASE_URL")
+    if not database_url:
+        raise ValueError("DATABASE_URL must be set explicitly in the environment for sync-db")
+    service = ReviewService(database_url)
+    try:
+        inserted = service.sync_items_from_file()
+    except Exception as exc:  # never leak connection details in CLI output
+        raise ValueError(f"sync failed ({type(exc).__name__}); check DATABASE_URL and migration status") from exc
+    _emit({"synced_new_items": inserted,
+           "note": "Existing items/decisions untouched (insert-if-missing)."})
+    return 0
+
+
 def cmd_apply_preview(args) -> int:
     built = _load_items(args)
     decisions = load_decisions(_decisions_path(args))
@@ -216,6 +246,8 @@ def main(argv=None) -> int:
     apply_p = sub.add_parser("apply-preview", help="apply approved proposals locally (no DB writes)")
     apply_p.add_argument("--out", default=None, help="optional local JSON snapshot path for resulting records")
 
+    sub.add_parser("sync-db", help="Phase 4.8: import review items into PostgreSQL (insert-if-missing)")
+
     args = parser.parse_args(argv)
     handlers = {
         "build": cmd_build,
@@ -224,6 +256,7 @@ def main(argv=None) -> int:
         "status": cmd_status,
         "qa": cmd_qa,
         "apply-preview": cmd_apply_preview,
+        "sync-db": cmd_sync_db,
     }
     try:
         return handlers[args.command](args)
