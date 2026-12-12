@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ComponentType, type FormEvent } from "react";
-import { fetchHealth, sendChatMessage } from "./api";
+import { API_CONFIG_ERROR, apiConfigured, fetchHealth, sendChatMessage } from "./api";
 import type { ChatMessage } from "./types";
 
 const DISCLAIMER =
@@ -231,12 +231,18 @@ export default function App() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [lastFailed, setLastFailed] = useState<string | null>(null);
-  const [backend, setBackend] = useState<BackendState>("checking");
+  const [backend, setBackend] = useState<BackendState>(apiConfigured ? "checking" : "offline");
 
   const endOfMessagesRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
+    if (!apiConfigured) {
+      // Production build without VITE_API_BASE_URL: do not probe a
+      // same-origin URL that will never answer. Backend state starts
+      // "offline" and the configuration banner below explains why.
+      return;
+    }
     let cancelled = false;
     fetchHealth()
       .then(() => {
@@ -470,9 +476,11 @@ export default function App() {
                   />
                   {backend === "online"
                     ? "Online"
-                    : backend === "offline"
-                      ? "Offline · start the API to chat"
-                      : "Connecting to the backend"}
+                    : !apiConfigured
+                      ? "Backend not configured"
+                      : backend === "offline"
+                        ? "Offline · start the API to chat"
+                        : "Connecting to the backend"}
                 </p>
               </div>
             </div>
@@ -494,6 +502,16 @@ export default function App() {
             prescribe, or replace your doctor, prescription label, or
             pharmacist.
           </p>
+
+          {!apiConfigured ? (
+            <div
+              role="alert"
+              className="mx-4 mt-4 flex items-start gap-3 rounded-2xl border border-red-200 bg-red-50 px-4 py-3 sm:mx-6"
+            >
+              <AlertIcon className="mt-0.5 h-5 w-5 shrink-0 text-red-600" />
+              <p className="text-sm leading-relaxed text-red-950">{API_CONFIG_ERROR}</p>
+            </div>
+          ) : null}
 
           <div
             role="log"

@@ -65,10 +65,16 @@ class Settings(BaseSettings):
             missing.append("SUPABASE_SERVICE_ROLE_KEY")
         local_hosts = {"localhost", "127.0.0.1", "::1"}
         origins = self.cors_origin_list
-        if not origins or any(
-            (urlparse(origin).hostname or "") in local_hosts for origin in origins
+        if (
+            not origins
+            or "*" in origins
+            or any(
+                (urlparse(origin).hostname or "") in local_hosts for origin in origins
+            )
         ):
-            missing.append("CORS_ORIGINS (deployed frontend origin, no localhost)")
+            missing.append(
+                "CORS_ORIGINS (exact deployed frontend origin, no localhost or *)"
+            )
         if missing:
             raise RuntimeError(
                 "Missing required production configuration: " + ", ".join(missing)

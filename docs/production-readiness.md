@@ -24,7 +24,7 @@ file covered by the rotation checklist in §3.
 | A1 | `APP_ENV` existed but was unused; production could silently start without any database configuration | Should-fix | **Fixed in 3.1:** `APP_ENV=production` fails fast at startup unless the Supabase pair and a non-localhost `CORS_ORIGINS` are set (variable names only in the error) |
 | A2 | `/health` is liveness-only (200 even with DB down); no readiness signal | Should-fix | **Fixed in 3.1:** new `GET /ready` returns 503 until the DB is configured and reachable |
 | A3 | No request-body size limit (chat message itself is capped at 4000 chars) | Should-fix | **Fixed in 3.1:** 64 KiB Content-Length ceiling middleware (413); chunked bodies remain the proxy's responsibility (runbook) |
-| A4 | Frontend production build silently fell back to `http://127.0.0.1:8000` when `VITE_API_BASE_URL` was unset; dev-only error text shipped to prod users | Blocker if shipped as-is | **Fixed in 3.1:** production builds fall back to same-origin relative URLs; error text is generic in prod builds |
+| A4 | Frontend production build silently fell back to `http://127.0.0.1:8000` when `VITE_API_BASE_URL` was unset; dev-only error text shipped to prod users | Blocker if shipped as-is | **Fixed in 3.1:** error text generic in prod builds. **Superseded in 3.2 Stage A:** the same-origin production fallback was removed for the separate-origin (Pages + Render) architecture; a prod build without `VITE_API_BASE_URL` now shows a configuration error with emergency guidance and makes no backend call |
 | A5 | `scikit-learn` in runtime requirements with zero imports (heavy, unused) | Note | **Fixed in 3.1:** removed from both requirements files |
 | A6 | Dev test packages (`pytest`, `httpx`) sit in the runtime requirements file | Note | Accepted for now; runbook installs in a build environment. Split only when a container image is adopted |
 | A7 | No rate limiting at app level | Should-fix at hosting layer | Documented: enforce at reverse proxy/host in the runbook; not app code in this phase |
@@ -54,13 +54,13 @@ values must never be written in this document, chat, tickets, or git.**
 | `SUPABASE_SERVICE_ROLE_KEY` | Backend Supabase client credential; bypasses RLS; trusted server-side only | Required in production | Backend only. Never `VITE_`-prefixed, never in frontend, git, or logs | **YES** | `your-service-role-secret-key` |
 | `SUPABASE_ANON_KEY` | Declared in backend `Settings` but currently unused by backend code; the frontend does not call Supabase directly | Optional | Backend config only | No (publishable by design) | `your-anon-public-key` |
 | `DATABASE_URL` | Direct PostgreSQL connection string (SQLAlchemy health path, operator tooling); contains the DB password | Optional in app; required for operator `psql` work | Backend/operator only | **YES** (embeds password) | `postgresql://postgres:your-password@db.your-project-ref.supabase.co:5432/postgres` |
-| `CORS_ORIGINS` | Comma-separated browser origins allowed to call the API | Required in production, must not contain localhost | Backend | No | `https://your-frontend-origin.example` |
-| `VITE_API_BASE_URL` | Backend base URL inlined into the frontend bundle **at build time** | Required at production build for cross-origin hosting; unset = same-origin relative (proxy) | Frontend build only | No (public by design) | `https://api.your-domain.example` |
+| `CORS_ORIGINS` | Comma-separated browser origins allowed to call the API | Required in production, must not contain localhost or `*` (wildcard rejected in 3.2 Stage A) | Backend | No | `https://your-frontend-origin.example` |
+| `VITE_API_BASE_URL` | Backend base URL inlined into the frontend bundle **at build time** | Required at production build (3.2 Stage A: missing/empty in prod = loud configuration error with 112 guidance, no silent same-origin fallback); unset in dev = `http://127.0.0.1:8000` | Frontend build only | No (public by design) | `https://api.your-domain.example` |
 
 Production startup (`APP_ENV=production`) exits immediately, naming
 the missing variables, when `SUPABASE_URL` or
 `SUPABASE_SERVICE_ROLE_KEY` is unset or `CORS_ORIGINS` is empty or
-contains a localhost origin. Development keeps the documented
+contains a localhost or wildcard (`*`) origin. Development keeps the documented
 degraded mode: honest `not_configured` health, fail-closed medicine
 retrieval, chat works with placeholders. Removed in Phase 3.1 (unused
 drift): `VITE_SUPABASE_URL`, `VITE_SUPABASE_ANON_KEY`.

@@ -3,22 +3,29 @@ import type { ChatResponse, HealthResponse } from "./types";
 // Browser-safe configuration only: VITE_ variables are public by design.
 // The service role key and database URL must never be added here.
 // VITE_API_BASE_URL is inlined at build time. Development builds fall back
-// to the local backend when it is unset; production builds fall back to
-// same-origin (relative). The DEV-only branch is eliminated from
-// production bundles, so no localhost URL ever ships to visitors.
-let devFallback = "";
-if (import.meta.env.DEV) {
-  devFallback = "http://127.0.0.1:8000";
-}
-const API_BASE = (
-  (import.meta.env.VITE_API_BASE_URL as string | undefined) ?? devFallback
-).replace(/\/+$/, "");
+// to the local backend when it is unset. Production builds (Cloudflare
+// Pages) serve a different origin than the API (Render), so a missing
+// value is a build configuration error, not a silent same-origin
+// fallback: requests must fail loudly with guidance instead of hitting
+// the static host and failing obscurely. The DEV-only branch is
+// eliminated from production bundles, so no localhost URL ever ships.
+const rawBase = (import.meta.env.VITE_API_BASE_URL as string | undefined)?.trim();
+export const apiConfigured: boolean = import.meta.env.DEV || Boolean(rawBase);
+export const API_CONFIG_ERROR =
+  "MediMind AI is not configured: the backend address (VITE_API_BASE_URL) was missing when this site was built, so it cannot reach the backend. If this is an emergency, call 112 (India) or go to the nearest hospital now. Do not wait for a chat reply.";
+const API_BASE = (rawBase || (import.meta.env.DEV ? "http://127.0.0.1:8000" : "")).replace(
+  /\/+$/,
+  "",
+);
 
 async function fetchWithTimeout(
   path: string,
   init: RequestInit,
   timeoutMs: number,
 ): Promise<Response> {
+  if (!apiConfigured) {
+    throw new Error(API_CONFIG_ERROR);
+  }
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), timeoutMs);
   try {

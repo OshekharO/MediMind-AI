@@ -2,7 +2,7 @@
 
 Development keeps the degraded-without-database behaviour. Production
 (APP_ENV=production) must fail fast on missing Supabase configuration
-or localhost CORS, expose a real readiness probe, and reject
+or localhost/wildcard CORS, expose a real readiness probe, and reject
 oversized request bodies.
 """
 
@@ -65,6 +65,21 @@ def test_production_accepts_complete_config(monkeypatch):
         cors_origins="https://app.example.org",
     )
     settings.require_production_config()  # must not raise
+
+
+def test_production_rejects_wildcard_cors(monkeypatch):
+    _clear_env(monkeypatch)
+    for origins in ("*", "*,https://app.example.org"):
+        settings = Settings(
+            _env_file=None,
+            app_env="production",
+            supabase_url="https://example.supabase.co",
+            supabase_service_role_key="test-key",
+            cors_origins=origins,
+        )
+        with pytest.raises(RuntimeError) as excinfo:
+            settings.require_production_config()
+        assert "CORS_ORIGINS" in str(excinfo.value)
 
 
 def test_ready_is_503_without_database(client):
