@@ -31,6 +31,7 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Json
 
 from app.admin.service import Actor
+from app.ingestion.normalizer import normalize_claim_text
 
 CLINICAL_DECISIONS = ("verify", "reject", "defer", "request_correction")
 CLAIM_STATUSES = (
@@ -67,6 +68,52 @@ def _clean_row(row: dict | None) -> dict | None:
         key: (_iso(value) if hasattr(value, "isoformat") else value)
         for key, value in row.items()
     }
+
+
+# Phase 4.24: extraction text caps over time (2000 pre-4.24, 8000 now). A
+# stored claim whose length lands EXACTLY on a cap may have been cut off
+# mid-section; that is a warning for the reviewer, never proof either way.
+_EXTRACTION_CAPS = (2000, 8000)
+
+
+def _truncation_flags(text) -> dict:
+    length = len(text or "")
+    return {
+        "claim_text_length": length,
+        "possibly_truncated": length in _EXTRACTION_CAPS,
+    }
+
+
+def _relation_to_selected(selected: dict, related: dict) -> str:
+    """Classify a same-medicine claim against the selected claim.
+
+    ``supporting``: same type and same normalized text (independent
+    corroboration). ``conflicting``: same type, different text.
+    ``other_claim_type``: a different claim aspect entirely.
+    """
+    if related.get("claim_type") != selected.get("claim_type"):
+        return "other_claim_type"
+    if normalize_claim_text(str(related.get("claim_text") or "")) == normalize_claim_text(
+        str(selected.get("claim_text") or "")
+    ):
+        return "supporting"
+    return "conflicting"
+
+
+def _version_metadata_complete(source_row: dict) -> bool | None:
+    """Publish-gate version metadata for one medicine_sources row.
+
+    Registered sources (``source_id`` set) need document hash, reference
+    identifier and data version. Legacy unregistered rows are exempt
+    (``None``); the repository publish gate enforces the same rule.
+    """
+    if not source_row.get("source_id"):
+        return None
+    return bool(
+        source_row.get("source_hash")
+        and source_row.get("reference_identifier")
+        and source_row.get("data_version") is not None
+    )
 
 
 class ClinicalReviewService:
@@ -153,6 +200,7 @@ class ClinicalReviewService:
             for item in items:
                 text = item.get("claim_text") or ""
                 item["claim_text_preview"] = text[:240]
+                item.update(_truncation_flags(text))
                 item.pop("claim_text", None)
         return {"total": total, "limit": limit, "offset": offset, "items": items}
 
@@ -163,6 +211,7 @@ class ClinicalReviewService:
             if claim is None:
                 raise ClinicalNotFound(claim_id)
             claim = _clean_row(dict(claim))
+            claim.update(_truncation_flags(claim.get("claim_text")))
             medicine_id = claim["medicine_id"]
 
             cur.execute(
@@ -175,6 +224,9 @@ class ClinicalReviewService:
                 (medicine_id, claim_id),
             )
             related = [_clean_row(dict(r)) for r in cur.fetchall()]
+            for rel in related:
+                rel["relation_to_selected"] = _relation_to_selected(claim, rel)
+                rel.update(_truncation_flags(rel.get("claim_text")))
             same_type = [
                 r for r in related if r.get("claim_type") == claim.get("claim_type")
             ]
@@ -191,6 +243,8 @@ class ClinicalReviewService:
                 (medicine_id,),
             )
             medicine_sources = [_clean_row(dict(r)) for r in cur.fetchall()]
+            for src in medicine_sources:
+                src["version_metadata_complete"] = _version_metadata_complete(src)
 
             artifact = None
             if claim.get("artifact_id"):

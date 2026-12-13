@@ -41,6 +41,29 @@ const DECISIONS = [
   { id: "request_correction", label: "Request correction" },
 ] as const;
 
+// Phase 4.24: every licence scope is shown; a scope with no recorded
+// decision is "pending (not assessed)", never silently permitted.
+const LICENCE_SCOPES = [
+  "store",
+  "extract",
+  "display",
+  "reproduce",
+  "publish",
+  "clinical_claims",
+  "identity_only",
+] as const;
+
+const RELATION_STYLES: Record<string, string> = {
+  supporting: "bg-teal-100 text-teal-900",
+  conflicting: "bg-red-100 text-red-900",
+  other_claim_type: "bg-slate-200 text-slate-700",
+};
+
+function shortHash(value: unknown): string {
+  const s = text(value);
+  return s.length > 16 ? `${s.slice(0, 16)}…` : s;
+}
+
 export function ClinicalClaimsView({ me }: { me: AdminMe }) {
   const canDecide = hasPermission(me, "review.claims.verify");
   const [items, setItems] = useState<ClinicalClaimRow[]>([]);
@@ -196,7 +219,15 @@ export function ClinicalClaimsView({ me }: { me: AdminMe }) {
                   <span className="mt-0.5 block text-xs text-slate-500">
                     {text(item.verification_status)}
                     {item.medicine_country_code ? ` · medicine ${text(item.medicine_country_code)}` : ""}
+                    {typeof item.claim_text_length === "number"
+                      ? ` · ${item.claim_text_length} chars`
+                      : ""}
                   </span>
+                  {item.possibly_truncated ? (
+                    <span className="mt-0.5 block text-xs font-medium text-amber-800">
+                      Possibly truncated: text length equals an extraction cap.
+                    </span>
+                  ) : null}
                   <span className="mt-1 block text-sm text-slate-600">
                     {text(item.claim_text_preview)}
                   </span>
@@ -218,10 +249,23 @@ export function ClinicalClaimsView({ me }: { me: AdminMe }) {
                 <p className="mt-1 whitespace-pre-wrap rounded bg-slate-50 px-3 py-2 text-sm text-slate-800">
                   {text(claim.claim_text)}
                 </p>
+                {claim.possibly_truncated ? (
+                  <p className="mt-2 rounded bg-amber-50 px-3 py-2 text-sm text-amber-900">
+                    Possibly truncated: this text is exactly {text(claim.claim_text_length)}{" "}
+                    characters, the extraction cap in force when it was stored. Verify against
+                    the source document, or supersede with a bounded re-extraction; do not
+                    treat the cut text as the full passage.
+                  </p>
+                ) : null}
                 <dl className="mt-3 grid grid-cols-2 gap-3">
                   <Field label="Claim type" value={claim.claim_type} />
+                  <Field label="Text length" value={claim.claim_text_length} />
                   <Field label="Status" value={claim.verification_status} />
                   <Field label="Verified" value={claim.is_verified} />
+                  <Field label="Medicine verification status" value={claim.medicine_verification_status} />
+                  <Field label="Medicine published" value={claim.medicine_is_published} />
+                  <Field label="Supersedes claim" value={claim.supersedes_claim_id} />
+                  <Field label="Superseded by claim" value={claim.superseded_by_claim_id} />
                   <Field label="Jurisdiction" value={claim.jurisdiction} />
                   <Field label="Evidence locator" value={claim.evidence_locator} />
                   <Field label="Document SHA-256" value={claim.document_sha256} />
@@ -262,24 +306,82 @@ export function ClinicalClaimsView({ me }: { me: AdminMe }) {
                 ) : null}
               </div>
 
-              {Object.keys(detail.licence_by_scope).length > 0 && (
-                <div>
-                  <h3 className="text-sm font-semibold text-slate-900">Licence by scope (latest)</h3>
-                  <ul className="mt-1 space-y-1 text-sm text-slate-700">
-                    {Object.entries(detail.licence_by_scope).map(([scope, row]) => (
+              <div>
+                <h3 className="text-sm font-semibold text-slate-900">
+                  All source documents on this medicine ({detail.medicine_sources.length})
+                </h3>
+                {detail.medicine_sources.length === 0 && (
+                  <p className="mt-1 text-sm text-slate-500">No source documents recorded.</p>
+                )}
+                <ul className="mt-1 space-y-2">
+                  {detail.medicine_sources.map((src, idx) => (
+                    <li
+                      key={text(src.id) || idx}
+                      className={`rounded px-3 py-2 text-sm text-slate-700 ${
+                        text(src.id) === text(claim.source_id) ? "bg-sky-50" : "bg-slate-50"
+                      }`}
+                    >
+                      <span className="font-medium">
+                        {text(src.title)} · v{text(src.data_version)} · {text(src.jurisdiction)}
+                      </span>
+                      <span className="block text-xs text-slate-500">
+                        reference: {text(src.reference_identifier)} · doc SHA-256:{" "}
+                        {shortHash(src.source_hash)} · licence: {text(src.licence_status)} ·
+                        verification: {text(src.verification_status)}
+                      </span>
+                      <span className="block text-xs text-slate-500">
+                        registered source: {text(src.source_id)} · publisher: {text(src.publisher)}
+                      </span>
+                      {src.version_metadata_complete === false && (
+                        <span className="mt-0.5 block text-xs font-medium text-red-800">
+                          Incomplete version metadata (hash/reference/version): registered-source
+                          evidence blocks the publication gate until completed.
+                        </span>
+                      )}
+                      {text(src.id) === text(claim.source_id) && (
+                        <span className="mt-0.5 block text-xs text-sky-800">This claim&rsquo;s source.</span>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+
+              <div>
+                <h3 className="text-sm font-semibold text-slate-900">Licence by scope (latest per scope)</h3>
+                <ul className="mt-1 space-y-1 text-sm text-slate-700">
+                  {LICENCE_SCOPES.map((scope) => {
+                    const row = detail.licence_by_scope[scope];
+                    const decision = row ? text(row.decision) : "pending (not assessed)";
+                    return (
                       <li key={scope}>
-                        {scope}: {text(row.decision)}
-                        {row.restrictions ? ` — ${text(row.restrictions)}` : ""}
+                        <span className="font-medium">{scope}</span>: {decision}
+                        {row?.restrictions ? ` — ${text(row.restrictions)}` : ""}
                       </li>
-                    ))}
-                  </ul>
-                </div>
-              )}
+                    );
+                  })}
+                </ul>
+                {text(detail.licence_by_scope["publish"]?.decision) !== "permitted" && (
+                  <p className="mt-2 rounded bg-amber-50 px-3 py-2 text-sm text-amber-900">
+                    Publication blocked: the <span className="font-medium">publish</span> licence
+                    scope is not permitted for this source. Verification alone never publishes.
+                  </p>
+                )}
+              </div>
 
               <div>
                 <h3 className="text-sm font-semibold text-slate-900">
-                  Supporting / conflicting claims on this medicine
+                  Related claims on this medicine
                 </h3>
+                <p className="mt-1 text-xs text-slate-500">
+                  Supporting = same type, same text (corroboration). Conflicting = same type,
+                  different text. Other claim type = a different aspect. Counts:{" "}
+                  {detail.related_claims.filter((r) => r.relation_to_selected === "supporting").length}{" "}
+                  supporting ·{" "}
+                  {detail.related_claims.filter((r) => r.relation_to_selected === "conflicting").length}{" "}
+                  conflicting ·{" "}
+                  {detail.related_claims.filter((r) => r.relation_to_selected === "other_claim_type").length}{" "}
+                  other type.
+                </p>
                 {detail.related_claims.length === 0 && (
                   <p className="mt-1 text-sm text-slate-500">No other claims on this medicine.</p>
                 )}
@@ -289,10 +391,24 @@ export function ClinicalClaimsView({ me }: { me: AdminMe }) {
                       <span className="font-medium">
                         {text(rel.claim_type)} · {text(rel.jurisdiction)} · {text(rel.verification_status)}
                       </span>
-                      {rel.claim_type === claim.claim_type ? " · same type" : ""}
+                      {rel.relation_to_selected ? (
+                        <span
+                          className={`ml-2 rounded px-1.5 py-0.5 text-xs font-medium ${
+                            RELATION_STYLES[String(rel.relation_to_selected)] ?? RELATION_STYLES.other_claim_type
+                          }`}
+                        >
+                          {String(rel.relation_to_selected)}
+                        </span>
+                      ) : rel.claim_type === claim.claim_type ? (
+                        " · same type"
+                      ) : (
+                        ""
+                      )}
                       <span className="block">{text(rel.claim_text)}</span>
                       <span className="block text-xs text-slate-500">
-                        locator: {text(rel.evidence_locator)}
+                        locator: {text(rel.evidence_locator)} · doc SHA-256: {shortHash(rel.document_sha256)}
+                        {typeof rel.claim_text_length === "number" ? ` · ${rel.claim_text_length} chars` : ""}
+                        {rel.possibly_truncated ? " · possibly truncated (cap length)" : ""}
                       </span>
                     </li>
                   ))}

@@ -26,7 +26,11 @@ from app.models import (
 )
 
 _MAX_NAME = 200
-_MAX_TEXT = 2000
+# Phase 4.24: bounded claim/evidence text. Raised from 2000 so a full
+# SPL section (e.g. ibuprofen adverse reactions, 4208 chars in the
+# stored pilot document) can be carried without silent truncation;
+# still a hard bound, never unbounded ingestion.
+_MAX_TEXT = 8000
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 

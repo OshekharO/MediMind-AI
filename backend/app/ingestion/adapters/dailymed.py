@@ -37,6 +37,10 @@ DAILYMED_LABEL_URL = "https://dailymed.nlm.nih.gov/dailymed/drugInfo.cfm?setid={
 PUBLISHER = "US National Library of Medicine (DailyMed)"
 
 # SPL section LOINC code -> claim type. Dosage (34068-7) intentionally absent.
+# Phase 4.24: bounded section-text cap raised 2000 -> 8000 after the pilot
+# ibuprofen adverse-reactions section measured 4208 chars in full; the
+# bound still prevents unbounded ingestion.
+_MAX_SECTION_TEXT = 8000
 SECTION_CLAIM_TYPES = {
     "34067-9": "indication",
     "34070-3": "contraindication",
@@ -335,7 +339,7 @@ class DailyMedAdapter:
             text_elem = _child(section, "text")
             if text_elem is None:
                 continue
-            text = _clean_text(" ".join(text_elem.itertext()))[:2000]
+            text = _clean_text(" ".join(text_elem.itertext()))[:_MAX_SECTION_TEXT]
             if not text:
                 continue
             claims.append(

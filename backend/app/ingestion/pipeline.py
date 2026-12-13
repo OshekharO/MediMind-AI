@@ -229,6 +229,12 @@ class IngestionPipeline:
                     "index": index,
                     "existing_medicine_id": existing_id,
                     "claim_type": claim.claim_type,
+                    # Phase 4.24: distinguish a claim type the medicine did
+                    # not have before (new evidence, nothing to disagree
+                    # with) from different text for an existing claim type
+                    # (genuinely conflicting evidence). Both are surfaced
+                    # for human review; neither is auto-resolved.
+                    "kind": "new_claim_type" if not same_type else "conflicting_text",
                     "incoming_text": claim.claim_text,
                     "incoming_source_title": source.title if source else None,
                     "incoming_source_url": source.url if source else None,

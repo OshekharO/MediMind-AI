@@ -159,7 +159,9 @@ def test_nppa_csv_discards_price(tmp_path):
     path = _write(tmp_path, "nppa.csv", text)
     result = build_adapter("nppa_prices").build(path, operator="Tester")
     assert len(result.records) == 1
-    assert "123" not in json.dumps(result.records[0])
+    # Full price token (not bare "123", which can occur inside a random
+    # extraction UUID/timestamp and flake this assertion).
+    assert "123.45" not in json.dumps(result.records[0])
     assert result.records[0]["strength"] == "250 mg"
 
 

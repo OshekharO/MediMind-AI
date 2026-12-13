@@ -697,6 +697,9 @@ export interface ClinicalClaimRow {
   jurisdiction: string | null;
   verification_status: string;
   claim_text_preview?: string;
+  // Phase 4.24: exact-cap truncation warning flags from the backend.
+  claim_text_length?: number;
+  possibly_truncated?: boolean;
   medicine_generic_name?: string | null;
   medicine_country_code?: string | null;
 }

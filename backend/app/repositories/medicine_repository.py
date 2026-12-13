@@ -26,6 +26,7 @@ from app.ingestion.normalizer import (
     strength_key,
 )
 from app.models import (
+    CLAIM_TYPES,
     IDENTITY_MAPPING_CLASSIFICATIONS,
     IDENTITY_MAPPING_KINDS,
     StagedMedicine,
@@ -1075,6 +1076,14 @@ class MedicineRepository:
                     ):
                         errors.append(f"sources[{idx}].source_hash does not match artifact sha256")
         for claim_idx, claim in enumerate(staged.claims):
+            # Phase 4.24: dosage (and any unlisted type) is unrepresentable
+            # even when a caller bypasses the validator and stages a
+            # dataclass directly.
+            if claim.claim_type not in CLAIM_TYPES:
+                errors.append(
+                    f"claims[{claim_idx}].claim_type {claim.claim_type!r} is not an allowed claim type"
+                )
+                continue
             if not (0 <= claim.source_index < len(staged.sources)):
                 errors.append(
                     f"claims[{claim_idx}].source_index {claim.source_index} is out of range"
@@ -1143,6 +1152,37 @@ class MedicineRepository:
             for source in staged.sources:
                 matched = None
                 for existing in existing_sources:
+                    # Phase 4.24: distinct documents/versions are evidence,
+                    # never duplicates. source_row_hash is computed from
+                    # (source, locator, original_text, jurisdiction) only,
+                    # so the same setid/title at a new SPL version shares a
+                    # row hash with the old version. A row is only the same
+                    # document when every recorded document identity
+                    # (hash, reference, version, artifact) agrees.
+                    distinct_document = (
+                        (
+                            source.source_hash
+                            and existing.get("source_hash")
+                            and existing.get("source_hash") != source.source_hash
+                        )
+                        or (
+                            source.reference_identifier
+                            and existing.get("reference_identifier")
+                            and existing.get("reference_identifier") != source.reference_identifier
+                        )
+                        or (
+                            source.data_version is not None
+                            and existing.get("data_version") is not None
+                            and existing.get("data_version") != source.data_version
+                        )
+                        or (
+                            source.artifact_id
+                            and existing.get("artifact_id")
+                            and existing.get("artifact_id") != source.artifact_id
+                        )
+                    )
+                    if distinct_document:
+                        continue
                     if source.source_row_hash and existing.get("source_row_hash") == source.source_row_hash:
                         matched = existing
                         break
@@ -1457,12 +1497,19 @@ class MedicineRepository:
         )
         return updated
 
-    def correct_claim(self, claim_id: str, reviewer: str, new_text: str, reason: str) -> dict:
+    def correct_claim(self, claim_id: str, reviewer: str, new_text: str, reason: str,
+                      *, parser_name: str | None = None, parser_version: str | None = None,
+                      extraction_run_id: str | None = None) -> dict:
         """Supersede a claim with a corrected new version; history preserved.
 
         The old claim's text, reviewer, and timestamps are never edited. It
         becomes `superseded` (and immediately leaves retrieval), and the new
         claim starts again as `pending_review` at the next data_version.
+        Evidence traceability (locator, document hash, classification) is
+        carried forward from the superseded claim — a correction of the
+        same passage in the same document — while parser/run stamps default
+        to the original extraction and may be overridden when the corrected
+        text was genuinely re-extracted (Phase 4.24 bounded re-extraction).
         """
         old = self._fetch_one("medicine_claims", claim_id)
         if old is None:
@@ -1470,8 +1517,8 @@ class MedicineRepository:
         if old.get("verification_status") == "superseded":
             raise ValueError("cannot correct a superseded claim")
         cleaned = new_text.strip() if isinstance(new_text, str) else ""
-        if not cleaned or len(cleaned) > 2000:
-            raise ValueError("corrected claim text is required (at most 2000 characters)")
+        if not cleaned or len(cleaned) > 8000:
+            raise ValueError("corrected claim text is required (at most 8000 characters)")
         inserted = (
             self._client.table("medicine_claims")
             .insert(
@@ -1486,6 +1533,14 @@ class MedicineRepository:
                     "data_version": (old.get("data_version") or 1) + 1,
                     "review_notes": f"Correction by {reviewer}: {reason}",
                     "supersedes_claim_id": claim_id,
+                    # Evidence traceability carried forward (same document
+                    # and passage); parser/run overridable on re-extraction.
+                    "evidence_locator": old.get("evidence_locator"),
+                    "document_sha256": old.get("document_sha256"),
+                    "parser_name": parser_name or old.get("parser_name"),
+                    "parser_version": parser_version or old.get("parser_version"),
+                    "extraction_run_id": extraction_run_id or old.get("extraction_run_id"),
+                    "evidence_classification": old.get("evidence_classification"),
                 }
             )
             .execute()
@@ -1560,6 +1615,60 @@ class MedicineRepository:
             errors.append(
                 f"verified claim(s) jurisdiction does not match medicine country {country}: " + ", ".join(mismatched)
             )
+        # Phase 4.24: document-version metadata completeness for registered
+        # sources. A verified claim resting on a registered source whose
+        # document hash, reference identifier (e.g. SPL setid) or data
+        # version is missing cannot be tied to an exact document version,
+        # so the medicine cannot be verified/published on it. Legacy
+        # unregistered sources (source_id NULL) are exempt.
+        incomplete_version_sources: list[str] = []
+        for claim in verified_claims:
+            source = sources_by_id.get(str(claim.get("source_id", ""))) or {}
+            if source.get("source_id") and (
+                not source.get("source_hash")
+                or not source.get("reference_identifier")
+                or source.get("data_version") is None
+            ):
+                incomplete_version_sources.append(str(source.get("id")))
+        if incomplete_version_sources:
+            errors.append(
+                "verified claim(s) rely on registered sources with incomplete "
+                "document version metadata: " + ", ".join(sorted(set(incomplete_version_sources)))
+            )
+        if errors:
+            raise ValueError("; ".join(errors))
+
+    def _assert_publish_licence(self, medicine_id: str) -> None:
+        """Phase 4.24: publication requires the `publish` licence scope.
+
+        For every registered source relied on by a verified claim, the
+        latest recorded `publish` licence decision must be exactly
+        `permitted`. Private store/extract permission never implies
+        publication rights. Sources without a registered source_id
+        (legacy rows) are exempt, as before.
+        """
+        claims = (
+            self._client.table("medicine_claims").select("*").eq("medicine_id", medicine_id).execute().data or []
+        )
+        sources = (
+            self._client.table("medicine_sources").select("*").eq("medicine_id", medicine_id).execute().data or []
+        )
+        sources_by_id = {str(s.get("id")): s for s in sources}
+        registered_ids = {
+            str(sources_by_id[str(c.get("source_id", ""))].get("source_id"))
+            for c in claims
+            if c.get("verification_status") == "verified" and c.get("is_verified")
+            and sources_by_id.get(str(c.get("source_id", "")))
+            and sources_by_id[str(c.get("source_id", ""))].get("source_id")
+        }
+        errors: list[str] = []
+        for source_id in sorted(registered_ids):
+            latest = self._latest_licence_decisions(source_id)
+            if latest.get("publish") != "permitted":
+                errors.append(
+                    f"missing required licence scope publish for source {source_id} "
+                    f"(latest: {latest.get('publish') or 'missing'})"
+                )
         if errors:
             raise ValueError("; ".join(errors))
 
@@ -1587,6 +1696,9 @@ class MedicineRepository:
         # Re-check evidence at publication time: a claim corrected or a
         # source rejected after verification must stop publication.
         self._assert_publishable(medicine)
+        # Phase 4.24: licence permission is a publication input, checked
+        # separately from clinical/medicine verification above.
+        self._assert_publish_licence(medicine_id)
         updated = self._update("medicines", medicine_id, {"is_published": True})
         self._record_audit(medicine_id, "published", actor, {"data_version": medicine.get("data_version")})
         return updated

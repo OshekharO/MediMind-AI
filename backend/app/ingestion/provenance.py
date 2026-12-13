@@ -47,8 +47,9 @@ PARSER_VERSIONS: dict[str, tuple[str, str]] = {
     # predates parser versioning, so this was its first declared version.
     # Bumped to 1.1.0 in Phase 4.23 when claims began carrying the
     # document SHA-256 + parser identity stamps (historical 1.0.0 source
-    # stamps are never rewritten).
-    "dailymed_spl": ("dailymed_spl", "1.1.0"),
+    # stamps are never rewritten). Bumped to 1.2.0 in Phase 4.24 when
+    # the bounded section-text cap rose 2000 -> 8000 characters.
+    "dailymed_spl": ("dailymed_spl", "1.2.0"),
 }
 _DEFAULT_PARSER = ("structured_record", "1.1.0")
 
