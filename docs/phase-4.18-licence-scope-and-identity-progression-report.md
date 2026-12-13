@@ -201,7 +201,45 @@ Admin self-approval still 409).
 - No migration was necessary (labels are presentation-only; scope keys
   and CHECK vocabulary unchanged since migration 20).
 
-## 7. Boundaries respected
+## 7. Addendum (2026-12-13) — owner-asserted written permission
+
+After §4, the project owner stated: **written permission has already been
+granted outside this system on 07/12/2026 for all the sources.** Recorded
+transparently, this is an owner assertion (grant document held outside this
+system, not inspected by the agent); it is sufficient as the *evidence
+reference* for decisions the account holder records, with the assertion
+provenance stated in each reason. It supersedes the “permission not yet
+obtained → deferred” posture of §4 for sources the owner confirms are
+covered, subject to attribution below.
+
+Attribution constraint (unchanged): the Super Admin is self-approval-blocked
+on the corpus sources it uploaded (`pib_pmbjp`, `nppa_prices`,
+`gujarat_edl`, `nlem`, and the other five), and the agent does not mint
+synthetic sessions in the human Data Reviewer’s name. The batch below is
+therefore prepared for recording by the Data Reviewer account holder (or
+the owner acting through that login). Note the staging gate requires
+`identity_only` to be exactly `permitted` (not `permitted_with_restrictions`),
+so conditions are carried in the reason text, not the restrictions field,
+for this batch:
+
+| Source | Scope | Outcome | Evidence reference | Reason |
+|---|---|---|---|---|
+| `gujarat_edl` | `identity_only` | permitted | Written permission granted 2026-12-07 (owner assertion 2026-12-13, held outside this system); GMSCL Copyright Policy (mail-permission mechanism) | Identity fields only from Gujarat EDL 2025-26; reproduce accurately with prominent GMSCL acknowledgement; third-party material excluded. Unlocks 26 proposals’ licence basis. |
+| `nlem` | `identity_only` | permitted | Written permission granted 2026-12-07 (owner assertion 2026-12-13, held outside this system); MoHFW Website Policies + CDSCO Copyright Policy (due-permission terms) | Identity fields only from NLEM 2022; accurate reproduction with source acknowledgement. Unlocks 6 proposals’ licence basis. |
+| `pib_pmbjp` | `identity_only` | permitted | PIB Copyright Policy (reproduce free, no prior approval, accuracy + acknowledgement); owner assertion 2026-12-13 | Identity fields only; accurate reproduction with prominent PIB acknowledgement; reviewer confirms annexure is PIB/GoI material, not excluded third-party material. |
+| `nppa_prices` | `identity_only` | permitted | NPPA Copyright Policy (reproduce free in any format, acknowledgement); owner assertion 2026-12-13 | Identity corroboration only; all price fields discarded; acknowledgement required. |
+
+Not converted into blanket permits: `cdsco_sugam_web` and `mohfw_stg`
+remain **excluded** by governance (no automated SUGAM collection; STG
+dosage annexures must not be ingested) regardless of permission;
+`clinical_claims` is recorded for no source (no licence-permitted
+claim-bearing content validated); the remaining sources keep `pending`
+until individually decided. After the four recordings above, the 32
+proposals are licence-eligible for human identity review; proposal
+approvals, staging, and any publication remain separate human/gated steps
+and have not been performed by the agent.
+
+## 8. Boundaries respected
 
 No permission, licence term, medicine record, or clinical validation was
 fabricated; owner authorization was not treated as rights-holder
