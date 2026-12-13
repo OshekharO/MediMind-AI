@@ -46,13 +46,17 @@ def serial_of(reference_identifier: str | None) -> int | None:
 
 
 def parse_components(original: str, proposed: list) -> list[dict] | None:
-    """Parse 'Name strength and Name strength' into ingredient dicts."""
+    """Parse 'Name strength and Name strength' into ingredient dicts.
+
+    Keys match the validator contract (``name``/``strength``); a
+    ``strength_text`` key would be silently dropped at validation.
+    """
     parts = [p.strip() for p in re.split(r"\s+and\s+", str(original)) if p.strip()]
     # Lopinavir special shape: 'Lopinavir and Ritonavir (200mg + 50mg'
     if len(parts) != len(proposed):
         nums = re.findall(r"\d+(?:\.\d+)?\s*(?:%|mg|mcg|gm|g|ml|iu)", str(original), flags=re.I)
         if len(parts) == len(proposed) and len(nums) == len(proposed):
-            return [{"name": n.strip(), "strength_text": re.sub(r"\s+", " ", s).strip()} for n, s in zip(proposed, nums)]
+            return [{"name": n.strip(), "strength": re.sub(r"\s+", " ", s).strip()} for n, s in zip(proposed, nums)]
         return None
     out = []
     for part, want in zip(parts, proposed):
@@ -62,12 +66,12 @@ def parse_components(original: str, proposed: list) -> list[dict] | None:
             # proposed names in order + strengths in order of appearance.
             nums = re.findall(r"\d+(?:\.\d+)?\s*(?:%|mg|mcg|gm|g|ml|iu)", str(original), flags=re.I)
             if len(nums) == len(proposed):
-                return [{"name": n.strip(), "strength_text": re.sub(r"\s+", " ", s).strip()} for n, s in zip(proposed, nums)]
+                return [{"name": n.strip(), "strength": re.sub(r"\s+", " ", s).strip()} for n, s in zip(proposed, nums)]
             return None
         name = re.sub(r"\s+", " ", m.group(1)).strip()
         if name.lower() not in str(want).lower() and str(want).lower() not in name.lower():
             return None
-        out.append({"name": name, "strength_text": re.sub(r"\s+", " ", m.group(2)).strip()})
+        out.append({"name": name, "strength": re.sub(r"\s+", " ", m.group(2)).strip()})
     return out
 
 
