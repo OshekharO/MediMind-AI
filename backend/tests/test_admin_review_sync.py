@@ -232,3 +232,106 @@ def test_malformed_and_conflicting_sync_fail_closed(app_client, service, sync_en
     stored = _db_count("select payload->>'generic_name' from public.admin_review_items where item_id='PROP-001'")
     # payload jsonb stores the whole item; generic_name lives under payload.payload.
     assert stored is None or stored != "Changedcin"
+
+
+# --- Phase 4.15 tracked transfer package -------------------------------------
+
+
+def _svc_for(tmp_path, payload: dict):
+    from app.admin.review_service import ReviewService
+
+    path = tmp_path / "transfer.json"
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    return ReviewService(DSN, items_path=path)
+
+
+def test_transfer_schema_and_count_validation(tmp_path):
+    from app.admin.review_service import ReviewSyncValidationFailed
+
+    items = _items(2)
+    valid = {"schema": "medimind.review_queue_transfer", "schema_version": 1,
+             "expected_counts": {"total": 2}, "items": items}
+    assert len(_svc_for(tmp_path, valid)._load_items_file()) == 2
+    # Legacy unwrapped file (no schema_version key) remains accepted.
+    assert len(_svc_for(tmp_path, {"items": items})._load_items_file()) == 2
+    # Wrong schema/version fail closed.
+    bad = {**valid, "schema_version": 2}
+    with pytest.raises(ReviewSyncValidationFailed):
+        _svc_for(tmp_path, bad)._load_items_file()
+    bad = {**valid, "schema": "medimind.something_else"}
+    with pytest.raises(ReviewSyncValidationFailed):
+        _svc_for(tmp_path, bad)._load_items_file()
+    # Declared total mismatch fails closed.
+    bad = {**valid, "expected_counts": {"total": 99}}
+    with pytest.raises(ReviewSyncValidationFailed):
+        _svc_for(tmp_path, bad)._load_items_file()
+    bad = {**valid, "expected_counts": {"by_item_type": {"proposal": 2}}}
+    with pytest.raises(ReviewSyncValidationFailed):
+        _svc_for(tmp_path, bad)._load_items_file()
+
+
+def test_transfer_default_path_resolution(tmp_path, monkeypatch):
+    from app.admin.review_service import TRANSFER_ITEMS_PATH, ReviewService
+
+    monkeypatch.delenv("MEDIMIND_REVIEW_ITEMS_PATH", raising=False)
+    svc = ReviewService(DSN)
+    assert svc._items_path == TRANSFER_ITEMS_PATH
+    override = tmp_path / "elsewhere.json"
+    monkeypatch.setenv("MEDIMIND_REVIEW_ITEMS_PATH", str(override))
+    assert ReviewService(DSN)._items_path == override
+
+
+def test_historical_transfer_preview_sync_and_decision_preservation(service, sync_env):
+    from app.admin.review_service import TRANSFER_ITEMS_PATH, ReviewService
+
+    assert TRANSFER_ITEMS_PATH.exists(), "tracked Phase 4.15 transfer package missing"
+    assert _item_count() == 0
+    real = ReviewService(DSN, items_path=TRANSFER_ITEMS_PATH)
+
+    preview = real.preview_sync()
+    assert preview == {"file_available": True, "file_total": 596, "db_total": 0,
+                       "new_items": 596, "existing_unchanged": 0, "conflicts": []}
+
+    result = real.sync_items_explicit(expected_count=596)
+    assert result["inserted"] == 596 and result["db_total"] == 596
+    assert _item_count() == 596
+
+    summary = real.summary()
+    assert summary["total_items"] == 596
+    assert summary["pending_total"] == 596
+    assert summary["by_type_decisions"] == {}
+    assert summary["by_type"] == {
+        "conflict": {"total": 536, "decided": 0, "pending": 536},
+        "duplicate_group": {"total": 11, "decided": 0, "pending": 11},
+        "non_medicine": {"total": 10, "decided": 0, "pending": 10},
+        "proposal": {"total": 32, "decided": 0, "pending": 32},
+        "unresolved_group": {"total": 7, "decided": 0, "pending": 7},
+    }
+    assert summary["unresolved_entry_count"] == 1143
+    assert summary["conflicts_by_tier"] == {
+        "form_mismatch": 2, "partial_combination_overlap": 324, "strength_mismatch": 210}
+
+    # One human decision, then re-sync: inserted 0, decision preserved.
+    service.bootstrap_first_super_admin("root@example.org", SUPER_PW, "Root")
+    with psycopg.connect(DSN, autocommit=True) as conn:
+        with conn.cursor() as cur:
+            cur.execute("select id from public.admin_users where email='root@example.org'")
+            actor_id = cur.fetchone()[0]
+            cur.execute(
+                "insert into public.admin_review_decisions"
+                " (item_id, actor_id, decision, reason, version)"
+                " values ('PROP-001', %s, 'approve', 'transfer test human decision', 1)",
+                (actor_id,),
+            )
+    again = real.sync_items_explicit(expected_count=596)
+    assert again["inserted"] == 0 and again["existing_unchanged"] == 596
+    assert _db_count("select count(*) from public.admin_review_decisions") == 1
+
+    after = real.summary()
+    assert after["by_type_decisions"] == {"proposal": {"approve": 1}}
+    assert after["by_type"]["proposal"] == {"total": 32, "decided": 1, "pending": 31}
+    assert after["pending_total"] == 595
+    preview_after = real.preview_sync()
+    assert preview_after["new_items"] == 0
+    assert preview_after["existing_unchanged"] == 596
+    assert preview_after["conflicts"] == []

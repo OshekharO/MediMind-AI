@@ -45,6 +45,24 @@ DEFAULT_QUEUE_PATH = BACKEND_DIR / "var" / "enrichment" / "review_queue.json"
 PIB_PDF = BACKEND_DIR / "var" / "source_documents" / "pib" / "pib-pmbjp-annexure-2110-medicines-2025-12-31.pdf"
 PIB_URL = "https://static.pib.gov.in/WriteReadData/specificdocs/documents/2026/feb/doc202626781701.pdf"
 
+# Phase 4.15: tracked, versioned transfer package for the historical
+# Phase 4.6 queue. The legacy `backend/var/review/review_items.json` is
+# gitignored (absent from deploy checkouts), so the hosted backend syncs
+# from this tracked file instead. The legacy path remains a fallback for
+# local development; `MEDIMIND_REVIEW_ITEMS_PATH` always wins when set.
+TRANSFER_ITEMS_PATH = BACKEND_DIR / "data" / "review_queue_transfer_v1.json"
+TRANSFER_SCHEMA = "medimind.review_queue_transfer"
+TRANSFER_SCHEMA_VERSION = 1
+
+
+def _default_items_path() -> Path:
+    env_path = os.environ.get("MEDIMIND_REVIEW_ITEMS_PATH")
+    if env_path:
+        return Path(env_path)
+    if TRANSFER_ITEMS_PATH.exists():
+        return TRANSFER_ITEMS_PATH
+    return DEFAULT_ITEMS_PATH
+
 SHA_FILES = {
     "nlem2022": BACKEND_DIR / "var" / "source_documents" / "nlem" / "cdsco-nlem-2022.pdf",
     "gujarat_edl": BACKEND_DIR / "var" / "source_documents" / "gmscl-gujarat" / "gujarat-edl-2025-2026.pdf",
@@ -86,8 +104,7 @@ class ReviewService:
     def __init__(self, database_url: str, *, items_path: Path | None = None,
                  queue_path: Path | None = None) -> None:
         self._url = database_url
-        self._items_path = Path(items_path) if items_path else Path(
-            os.environ.get("MEDIMIND_REVIEW_ITEMS_PATH") or DEFAULT_ITEMS_PATH)
+        self._items_path = Path(items_path) if items_path else _default_items_path()
         self._queue_path = Path(queue_path) if queue_path else Path(
             os.environ.get("MEDIMIND_REVIEW_QUEUE_PATH") or DEFAULT_QUEUE_PATH)
 
@@ -119,8 +136,7 @@ class ReviewService:
     def sync_items_from_file(self) -> int:
         if not self._items_path.exists():
             return 0
-        data = json.loads(self._items_path.read_text(encoding="utf-8"))
-        return self.sync_items(data.get("items", []))
+        return self.sync_items(self._load_items_file())
 
     # Phase 4.12 R5: sync is an explicit, permissioned operator action.
     # Read paths (summary/list/detail/evidence/apply-preview) NEVER call
@@ -139,6 +155,23 @@ class ReviewService:
         items = data.get("items") if isinstance(data, dict) else None
         if not isinstance(items, list):
             raise ReviewSyncValidationFailed("review items file has no items list")
+        # Phase 4.15 transfer package: when the wrapper declares a schema
+        # version it must match exactly, and a declared expected total must
+        # equal the actual item count. Both fail closed (zero writes).
+        # Legacy unwrapped files (no schema_version key) remain accepted.
+        if isinstance(data, dict) and "schema_version" in data:
+            version = data.get("schema_version")
+            if data.get("schema") != TRANSFER_SCHEMA or version != TRANSFER_SCHEMA_VERSION \
+                    or isinstance(version, bool):
+                raise ReviewSyncValidationFailed(
+                    "review items file has an unsupported transfer schema/version")
+        if isinstance(data, dict) and "expected_counts" in data:
+            expected = data.get("expected_counts")
+            declared_total = expected.get("total") if isinstance(expected, dict) else None
+            if declared_total != len(items):
+                raise ReviewSyncValidationFailed(
+                    f"expected_counts.total={declared_total!r} does not match "
+                    f"items list length {len(items)}")
         seen: set[str] = set()
         for index, item in enumerate(items):
             if not isinstance(item, dict):
@@ -256,6 +289,19 @@ class ReviewService:
                     " order by latest.decision"
                 )
                 by_decision = {r["decision"]: int(r["n"]) for r in cur.fetchall()}
+                # Phase 4.15 readiness: latest-decision counts per category
+                # (approved/rejected/deferred/... per item type), so every
+                # queue category can show total/pending/decided breakdown.
+                cur.execute(
+                    "select i.item_type, latest.decision as decision, count(*) as n"
+                    f" from public.admin_review_items i {self._LATEST_JOIN}"
+                    " where latest.decision is not null"
+                    " group by i.item_type, latest.decision"
+                    " order by i.item_type, latest.decision"
+                )
+                by_type_decisions: dict[str, dict[str, int]] = {}
+                for r in cur.fetchall():
+                    by_type_decisions.setdefault(r["item_type"], {})[r["decision"]] = int(r["n"])
                 cur.execute(
                     "select tier_label, count(*) as n from public.admin_review_items"
                     " where item_type='conflict' group by tier_label order by tier_label"
@@ -291,6 +337,7 @@ class ReviewService:
             "by_type": by_type,
             "pending_total": sum(v["pending"] for v in by_type.values()),
             "decisions_by_value": by_decision,
+            "by_type_decisions": by_type_decisions,
             "conflicts_by_tier": conflicts_by_tier,
             "unresolved_entry_count": unresolved_entries,
             "source_blockers": {

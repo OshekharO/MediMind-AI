@@ -210,6 +210,17 @@ function OverviewView({ onOpen }: { onOpen: (v: ViewId) => void }) {
 
   const byType = (t: string) => summary.by_type[t]?.total ?? 0;
   const decisions = summary.decisions_by_value;
+  // Phase 4.15 per-category readiness: total is the card value; the detail
+  // line shows pending/decided plus the latest-decision breakdown
+  // (approve/reject/defer/...) for that category only.
+  const typeDetail = (t: string): string | undefined => {
+    const info = summary.by_type[t];
+    if (!info) return undefined;
+    const parts = [`${info.pending} pending`, `${info.decided} decided`];
+    const bd = summary.by_type_decisions?.[t] ?? {};
+    for (const [k, v] of Object.entries(bd)) parts.push(`${v} ${k}`);
+    return parts.join(" · ");
+  };
   return (
     <div>
       <h1 className="text-xl font-bold text-slate-900">Review overview</h1>
@@ -223,18 +234,21 @@ function OverviewView({ onOpen }: { onOpen: (v: ViewId) => void }) {
         <StatCard label="Approved proposals" value={decisions["approve"] ?? 0} />
         <StatCard label="Rejected proposals" value={decisions["reject"] ?? 0} />
         <StatCard label="Deferred" value={decisions["defer"] ?? 0} />
+        <StatCard label="Identity proposals" value={byType("proposal")} detail={typeDetail("proposal")} />
         <StatCard
           label="Conflicts"
           value={byType("conflict")}
-          detail={Object.entries(summary.conflicts_by_tier)
-            .map(([k, v]) => `${k}: ${v}`).join(" · ") || "none tiered"}
+          detail={[typeDetail("conflict"),
+            Object.entries(summary.conflicts_by_tier).map(([k, v]) => `${k}: ${v}`).join(" · ")]
+            .filter(Boolean).join(" · ") || "none tiered"}
         />
-        <StatCard label="Duplicate groups" value={byType("duplicate_group")} />
-        <StatCard label="Non-medicine candidates" value={byType("non_medicine")} />
+        <StatCard label="Duplicate groups" value={byType("duplicate_group")} detail={typeDetail("duplicate_group")} />
+        <StatCard label="Non-medicine candidates" value={byType("non_medicine")} detail={typeDetail("non_medicine")} />
         <StatCard
           label="Unresolved records"
           value={byType("unresolved_group")}
-          detail={`${summary.unresolved_entry_count} underlying entries`}
+          detail={[`${summary.unresolved_entry_count} underlying entries`, typeDetail("unresolved_group")]
+            .filter(Boolean).join(" · ")}
         />
         <StatCard
           label="Source eligibility blockers"

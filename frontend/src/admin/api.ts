@@ -121,6 +121,9 @@ export interface ReviewSummary {
   total_items: number;
   pending_total: number;
   by_type: Record<string, { total: number; decided: number; pending: number }>;
+  // Phase 4.15: latest-decision counts per item type, e.g.
+  // by_type_decisions.proposal = { approve: 3, reject: 1, defer: 20 }.
+  by_type_decisions?: Record<string, Record<string, number>>;
   decisions_by_value: Record<string, number>;
   conflicts_by_tier: Record<string, number>;
   unresolved_entry_count: number;
