@@ -30,36 +30,122 @@ settings = get_settings()
 settings.require_production_config()
 
 
+# Phase 4.10 Stage D remediation: the only route exempt from the 64 KiB
+# ceiling is the authenticated evidence-artifact upload. Match is EXACT
+# (method + path equality against the routing path) — prefixes, trailing
+# slashes, extra segments, query tricks, and other methods never qualify.
+ARTIFACT_UPLOAD_PATH = "/api/admin/artifacts/upload"
+ARTIFACT_UPLOAD_METHOD = "POST"
+DEFAULT_BODY_MAX_BYTES = 65_536
+# Multipart overhead allowance for the upload route: boundary lines,
+# per-part headers (incl. the bounded filename), CRLFs, and the bounded
+# text fields (see artifact_router Form(max_length=...) bounds). 64 KiB
+# is >8x the worst case those bounds produce. The allowance caps TOTAL
+# overhead (body minus file bytes) only in combination with the file
+# near max: `upload_limit = artifact_max_bytes + overhead`.
+ARTIFACT_UPLOAD_OVERHEAD_BYTES = 65_536
+
+
 class MaxRequestBodyMiddleware:
     """Reject oversized request bodies before routing (413).
 
     Chat payloads are small (the message field is capped at 4000
-    characters), so a 64 KiB ceiling is generous. Only an explicit
-    Content-Length is checked; chunked bodies without the header are
-    left to the server/proxy, which must enforce its own limit in
-    production (see the deployment runbook).
+    characters), so a 64 KiB ceiling is generous for every route except
+    the evidence-artifact upload, whose ceiling is
+    ``artifact_max_bytes + ARTIFACT_UPLOAD_OVERHEAD_BYTES``.
+
+    Enforcement counts the ACTUAL streamed bytes; Content-Length is only
+    a fast-path hint and is never trusted alone:
+    - a valid Content-Length above the applicable ceiling fails fast;
+    - missing, invalid, negative, or lying Content-Length values fall
+      through to actual counting (chunked/streaming bodies included);
+    - the body is buffered only up to the ceiling — the moment the
+      running total exceeds it the request is rejected with 413 WITHOUT
+      calling downstream (no partial consumption, no truncation, no
+      unbounded buffering). Accepted bodies are replayed to downstream
+      as a single http.request message.
     """
 
-    def __init__(self, app, max_bytes: int = 65_536) -> None:
+    def __init__(self, app, max_bytes: int = DEFAULT_BODY_MAX_BYTES,
+                 upload_max_bytes: int | None = None,
+                 upload_overhead_bytes: int = ARTIFACT_UPLOAD_OVERHEAD_BYTES) -> None:
+        if max_bytes <= 0:
+            raise ValueError("max_bytes must be positive")
+        if upload_overhead_bytes < 0:
+            raise ValueError("upload_overhead_bytes must not be negative")
+        if upload_max_bytes is None:
+            upload_max_bytes = get_settings().artifact_max_bytes
+        if upload_max_bytes < 0:
+            raise ValueError("upload_max_bytes must not be negative")
         self.app = app
         self.max_bytes = max_bytes
+        self.upload_max_bytes = upload_max_bytes
+        self.upload_overhead_bytes = upload_overhead_bytes
+        self.upload_limit = upload_max_bytes + upload_overhead_bytes
+
+    def _limit_for(self, scope) -> int:
+        if (scope.get("method") == ARTIFACT_UPLOAD_METHOD
+                and scope.get("path") == ARTIFACT_UPLOAD_PATH):
+            return self.upload_limit
+        return self.max_bytes
+
+    @staticmethod
+    async def _reject(scope, receive, send) -> None:
+        response = JSONResponse({"detail": "Request body too large"}, status_code=413)
+        await response(scope, receive, send)
 
     async def __call__(self, scope, receive, send) -> None:
-        if scope.get("type") == "http":
-            for name, value in scope.get("headers", []):
-                if name.lower() == b"content-length":
-                    try:
-                        size = int(value)
-                    except ValueError:
-                        size = 0
-                    if size > self.max_bytes:
-                        response = JSONResponse(
-                            {"detail": "Request body too large"}, status_code=413
-                        )
-                        await response(scope, receive, send)
-                        return
-                    break
-        await self.app(scope, receive, send)
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        limit = self._limit_for(scope)
+        # Fast path: any parseable Content-Length already over the
+        # ceiling rejects immediately. Unparseable/negative/missing
+        # values are ignored here and decided by actual counting below.
+        for name, value in scope.get("headers", []):
+            if name.lower() == b"content-length":
+                try:
+                    size = int(value)
+                except (TypeError, ValueError):
+                    continue
+                if size > limit:
+                    await self._reject(scope, receive, send)
+                    return
+        # Count actual streamed bytes with capped buffering.
+        chunks: list[bytes] = []
+        total = 0
+        disconnected = False
+        while True:
+            message = await receive()
+            if message.get("type") == "http.disconnect":
+                disconnected = True
+                break
+            if message.get("type") != "http.request":
+                # Unexpected pre-body message: fail closed by ending the
+                # body here; downstream sees the buffered bytes then a
+                # disconnect, never an unbounded stream.
+                disconnected = True
+                break
+            piece = message.get("body") or b""
+            total += len(piece)
+            if total > limit:
+                await self._reject(scope, receive, send)
+                return
+            if piece:
+                chunks.append(piece)
+            if not message.get("more_body"):
+                break
+        body = b"".join(chunks)
+        delivered = False
+
+        async def replay_receive():
+            nonlocal delivered
+            if not delivered:
+                delivered = True
+                return {"type": "http.request", "body": body, "more_body": False}
+            return {"type": "http.disconnect"}
+
+        await self.app(scope, replay_receive, send)
 
 
 app = FastAPI(
@@ -84,7 +170,12 @@ app.add_middleware(
     allow_headers=["Content-Type", "X-CSRF-Token", "X-Correlation-Id"],
 )
 
-app.add_middleware(MaxRequestBodyMiddleware)
+app.add_middleware(
+    MaxRequestBodyMiddleware,
+    max_bytes=DEFAULT_BODY_MAX_BYTES,
+    upload_max_bytes=settings.artifact_max_bytes,
+    upload_overhead_bytes=ARTIFACT_UPLOAD_OVERHEAD_BYTES,
+)
 
 # Phase 4.7 admin auth API (fails closed with 503 until DATABASE_URL set).
 app.include_router(admin_router)

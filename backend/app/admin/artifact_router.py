@@ -108,17 +108,27 @@ def report(actor: Actor = Depends(require_permission("records.view")),
 
 @artifacts_router.post("/upload")
 async def upload(file: UploadFile = File(...),
-                 expected_sha256: str | None = Form(default=None),
-                 source_url: str = Form(default=""),
-                 source_organisation: str = Form(default=""),
-                 document_title: str = Form(default=""),
-                 publication_date: str | None = Form(default=None),
-                 retrieved_at: str | None = Form(default=None),
-                 jurisdiction: str = Form(default="IN"),
-                 purpose: str = Form(default="evidence"),
+                 # Bounded text fields: together with multipart framing
+                 # these keep total non-file overhead far below the
+                 # middleware's 64 KiB upload-overhead allowance
+                 # (app.main.ARTIFACT_UPLOAD_OVERHEAD_BYTES). Validation
+                 # here is additive only — the service still enforces
+                 # actual file size, MIME sniffing, SHA-256, jurisdiction,
+                 # and purpose independently.
+                 expected_sha256: str | None = Form(default=None, max_length=64),
+                 source_url: str = Form(default="", max_length=2048),
+                 source_organisation: str = Form(default="", max_length=2048),
+                 document_title: str = Form(default="", max_length=2048),
+                 publication_date: str | None = Form(default=None, max_length=32),
+                 retrieved_at: str | None = Form(default=None, max_length=64),
+                 jurisdiction: str = Form(default="IN", max_length=16),
+                 purpose: str = Form(default="evidence", max_length=32),
                  actor: Actor = Depends(require_permission("sources.manage")),
                  _csrf: None = Depends(csrf_protect),
                  service: ArtifactService = Depends(get_artifact_service)) -> dict:
+    filename = file.filename or "document"
+    if len(filename) > 1024:
+        raise HTTPException(status_code=422, detail="filename is too long")
     content = await file.read(service.max_bytes + 1)
     try:
         return service.upload(

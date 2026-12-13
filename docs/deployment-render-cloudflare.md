@@ -230,9 +230,11 @@ approved project — see readiness verdict).
 
 - TLS is terminated by both platforms; backend must still bind only
   to `$PORT` and never log request payloads.
-- The 64 KiB body ceiling checks `Content-Length` only; chunked-body
-  limits are the platform proxy's responsibility (Render/Cloudflare
-  defaults apply — confirm at Stage B, do not relax the app ceiling).
+- The app counts ACTUAL streamed body bytes (413 on exceed): 64 KiB
+  everywhere except exact `POST /api/admin/artifacts/upload`
+  (`artifact_max_bytes` + 64 KiB multipart overhead; Phase 4.10 Stage D
+  remediation). Chunked/header-less bodies cannot bypass. Keep matching
+  proxy ceilings as defense-in-depth, never as the only control.
 - Rate limiting is a hosting-layer control (readiness A7): enable the
   platform's request-rate/abuse settings for the API service at
   Stage B.

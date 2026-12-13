@@ -291,3 +291,96 @@ def test_reconcile_service(artifact_service):
     (root / key).unlink()
     gone = svc.reconcile()
     assert gone["missing_in_store"] == [row["id"]]
+
+
+def test_upload_over_64kib_security_and_idempotency_unchanged(app_client, service):
+    # Phase 4.10 Stage D remediation: a >64 KiB file passes the (now
+    # upload-exempt) body-limit middleware, then the unchanged gates
+    # apply — session auth, sources.manage, CSRF, Origin, expected
+    # SHA-256, duplicate-content idempotency.
+    actors = _actors(app_client, service)
+    client, me = actors["Super Admin"]
+    large = b"%PDF-1.7\n" + b"x" * 70_000
+    large_sha = hashlib.sha256(large).hexdigest()
+
+    reviewer, rme = actors["Data Reviewer"]
+    assert _upload(reviewer, rme["csrf_token"], content=large,
+                   filename="large.pdf").status_code == 403
+
+    no_csrf = client.post("/api/admin/artifacts/upload",
+                          files={"file": ("large.pdf", large, "application/pdf")},
+                          headers=ORIGIN)
+    assert no_csrf.status_code == 403
+    bad_origin = client.post("/api/admin/artifacts/upload",
+                             files={"file": ("large.pdf", large, "application/pdf")},
+                             headers={"Origin": "https://evil.example",
+                                      "X-CSRF-Token": me["csrf_token"]})
+    assert bad_origin.status_code == 403
+
+    from fastapi.testclient import TestClient
+    from app.main import app
+
+    assert _upload(TestClient(app), "unused", content=large,
+                   filename="large.pdf").status_code == 401
+
+    resp = _upload(client, me["csrf_token"], content=large, filename="large.pdf",
+                   expected_sha256=large_sha, source_organisation="CDSCO, Government of India",
+                   document_title="Large synthetic evidence", jurisdiction="IN")
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["status"] == "verified" and body["created"] is True
+    assert body["sha256"] == large_sha and body["file_size_bytes"] == len(large)
+
+    again = _upload(client, me["csrf_token"], content=large, filename="large.pdf",
+                    expected_sha256=large_sha)
+    assert again.status_code == 200, again.text
+    assert again.json()["created"] is False and again.json()["id"] == body["id"]
+
+
+def test_upload_handler_bounds_independent_of_middleware_ceiling(app_client, service, artifact_service):
+    # Handler-level validation still binds the ACTUAL file against the
+    # service ceiling even when the whole multipart body is far below
+    # the middleware upload ceiling (25 MiB + 64 KiB here): exact-max
+    # passes, max+1 is a 422 with nothing stored, and the bounded form
+    # fields / filename reject oversized metadata with 422.
+    actors = _actors(app_client, service)
+    client, me = actors["Super Admin"]
+    _svc_default, store, _root = artifact_service
+
+    from app.admin.artifact_router import get_artifact_service
+    from app.ingestion.artifacts import ArtifactService
+    from app.main import app as fastapi_app
+
+    small = ArtifactService(DSN, store, max_bytes=70_000)
+    previous = fastapi_app.dependency_overrides.get(get_artifact_service)
+    fastapi_app.dependency_overrides[get_artifact_service] = lambda: small
+    try:
+        prefix = b"%PDF-1.7\n"
+        exact = prefix + b"x" * (70_000 - len(prefix))
+        assert len(exact) == 70_000
+        resp = _upload(client, me["csrf_token"], content=exact, filename="exact.pdf")
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["status"] == "verified"
+        assert resp.json()["file_size_bytes"] == 70_000
+
+        over = exact + b"y"
+        over_sha = hashlib.sha256(over).hexdigest()
+        rejected = _upload(client, me["csrf_token"], content=over, filename="over.pdf")
+        assert rejected.status_code == 422, rejected.text
+        stored = _sql("select count(*) from public.evidence_artifacts where sha256=%s",
+                      (over_sha,))[0][0]
+        assert stored == 0
+
+        long_title = _upload(client, me["csrf_token"],
+                             content=b"%PDF-1.7\nsmall evidence", filename="small.pdf",
+                             document_title="t" * 3000)
+        assert long_title.status_code == 422, long_title.text
+
+        long_name = _upload(client, me["csrf_token"],
+                            content=b"%PDF-1.7\ndocument", filename="a" * 1030 + ".pdf")
+        assert long_name.status_code == 422, long_name.text
+    finally:
+        if previous is None:
+            fastapi_app.dependency_overrides.pop(get_artifact_service, None)
+        else:
+            fastapi_app.dependency_overrides[get_artifact_service] = previous

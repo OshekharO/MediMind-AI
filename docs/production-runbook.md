@@ -40,8 +40,10 @@ Operator workstation (never public):
   fallback since Phase 3.1; localhost is never shipped).
 - **Proxy/platform duties:** TLS everywhere, HSTS, SPA fallback to
   `index.html`, request-body ceiling at the proxy as well (the app
-  enforces 64 KiB on `Content-Length` since Phase 3.1; chunked bodies
-  need the proxy limit), idle/read timeouts ≥30s, and per-IP rate
+  counts actual streamed bytes since the Phase 4.10 Stage D
+  remediation: 64 KiB everywhere except exact
+  `POST /api/admin/artifacts/upload` at `artifact_max_bytes` + 64 KiB
+  overhead — chunked bodies included), idle/read timeouts ≥30s, and per-IP rate
   limiting on `POST /api/chat` (tune values at deploy time; the app
   intentionally has no rate limiter).
 - **Health semantics:** `/health` is liveness (200 while the process
