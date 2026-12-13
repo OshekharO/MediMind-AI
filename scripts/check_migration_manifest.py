@@ -50,6 +50,8 @@ EXPECTED = [
     # Phase 4.21 provenance hardening: prepared locally, NOT applied to
     # production (awaiting the Phase 4.21 production gate).
     "20261212300000_phase421_provenance_hardening.sql",
+    # Phase 4.23 DailyMed registration + historical assignment.
+    "20261212310000_phase423_dailymed_registration.sql",
 ]
 
 DESTRUCTIVE_MARKERS = ("drop table", "drop column", "truncate", "delete from")
@@ -151,6 +153,17 @@ def main() -> int:
     # Dosage must stay unrepresentable: no new claim type may appear.
     if "'dosage'" in hardening:
         failures.append("phase421 migration must not introduce a dosage claim type")
+
+    registration = texts.get("20261212310000_phase423_dailymed_registration.sql", "")
+    for needle in ("dailymed_spl", "permission_required", "source_assigned",
+                   "claim_deferred", "parser_name", "document_sha256",
+                   "migration_20261212310000_exact_sha256_backfill"):
+        if needle not in registration:
+            failures.append(f"phase423 registration migration missing {needle!r}")
+    # The B7 tombstone hash must never be matched by the DailyMed
+    # backfill: B7 keeps source_id NULL by design.
+    if "2dfe898f53119c2321d02facfe062fde259ab0a0739fd2d960a932752c384fdf" in registration:
+        failures.append("phase423 migration must not match the B7 tombstone hash")
 
     if failures:
         print("\nMANIFEST CHECK: FAIL")

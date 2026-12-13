@@ -193,6 +193,8 @@ def test_conflict_comparison_detects_jurisdiction_mismatch_on_identical_text():
 
     us_claim = example_raw_record()
     us_claim["claims"][0]["jurisdiction"] = "US"  # same text, foreign jurisdiction
+    us_claim["sources"][0]["jurisdiction"] = "US"  # the foreign document itself
+    us_claim["claims"] = us_claim["claims"][:1]  # isolate the indication claim
     report = pipeline.ingest_records([us_claim], source_name="Example Regulator", operator="Operator")
 
     assert (report.duplicates, len(report.conflicts)) == (1, 1)

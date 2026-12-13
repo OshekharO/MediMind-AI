@@ -222,7 +222,7 @@ def test_summary_counts_live_data(app_client, service):
     assert body["by_type"]["proposal"] == {"total": 1, "decided": 0, "pending": 1}
     assert body["conflicts_by_tier"] == {"strength_mismatch": 1}
     assert body["unresolved_entry_count"] == 1
-    assert body["source_blockers"]["total_sources"] == 22
+    assert body["source_blockers"]["total_sources"] == 23
     assert body["source_blockers"]["permission_required"] > 0
 
 
@@ -247,8 +247,9 @@ def test_sources_registry_readonly(app_client, service):
     resp = app_client.get("/api/admin/sources")
     assert resp.status_code == 200, resp.text
     body = resp.json()
-    assert body["total"] == 22
+    assert body["total"] == 23
     assert any(s["source_id"] == "pib_pmbjp" and s["usage"] == "supported" for s in body["sources"])
+    assert any(s["source_id"] == "dailymed_spl" and s["jurisdiction"] == "US" for s in body["sources"])
     assert all(s["usage"] != "supported" for s in body["eligibility_blockers"])
 
 

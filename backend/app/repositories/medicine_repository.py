@@ -18,7 +18,13 @@ import logging
 import re
 from datetime import datetime, timezone
 
-from app.ingestion.normalizer import normalize_key, normalize_name, normalize_strength_text, strength_key
+from app.ingestion.normalizer import (
+    normalize_claim_text,
+    normalize_key,
+    normalize_name,
+    normalize_strength_text,
+    strength_key,
+)
 from app.models import (
     IDENTITY_MAPPING_CLASSIFICATIONS,
     IDENTITY_MAPPING_KINDS,
@@ -645,7 +651,9 @@ class MedicineRepository:
                 .select(
                     "id,claim_type,claim_text,source_id,jurisdiction,reviewer,reviewed_at,"
                     "review_notes,is_verified,verification_status,data_version,"
-                    "supersedes_claim_id,superseded_by_claim_id"
+                    "supersedes_claim_id,superseded_by_claim_id,"
+                    "evidence_locator,document_sha256,parser_name,parser_version,"
+                    "extraction_run_id,evidence_classification"
                 )
                 .eq("medicine_id", medicine_id)
                 .execute()
@@ -682,6 +690,14 @@ class MedicineRepository:
                         "data_version": claim.get("data_version"),
                         "supersedes_claim_id": claim.get("supersedes_claim_id"),
                         "superseded_by_claim_id": claim.get("superseded_by_claim_id"),
+                        # Phase 4.23: persistent evidence traceability for
+                        # hosted clinical review (locator/hash/parser/run).
+                        "evidence_locator": claim.get("evidence_locator"),
+                        "document_sha256": claim.get("document_sha256"),
+                        "parser_name": claim.get("parser_name"),
+                        "parser_version": claim.get("parser_version"),
+                        "extraction_run_id": claim.get("extraction_run_id"),
+                        "evidence_classification": claim.get("evidence_classification"),
                         "source": source,
                     }
                 )
@@ -731,144 +747,512 @@ class MedicineRepository:
     # -- staging ------------------------------------------------------------
 
     def stage_record(self, staged: StagedMedicine, *, ingestion_run_id=None, actor=None) -> str:
+        """Stage one medicine transactionally (Phase 4.23 §3).
+
+        Every reference, jurisdiction, licence-scope and artifact check
+        runs BEFORE the first write. PostgREST offers no multi-table
+        transaction, so any failure after the medicine insert triggers
+        compensating deletes in reverse dependency order: a failed stage
+        leaves no orphan medicine/source/claim rows, and a corrected
+        retry can succeed cleanly.
+        """
         if self._client is None:
             raise RuntimeError("database not configured")
+        self._validate_staging_references(staged)
         medicine = staged.medicine
         strength_display = normalize_strength_text(medicine.strength_text)
-        rows = (
-            self._client.table("medicines")
-            .insert(
-                {
-                    "generic_name": medicine.generic_name.strip(),
-                    "normalized_name": normalize_name(medicine.generic_name),
-                    "manufacturer": medicine.manufacturer,
-                    "strength_text": strength_display,
-                    "strength_normalized": strength_key(medicine.strength_text),
-                    "dosage_form": medicine.dosage_form,
-                    "dosage_form_normalized": normalize_key(medicine.dosage_form),
-                    "route_of_admin": medicine.route_of_admin,
-                    "route_normalized": normalize_key(medicine.route_of_admin),
-                    "country_code": medicine.country_code.upper(),
-                    "regulatory_status": medicine.regulatory_status,
-                    "requires_prescription": medicine.requires_prescription,
-                    "description": medicine.description,
-                    "verification_status": "pending_review",
-                    "is_published": False,
-                    "data_version": 1,
-                }
-            )
-            .execute()
-            .data
-            or []
-        )
-        if not rows:
-            raise RuntimeError("medicine insert returned no row")
-        medicine_id = str(rows[0]["id"])
-
-        for brand in medicine.brand_names:
-            if not brand.strip():
-                continue
-            self._client.table("medicine_brands").insert(
-                {
-                    "medicine_id": medicine_id,
-                    "brand_name": brand.strip(),
-                    "normalized_brand_name": normalize_name(brand),
-                    "country_code": medicine.country_code.upper(),
-                }
-            ).execute()
-
-        for ingredient in medicine.ingredients:
-            ingredient_id = self._get_or_create_ingredient(ingredient)
-            self._client.table("medicine_ingredients").insert(
-                {
-                    "medicine_id": medicine_id,
-                    "ingredient_id": ingredient_id,
-                    "strength_text": normalize_strength_text(ingredient.strength_text),
-                }
-            ).execute()
-
-        source_ids: list[str] = []
-        source_jurisdictions: list[str] = []
-        for source in staged.sources:
-            jurisdiction = (source.jurisdiction or medicine.country_code).upper()
-            source_jurisdictions.append(jurisdiction)
-            inserted = (
-                self._client.table("medicine_sources")
+        created: dict[str, list[str]] = {
+            "medicine_claims": [],
+            "medicine_sources": [],
+            "medicine_ingredients": [],
+            "medicine_brands": [],
+            "ingredients": [],
+        }
+        medicine_id: str | None = None
+        try:
+            rows = (
+                self._client.table("medicines")
                 .insert(
                     {
-                        "medicine_id": medicine_id,
-                        "ingredient_id": None,
-                        "title": source.title,
-                        "url": source.url,
-                        "source_type": source.source_type,
-                        "publisher": source.publisher,
-                        "reference_identifier": source.reference_identifier,
-                        "data_version": source.data_version,
-                        "accessed_at": source.accessed_at,
-                        "verified_at": None,
-                        "reviewer": None,
-                        "is_verified": False,
-                        "jurisdiction": jurisdiction,
-                        "source_hash": source.source_hash,
-                        "effective_at": source.effective_at,
-                        "submitted_by": source.submitted_by,
-                        "licence_status": source.licence_status,
+                        "generic_name": medicine.generic_name.strip(),
+                        "normalized_name": normalize_name(medicine.generic_name),
+                        "manufacturer": medicine.manufacturer,
+                        "strength_text": strength_display,
+                        "strength_normalized": strength_key(medicine.strength_text),
+                        "dosage_form": medicine.dosage_form,
+                        "dosage_form_normalized": normalize_key(medicine.dosage_form),
+                        "route_of_admin": medicine.route_of_admin,
+                        "route_normalized": normalize_key(medicine.route_of_admin),
+                        "country_code": medicine.country_code.upper(),
+                        "regulatory_status": medicine.regulatory_status,
+                        "requires_prescription": medicine.requires_prescription,
+                        "description": medicine.description,
                         "verification_status": "pending_review",
-                        # Phase 4.21 persisted provenance (NULL = legacy
-                        # unavailable; never fabricated here).
-                        "source_id": source.source_id,
-                        "artifact_id": source.artifact_id,
-                        "parser_name": source.parser_name,
-                        "parser_version": source.parser_version,
-                        "extraction_run_id": source.extraction_run_id,
-                        "ingestion_run_id": ingestion_run_id,
-                        "source_row_hash": source.source_row_hash,
-                        "original_text": source.original_text,
-                        "normalized_text": source.normalized_text,
-                        "extracted_at": source.extracted_at,
-                        "licence_decision_id": source.licence_decision_id,
-                        "provenance_schema_version": source.provenance_schema_version,
-                        "provenance_status": source.provenance_status,
+                        "is_published": False,
+                        "data_version": 1,
                     }
                 )
                 .execute()
                 .data
                 or []
             )
-            source_ids.append(str(inserted[0]["id"]))
+            if not rows:
+                raise RuntimeError("medicine insert returned no row")
+            medicine_id = str(rows[0]["id"])
 
-        for claim in staged.claims:
-            self._client.table("medicine_claims").insert(
-                {
-                    "medicine_id": medicine_id,
-                    "source_id": source_ids[claim.source_index],
-                    "claim_type": claim.claim_type,
-                    "claim_text": claim.claim_text,
-                    "is_verified": False,
-                    "verification_status": "pending_review",
-                    "data_version": 1,
-                    "jurisdiction": (claim.jurisdiction or source_jurisdictions[claim.source_index]).upper(),
-                    # Phase 4.21 evidence traceability (claim stays
-                    # pending/unverified regardless of these fields).
-                    "evidence_locator": claim.evidence_locator,
-                    "document_sha256": claim.document_sha256,
-                    "parser_name": claim.parser_name,
-                    "parser_version": claim.parser_version,
-                    "extraction_run_id": claim.extraction_run_id,
-                    "evidence_classification": claim.evidence_classification,
-                }
-            ).execute()
+            for brand in medicine.brand_names:
+                if not brand.strip():
+                    continue
+                inserted_brand = (
+                    self._client.table("medicine_brands").insert(
+                        {
+                            "medicine_id": medicine_id,
+                            "brand_name": brand.strip(),
+                            "normalized_brand_name": normalize_name(brand),
+                            "country_code": medicine.country_code.upper(),
+                        }
+                    ).execute().data or []
+                )
+                if inserted_brand:
+                    created["medicine_brands"].append(str(inserted_brand[0]["id"]))
 
-        self._record_audit(
-            medicine_id,
-            "staged",
-            actor,
-            {"source_count": len(source_ids), "claim_count": len(staged.claims)},
-            ingestion_run_id,
-        )
+            for ingredient in medicine.ingredients:
+                ingredient_id, ingredient_created = self._get_or_create_ingredient_tracked(ingredient)
+                if ingredient_created:
+                    created["ingredients"].append(ingredient_id)
+                inserted_link = (
+                    self._client.table("medicine_ingredients").insert(
+                        {
+                            "medicine_id": medicine_id,
+                            "ingredient_id": ingredient_id,
+                            "strength_text": normalize_strength_text(ingredient.strength_text),
+                        }
+                    ).execute().data or []
+                )
+                if inserted_link:
+                    created["medicine_ingredients"].append(str(inserted_link[0]["id"]))
+
+            source_ids: list[str] = []
+            source_jurisdictions: list[str] = []
+            for source in staged.sources:
+                jurisdiction = (source.jurisdiction or medicine.country_code).upper()
+                source_jurisdictions.append(jurisdiction)
+                inserted = (
+                    self._client.table("medicine_sources")
+                    .insert(
+                        self._source_insert_payload(
+                            medicine_id, jurisdiction, source, ingestion_run_id
+                        )
+                    )
+                    .execute()
+                    .data
+                    or []
+                )
+                new_source_id = str(inserted[0]["id"])
+                source_ids.append(new_source_id)
+                created["medicine_sources"].append(new_source_id)
+
+            for claim in staged.claims:
+                inserted_claim = (
+                    self._client.table("medicine_claims").insert(
+                        self._claim_insert_payload(
+                            medicine_id,
+                            source_ids[claim.source_index],
+                            (claim.jurisdiction or source_jurisdictions[claim.source_index]).upper(),
+                            claim,
+                        )
+                    ).execute().data or []
+                )
+                if inserted_claim:
+                    created["medicine_claims"].append(str(inserted_claim[0]["id"]))
+
+            self._record_audit(
+                medicine_id,
+                "staged",
+                actor,
+                {"source_count": len(source_ids), "claim_count": len(staged.claims)},
+                ingestion_run_id,
+            )
+        except Exception:
+            self._compensate_staging(created, medicine_id)
+            raise
         return medicine_id
 
+    # -- Phase 4.23 staging integrity helpers --------------------------------
+
+    @staticmethod
+    def _source_insert_payload(medicine_id, jurisdiction, source, ingestion_run_id) -> dict:
+        return {
+            "medicine_id": medicine_id,
+            "ingredient_id": None,
+            "title": source.title,
+            "url": source.url,
+            "source_type": source.source_type,
+            "publisher": source.publisher,
+            "reference_identifier": source.reference_identifier,
+            "data_version": source.data_version,
+            "accessed_at": source.accessed_at,
+            "verified_at": None,
+            "reviewer": None,
+            "is_verified": False,
+            "jurisdiction": jurisdiction,
+            "source_hash": source.source_hash,
+            "effective_at": source.effective_at,
+            "submitted_by": source.submitted_by,
+            "licence_status": source.licence_status,
+            "verification_status": "pending_review",
+            # Phase 4.21 persisted provenance (NULL = legacy
+            # unavailable; never fabricated here).
+            "source_id": source.source_id,
+            "artifact_id": source.artifact_id,
+            "parser_name": source.parser_name,
+            "parser_version": source.parser_version,
+            "extraction_run_id": source.extraction_run_id,
+            "ingestion_run_id": ingestion_run_id,
+            "source_row_hash": source.source_row_hash,
+            "original_text": source.original_text,
+            "normalized_text": source.normalized_text,
+            "extracted_at": source.extracted_at,
+            "licence_decision_id": source.licence_decision_id,
+            "provenance_schema_version": source.provenance_schema_version,
+            "provenance_status": source.provenance_status,
+        }
+
+    @staticmethod
+    def _claim_insert_payload(medicine_id, source_id, jurisdiction, claim) -> dict:
+        return {
+            "medicine_id": medicine_id,
+            "source_id": source_id,
+            "claim_type": claim.claim_type,
+            "claim_text": claim.claim_text,
+            "is_verified": False,
+            "verification_status": "pending_review",
+            "data_version": 1,
+            "jurisdiction": jurisdiction,
+            # Phase 4.21 evidence traceability (claim stays
+            # pending/unverified regardless of these fields).
+            "evidence_locator": claim.evidence_locator,
+            "document_sha256": claim.document_sha256,
+            "parser_name": claim.parser_name,
+            "parser_version": claim.parser_version,
+            "extraction_run_id": claim.extraction_run_id,
+            "evidence_classification": claim.evidence_classification,
+        }
+
+    def _delete_row_best_effort(self, table: str, row_id: str) -> None:
+        try:
+            self._client.table(table).delete().eq("id", row_id).execute()
+        except Exception as exc:  # compensation must never mask the cause
+            logger.warning(
+                "staging compensation delete failed for %s %s: %s",
+                table, row_id, type(exc).__name__,
+            )
+
+    def _compensate_staging(self, created: dict, medicine_id: str | None) -> None:
+        for table in (
+            "medicine_claims", "medicine_sources", "medicine_ingredients",
+            "medicine_brands", "ingredients",
+        ):
+            for row_id in reversed(created.get(table, [])):
+                self._delete_row_best_effort(table, row_id)
+        if medicine_id:
+            self._delete_row_best_effort("medicines", medicine_id)
+
+    def _latest_licence_decisions(self, source_id: str) -> dict[str, str]:
+        rows = (
+            self._client.table("source_licence_decisions")
+            .select("scope,decision,created_at,id")
+            .eq("source_id", source_id)
+            .execute()
+            .data
+            or []
+        )
+        latest: dict[str, str] = {}
+        for row in sorted(
+            rows, key=lambda r: (str(r.get("created_at") or ""), str(r.get("id") or ""))
+        ):
+            if row.get("scope"):
+                latest[str(row["scope"])] = str(row.get("decision") or "")
+        return latest
+
+    def _validate_staging_references(self, staged: StagedMedicine) -> None:
+        """Fail closed before any write (Phase 4.23 §3).
+
+        Checks, for every source/claim in the record: registered-source
+        existence and jurisdiction agreement with the registry, excluded
+        sources, latest store+extract licence decisions being exactly
+        `permitted`, licence_decision_id existence/ownership, evidence
+        artifact existence/status/source/jurisdiction/hash agreement,
+        claim->source jurisdiction agreement, and claim document-hash
+        agreement with its source. Legacy records without a registered
+        `source_id` keep the pre-4.23 behaviour (no registry checks).
+        """
+        medicine = staged.medicine
+        errors: list[str] = []
+        jurisdictions: list[str] = []
+        for idx, source in enumerate(staged.sources):
+            jurisdiction = (source.jurisdiction or medicine.country_code).upper()
+            jurisdictions.append(jurisdiction)
+            if source.source_id:
+                reg_rows = (
+                    self._client.table("sources")
+                    .select("source_id,jurisdiction,usage")
+                    .eq("source_id", source.source_id)
+                    .limit(1)
+                    .execute()
+                    .data
+                    or []
+                )
+                if not reg_rows:
+                    errors.append(
+                        f"sources[{idx}].source_id {source.source_id!r} is not a registered source"
+                    )
+                else:
+                    registered = reg_rows[0]
+                    reg_jurisdiction = str(registered.get("jurisdiction") or "").upper()
+                    if jurisdiction != reg_jurisdiction:
+                        errors.append(
+                            f"sources[{idx}].jurisdiction {jurisdiction} does not match "
+                            f"registered jurisdiction {reg_jurisdiction} for {source.source_id}"
+                        )
+                    if registered.get("usage") == "excluded":
+                        errors.append(
+                            f"sources[{idx}] source {source.source_id} is excluded from ingestion"
+                        )
+                    latest = self._latest_licence_decisions(source.source_id)
+                    for scope in ("store", "extract"):
+                        if latest.get(scope) != "permitted":
+                            errors.append(
+                                f"sources[{idx}] licence scope {scope} for {source.source_id} "
+                                f"is not permitted (latest: {latest.get(scope) or 'missing'})"
+                            )
+            if source.licence_decision_id:
+                dec_rows = (
+                    self._client.table("source_licence_decisions")
+                    .select("id,source_id,scope,decision")
+                    .eq("id", source.licence_decision_id)
+                    .limit(1)
+                    .execute()
+                    .data
+                    or []
+                )
+                if not dec_rows:
+                    errors.append(f"sources[{idx}].licence_decision_id does not exist")
+                else:
+                    decision_row = dec_rows[0]
+                    if source.source_id and decision_row.get("source_id") != source.source_id:
+                        errors.append(
+                            f"sources[{idx}].licence_decision_id belongs to a different source"
+                        )
+                    elif decision_row.get("decision") != "permitted":
+                        errors.append(f"sources[{idx}].licence_decision_id is not permitted")
+            if source.artifact_id:
+                art_rows = (
+                    self._client.table("evidence_artifacts")
+                    .select("id,source_id,status,lifecycle_status,jurisdiction,sha256")
+                    .eq("id", source.artifact_id)
+                    .limit(1)
+                    .execute()
+                    .data
+                    or []
+                )
+                if not art_rows:
+                    errors.append(f"sources[{idx}].artifact_id {source.artifact_id} was not found")
+                else:
+                    artifact = art_rows[0]
+                    if artifact.get("lifecycle_status") == "removed" or artifact.get("status") != "verified":
+                        errors.append(f"sources[{idx}].artifact_id artifact is not verified/active")
+                    if (
+                        artifact.get("source_id") and source.source_id
+                        and artifact["source_id"] != source.source_id
+                    ):
+                        errors.append(f"sources[{idx}].artifact_id artifact belongs to a different source")
+                    if artifact.get("jurisdiction") and str(artifact["jurisdiction"]).upper() != jurisdiction:
+                        errors.append(f"sources[{idx}].artifact_id artifact jurisdiction mismatch")
+                    if (
+                        source.source_hash and artifact.get("sha256")
+                        and str(source.source_hash).lower() != str(artifact["sha256"]).lower()
+                    ):
+                        errors.append(f"sources[{idx}].source_hash does not match artifact sha256")
+        for claim_idx, claim in enumerate(staged.claims):
+            if not (0 <= claim.source_index < len(staged.sources)):
+                errors.append(
+                    f"claims[{claim_idx}].source_index {claim.source_index} is out of range"
+                )
+                continue
+            source_jurisdiction = jurisdictions[claim.source_index]
+            claim_jurisdiction = (claim.jurisdiction or source_jurisdiction).upper()
+            if claim_jurisdiction != source_jurisdiction:
+                errors.append(
+                    f"claims[{claim_idx}].jurisdiction {claim_jurisdiction} does not match "
+                    f"source jurisdiction {source_jurisdiction}"
+                )
+            source = staged.sources[claim.source_index]
+            if (
+                claim.document_sha256 and source.source_hash
+                and claim.document_sha256.lower() != str(source.source_hash).lower()
+            ):
+                errors.append(
+                    f"claims[{claim_idx}].document_sha256 does not match its source hash"
+                )
+        if errors:
+            raise ValueError("; ".join(errors))
+
+    def attach_evidence(
+        self, medicine_id: str, staged: StagedMedicine, *,
+        ingestion_run_id=None, actor=None,
+    ) -> dict:
+        """Attach new evidence to an already-staged medicine (Phase 4.23 §4).
+
+        Evidence-level (not record-level) idempotency: a source document
+        is matched by source_row_hash, then artifact_id, then
+        (document hash + reference identifier); identical claims already
+        stored for the matched source are skipped, while distinct claims
+        from a distinct document/version are staged as new pending-review
+        candidates linked to their own source row. Nothing staged here is
+        verified or published, and re-ingesting the same document adds
+        nothing. Failures compensate (delete just-inserted rows) and
+        re-raise. Returns counts: sources/claims added and already present.
+        """
+        if self._client is None:
+            raise RuntimeError("database not configured")
+        self._validate_staging_references(staged)
+        medicine = staged.medicine
+        existing_sources = (
+            self._client.table("medicine_sources")
+            .select("*")
+            .eq("medicine_id", medicine_id)
+            .execute()
+            .data
+            or []
+        )
+        existing_claim_rows = (
+            self._client.table("medicine_claims")
+            .select("*")
+            .eq("medicine_id", medicine_id)
+            .execute()
+            .data
+            or []
+        )
+        source_ids: list[str] = []
+        created_sources: list[str] = []
+        created_claims: list[str] = []
+        sources_added = sources_existing = 0
+        claims_added = claims_existing = 0
+        try:
+            for source in staged.sources:
+                matched = None
+                for existing in existing_sources:
+                    if source.source_row_hash and existing.get("source_row_hash") == source.source_row_hash:
+                        matched = existing
+                        break
+                    if source.artifact_id and existing.get("artifact_id") == source.artifact_id:
+                        matched = existing
+                        break
+                    if (
+                        source.source_hash and source.reference_identifier
+                        and existing.get("source_hash") == source.source_hash
+                        and existing.get("reference_identifier") == source.reference_identifier
+                    ):
+                        matched = existing
+                        break
+                    # Legacy-source fallback: documents staged before
+                    # source hashing carry only their descriptive tuple.
+                    # Exact equality of the whole tuple (including data
+                    # version, so a new version never matches) is the
+                    # strongest identity available for such rows.
+                    if (
+                        existing.get("title") == source.title
+                        and existing.get("url") == source.url
+                        and existing.get("reference_identifier") == source.reference_identifier
+                        and existing.get("data_version") == source.data_version
+                        and str(existing.get("jurisdiction") or "").upper()
+                        == (source.jurisdiction or medicine.country_code).upper()
+                    ):
+                        matched = existing
+                        break
+                if matched is not None:
+                    source_ids.append(str(matched["id"]))
+                    sources_existing += 1
+                    continue
+                jurisdiction = (source.jurisdiction or medicine.country_code).upper()
+                inserted = (
+                    self._client.table("medicine_sources")
+                    .insert(
+                        self._source_insert_payload(
+                            medicine_id, jurisdiction, source, ingestion_run_id
+                        )
+                    )
+                    .execute()
+                    .data
+                    or []
+                )
+                new_source_id = str(inserted[0]["id"])
+                source_ids.append(new_source_id)
+                created_sources.append(new_source_id)
+                existing_sources.append(inserted[0])
+                sources_added += 1
+
+            def _claim_key(row_source_id, claim_type, text, locator):
+                return (
+                    str(row_source_id), claim_type,
+                    normalize_claim_text(str(text or "")), locator or "",
+                )
+
+            claim_keys = {
+                _claim_key(c.get("source_id"), c.get("claim_type"), c.get("claim_text"), c.get("evidence_locator"))
+                for c in existing_claim_rows
+            }
+            for claim in staged.claims:
+                sid = source_ids[claim.source_index]
+                key = _claim_key(sid, claim.claim_type, claim.claim_text, claim.evidence_locator)
+                if key in claim_keys:
+                    claims_existing += 1
+                    continue
+                source_jurisdiction = (
+                    staged.sources[claim.source_index].jurisdiction or medicine.country_code
+                ).upper()
+                inserted_claim = (
+                    self._client.table("medicine_claims").insert(
+                        self._claim_insert_payload(
+                            medicine_id, sid,
+                            (claim.jurisdiction or source_jurisdiction).upper(), claim,
+                        )
+                    ).execute().data or []
+                )
+                if inserted_claim:
+                    created_claims.append(str(inserted_claim[0]["id"]))
+                claim_keys.add(key)
+                claims_added += 1
+        except Exception:
+            for claim_id in reversed(created_claims):
+                self._delete_row_best_effort("medicine_claims", claim_id)
+            for source_id in reversed(created_sources):
+                self._delete_row_best_effort("medicine_sources", source_id)
+            raise
+        if sources_added or claims_added:
+            self._record_audit(
+                medicine_id, "source_added", actor,
+                {
+                    "sources_added": sources_added,
+                    "sources_existing": sources_existing,
+                    "claims_added": claims_added,
+                    "claims_existing": claims_existing,
+                },
+                ingestion_run_id,
+            )
+        return {
+            "sources_added": sources_added,
+            "sources_existing": sources_existing,
+            "claims_added": claims_added,
+            "claims_existing": claims_existing,
+        }
+
     def _get_or_create_ingredient(self, ingredient) -> str:
+        ingredient_id, _created = self._get_or_create_ingredient_tracked(ingredient)
+        return ingredient_id
+
+    def _get_or_create_ingredient_tracked(self, ingredient) -> tuple[str, bool]:
         normalized = normalize_name(ingredient.name)
         existing = (
             self._client.table("ingredients")
@@ -880,7 +1264,7 @@ class MedicineRepository:
             or []
         )
         if existing:
-            return str(existing[0]["id"])
+            return str(existing[0]["id"]), False
         inserted = (
             self._client.table("ingredients")
             .insert(
@@ -895,7 +1279,7 @@ class MedicineRepository:
             .data
             or []
         )
-        return str(inserted[0]["id"])
+        return str(inserted[0]["id"]), True
 
     def sources_for_medicine(self, medicine_id: str) -> list[dict]:
         if self._client is None:

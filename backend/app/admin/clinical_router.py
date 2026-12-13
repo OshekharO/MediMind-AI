@@ -1,0 +1,102 @@
+"""Phase 4.23 hosted clinical evidence review API (`/api/admin/clinical`).
+
+Thin HTTP layer over `ClinicalReviewService`. Guarantees mirror the
+identity-review API: session + named permission on every endpoint
+(`records.view` to read, `review.claims.verify` to decide), CSRF+Origin
+on decisions, reviewer identity derived from the session only (the
+request schema physically has no reviewer/actor fields), and append-only
+audit in both audit logs via the service transaction.
+"""
+
+from functools import lru_cache
+
+from fastapi import APIRouter, Depends, HTTPException, Request
+from pydantic import BaseModel, Field
+
+from app.admin.clinical_service import (
+    CLAIM_STATUSES,
+    ClinicalConflict,
+    ClinicalNotFound,
+    ClinicalReviewService,
+    ClinicalValidationFailed,
+)
+from app.admin.router import (
+    NOT_CONFIGURED,
+    Actor,
+    _correlation_id,
+    csrf_protect,
+    require_permission,
+)
+from app.config import get_settings
+
+clinical_router = APIRouter(prefix="/api/admin/clinical", tags=["admin-clinical"])
+
+
+@lru_cache(maxsize=4)
+def _clinical_service_for(database_url: str) -> ClinicalReviewService:
+    return ClinicalReviewService(database_url)
+
+
+def get_clinical_service() -> ClinicalReviewService:
+    settings = get_settings()
+    if not settings.database_url:
+        raise HTTPException(status_code=503, detail=NOT_CONFIGURED)
+    return _clinical_service_for(settings.database_url)
+
+
+def _not_found() -> HTTPException:
+    return HTTPException(status_code=404, detail="Claim not found.")
+
+
+@clinical_router.get("/claims")
+def list_claims(status: str | None = None, jurisdiction: str | None = None,
+                medicine_id: str | None = None, search: str | None = None,
+                limit: int = 50, offset: int = 0,
+                actor: Actor = Depends(require_permission("records.view")),
+                service: ClinicalReviewService = Depends(get_clinical_service)) -> dict:
+    if status is not None and status not in CLAIM_STATUSES:
+        raise HTTPException(
+            status_code=422,
+            detail=f"status must be one of {', '.join(CLAIM_STATUSES)}.",
+        )
+    if search is not None and len(search) > 200:
+        raise HTTPException(status_code=422, detail="Search term too long.")
+    return service.list_claims(
+        status=status, jurisdiction=jurisdiction, medicine_id=medicine_id,
+        search=search, limit=limit, offset=offset,
+    )
+
+
+@clinical_router.get("/claims/{claim_id}")
+def get_claim(claim_id: str,
+              actor: Actor = Depends(require_permission("records.view")),
+              service: ClinicalReviewService = Depends(get_clinical_service)) -> dict:
+    try:
+        return service.get_claim(claim_id)
+    except ClinicalNotFound:
+        raise _not_found()
+
+
+class ClinicalDecisionRequest(BaseModel):
+    # Deliberately no reviewer/actor fields: identity is session-derived.
+    decision: str = Field(max_length=32)
+    reason: str | None = Field(default=None, max_length=2000)
+
+
+@clinical_router.post("/claims/{claim_id}/decision")
+def submit_clinical_decision(claim_id: str, payload: ClinicalDecisionRequest,
+                             request: Request,
+                             actor: Actor = Depends(require_permission("review.claims.verify")),
+                             _: Actor = Depends(csrf_protect),
+                             service: ClinicalReviewService = Depends(get_clinical_service)) -> dict:
+    try:
+        return service.decide(
+            actor, claim_id, decision=payload.decision, reason=payload.reason,
+            correlation_id=_correlation_id(request),
+        )
+    except ClinicalNotFound:
+        raise _not_found()
+    except ClinicalValidationFailed as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    except ClinicalConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc))

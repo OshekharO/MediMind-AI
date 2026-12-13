@@ -30,6 +30,7 @@ from collections.abc import Callable
 from datetime import date
 
 from app.ingestion.adapters.base import AdapterError, AdapterResult
+from app.ingestion.provenance import parser_identity
 
 DAILYMED_BASE_URL = "https://dailymed.nlm.nih.gov/dailymed/services/v2"
 DAILYMED_LABEL_URL = "https://dailymed.nlm.nih.gov/dailymed/drugInfo.cfm?setid={setid}"
@@ -195,7 +196,9 @@ class DailyMedAdapter:
         if not generic_name:
             raise AdapterError(f"could not determine generic name for setid {setid}")
 
-        claims, found_types = self._section_claims(root)
+        claims, found_types = self._section_claims(
+            root, document_sha256=source_hash
+        )
         missing = [
             {"setid": setid, "field": claim_type}
             for claim_type in sorted(set(SECTION_CLAIM_TYPES.values()) - found_types)
@@ -320,7 +323,7 @@ class DailyMedAdapter:
         return None
 
     @staticmethod
-    def _section_claims(root) -> tuple[list[dict], set[str]]:
+    def _section_claims(root, *, document_sha256: str | None = None) -> tuple[list[dict], set[str]]:
         claims: list[dict] = []
         found: set[str] = set()
         for section in _descendants(root, "section"):
@@ -342,8 +345,15 @@ class DailyMedAdapter:
                     "source_index": 0,
                     "jurisdiction": "US",
                     # Phase 4.21 traceability: exact SPL section locator.
+                    # Phase 4.23: stamp the document hash + parser identity
+                    # on every claim (extraction_run_id is stamped by the
+                    # caller that owns the run), so a claim row alone can
+                    # be traced back to its exact source document bytes.
                     "evidence_locator": f"SPL section LOINC {code}",
                     "evidence_classification": "direct_extraction",
+                    "document_sha256": document_sha256,
+                    "parser_name": parser_identity("dailymed_spl")[0],
+                    "parser_version": parser_identity("dailymed_spl")[1],
                 }
             )
             found.add(claim_type)

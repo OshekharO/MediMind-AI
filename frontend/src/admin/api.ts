@@ -687,3 +687,50 @@ export function replaceArtifact(
     `/api/admin/artifacts/${encodeURIComponent(artifactId)}/replace`, form, onProgress,
   );
 }
+
+// --- Phase 4.23 hosted clinical evidence review --------------------------------
+
+export interface ClinicalClaimRow {
+  [key: string]: unknown;
+  id: string;
+  claim_type: string;
+  jurisdiction: string | null;
+  verification_status: string;
+  claim_text_preview?: string;
+  medicine_generic_name?: string | null;
+  medicine_country_code?: string | null;
+}
+
+export interface ClinicalClaimDetail {
+  claim: Record<string, unknown> & { id: string };
+  medicine_id: string;
+  same_type_claims: Array<Record<string, unknown>>;
+  related_claims: Array<Record<string, unknown>>;
+  medicine_sources: Array<Record<string, unknown>>;
+  artifact: Record<string, unknown> | null;
+  licence_by_scope: Record<string, Record<string, unknown>>;
+  audit_history: Array<Record<string, unknown>>;
+}
+
+export function fetchClinicalClaims(params: {
+  status?: string; jurisdiction?: string; search?: string; limit?: number; offset?: number;
+}): Promise<{ total: number; limit: number; offset: number; items: ClinicalClaimRow[] }> {
+  const query = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== undefined) query.set(key, String(value));
+  }
+  return jget(`/api/admin/clinical/claims?${query.toString()}`);
+}
+
+export function fetchClinicalClaim(claimId: string): Promise<ClinicalClaimDetail> {
+  return jget(`/api/admin/clinical/claims/${encodeURIComponent(claimId)}`);
+}
+
+// Phase 4.23: decision payload carries NO reviewer identity -- the
+// backend derives it from the session (`review.claims.verify`).
+export function submitClinicalDecision(
+  claimId: string,
+  payload: { decision: string; reason?: string },
+): Promise<Record<string, unknown>> {
+  return jpost(`/api/admin/clinical/claims/${encodeURIComponent(claimId)}/decision`, payload);
+}

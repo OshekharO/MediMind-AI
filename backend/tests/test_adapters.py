@@ -343,10 +343,25 @@ def test_pipeline_reports_conflicting_duplicate_claims_without_overwriting():
     assert conflict["claim_type"] == "indication"
     assert conflict["incoming_text"] == "A different example purpose."
     assert conflict["existing_texts"] == ["Used for an example verified purpose."]
-    # Stored record untouched: still one medicine, two claims, version 1.
+    # Phase 4.23 §4: the conflicting passage is no longer discarded -- it
+    # is attached as a new pending-review claim (the identical warning
+    # from the same source dedupes). The originally stored claims and the
+    # medicine row itself are never overwritten.
     assert len(client.tables["medicines"]) == 1
-    assert len(client.tables["medicine_claims"]) == 2
     assert client.tables["medicines"][0]["data_version"] == 1
+    texts = {c["claim_text"] for c in client.tables["medicine_claims"]}
+    assert texts == {
+        "Used for an example verified purpose.",
+        "Example precaution recorded in the label.",
+        "A different example purpose.",
+    }
+    attached = [
+        c for c in client.tables["medicine_claims"]
+        if c["claim_text"] == "A different example purpose."
+    ]
+    assert len(attached) == 1
+    assert attached[0]["verification_status"] == "pending_review"
+    assert attached[0]["is_verified"] is False
 
 
 def test_rollback_run_unpublishes_records_staged_by_that_run():

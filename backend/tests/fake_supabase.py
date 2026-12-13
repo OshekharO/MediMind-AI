@@ -45,6 +45,10 @@ class _FakeQuery:
         self._payload = payload
         return self
 
+    def delete(self):
+        self._mode = "delete"
+        return self
+
     def eq(self, column, value):
         self._filters.append(("eq", column, value))
         return self
@@ -99,6 +103,10 @@ class _FakeQuery:
             rows.append(row)
             return _FakeResponse([dict(row)])
         filtered = [row for row in rows if self._matches(row)]
+        if self._mode == "delete":
+            doomed = {id(row) for row in filtered}
+            rows[:] = [row for row in rows if id(row) not in doomed]
+            return _FakeResponse([dict(row) for row in filtered])
         if self._mode == "update":
             for row in filtered:
                 row.update(self._payload)
@@ -208,6 +216,44 @@ class InMemorySupabaseClient:
     def __init__(self, fail: bool = False):
         self.tables: dict[str, list[dict]] = {}
         self.fail = fail
+        # Phase 4.23: seed the DB-backed source registry + a permitted
+        # latest licence decision per scope, mirroring production state
+        # after the owner-grant recordings. Tests for missing/superseded
+        # licence behaviour delete or append rows in these tables.
+        from app.ingestion.source_registry import list_sources
+
+        scopes = ("store", "extract", "identity_only", "clinical_claims",
+                  "display", "publish", "reproduce")
+        decisions: list[dict] = []
+        tick = 0
+        for definition in list_sources():
+            self.tables.setdefault("sources", []).append({
+                "id": str(uuid.uuid4()),
+                "source_id": definition.source_id,
+                "display_name": definition.display_name,
+                "publisher": definition.publisher,
+                "jurisdiction": definition.jurisdiction,
+                "source_type": definition.source_type,
+                "usage": definition.usage,
+                "licence_basis": definition.licence_basis,
+                "formats": list(definition.formats),
+                "homepage": definition.homepage,
+                "notes": definition.notes,
+            })
+            for scope in scopes:
+                tick += 1
+                decisions.append({
+                    "id": str(uuid.uuid4()),
+                    "source_id": definition.source_id,
+                    "scope": scope,
+                    "decision": "permitted",
+                    "evidence_reference": "synthetic seeded test registry",
+                    "reason": "Synthetic fixture decision (tests only).",
+                    "restrictions": None,
+                    "reviewer_id": None,
+                    "created_at": f"2026-01-01T00:{tick // 60:02d}:{tick % 60:02d}+00:00",
+                })
+        self.tables["source_licence_decisions"] = decisions
 
     def table(self, name):
         return _FakeQuery(self, name)

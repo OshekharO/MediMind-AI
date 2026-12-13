@@ -8,11 +8,12 @@ additionally need recorded licence evidence (see
 `app.ingestion.document_adapters`) before any file is parsed.
 
 This registry is descriptive code, not a migration on its own: since
-Phase 4.12 the same 22 sources are seeded into the DB-backed
-`public.sources` table (migration 18), and human licence *decisions*
-are append-only rows in `public.source_licence_decisions` recorded by
-the backend from the authenticated session. This module stays the
-source of truth for local adapter tooling and must mirror the DB seed.
+Phase 4.12 the same sources are seeded into the DB-backed
+`public.sources` table (migration 18; `dailymed_spl` added by the
+Phase 4.23 migration 22), and human licence *decisions* are append-only
+rows in `public.source_licence_decisions` recorded by the backend from
+the authenticated session. This module stays the source of truth for
+local adapter tooling and must mirror the DB seed.
 """
 
 from dataclasses import dataclass
@@ -312,6 +313,43 @@ SOURCES: dict[str, SourceDefinition] = {
             homepage="https://www.ema.europa.eu/en",
             notes="EU product index (not product information). Jurisdiction EU must never be presented as Indian approval.",
             jurisdiction="EU",
+        ),
+        # Phase 4.23: DailyMed registered as a first-class source.
+        # Registration is not permission: store/extract still require
+        # separate recorded licence decisions (permission_required), and
+        # publish/display/reproduce scopes are never granted by registry
+        # membership alone.
+        SourceDefinition(
+            source_id="dailymed_spl",
+            display_name="DailyMed SPL drug labels (US)",
+            publisher="US National Library of Medicine (DailyMed)",
+            source_type="official_label",
+            usage=USAGE_PERMISSION_REQUIRED,
+            licence_basis=(
+                "NLM Web Policies (Copyright): works produced by the U.S. "
+                "government are not subject to copyright protection in the "
+                "United States and may be freely used or reproduced without "
+                "permission in the U.S. with NLM acknowledgement ('Courtesy "
+                "of the National Library of Medicine' / 'Source: National "
+                "Library of Medicine'). DailyMed also states that NLM does "
+                "not review SPL content prior to publication and no "
+                "endorsement is implied by inclusion; SPLs are "
+                "manufacturer-submitted labeling, and NLM cannot guarantee "
+                "the copyright status of any item. Store/extract decisions "
+                "are therefore recorded separately by a human licence "
+                "reviewer; registration alone grants nothing."
+            ),
+            formats=("xml",),
+            homepage="https://dailymed.nlm.nih.gov/dailymed/",
+            notes=(
+                "US jurisdiction only; presence of a label is not an "
+                "approval claim (regulatory_status stays unknown). The SPL "
+                "dosage section (34068-7) is deliberately unmapped. "
+                "Document version identity is setid + SPL version + "
+                "effective date + SHA-256. Acquisition method: DailyMed "
+                "SPL XML download from the official setid URL."
+            ),
+            jurisdiction="US",
         ),
     )
 }

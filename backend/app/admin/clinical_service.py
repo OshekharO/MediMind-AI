@@ -1,0 +1,360 @@
+"""Phase 4.23 hosted clinical evidence review service.
+
+Reviewers inspect staged medicine claims together with their full
+evidence chain -- medicine/jurisdiction, source document and version,
+licence metadata, the original passage (claim text as extracted),
+locator, parser identity and ingestion run, supporting/conflicting
+claims on the same medicine, and audit history -- then record one of
+four decisions:
+
+- ``verify``: claim becomes verified (still unpublished; publication is
+  a separate publisher decision in the repository layer). Blocked unless
+  the claim carries a persistent evidence locator, document SHA-256 and
+  parser identity, and its source licence is not restricted.
+- ``reject``: claim becomes rejected (reason mandatory).
+- ``defer``: claim stays pending with the deferral reason recorded in
+  review notes and audit history (reason mandatory). Deferral is how a
+  fidelity check that must not masquerade as clinical verification is
+  recorded honestly.
+- ``request_correction``: claim becomes ``needs_correction``
+  (reason mandatory); corrections supersede, never rewrite.
+
+Reviewer identity always comes from the authenticated session actor --
+never from request bodies. Verified claims are immutable here: any
+further decision conflicts (correction/supersession is a separate path).
+Every decision appends to both `medicine_audit_log` and
+`admin_audit_logs` in one transaction.
+"""
+
+import psycopg
+from psycopg.rows import dict_row
+from psycopg.types.json import Json
+
+from app.admin.service import Actor
+
+CLINICAL_DECISIONS = ("verify", "reject", "defer", "request_correction")
+CLAIM_STATUSES = (
+    "pending_review", "needs_correction", "verified", "rejected", "superseded",
+)
+_AUDIT_ACTION = {
+    "verify": "claim_verified",
+    "reject": "claim_rejected",
+    "defer": "claim_deferred",
+    "request_correction": "claim_correction_requested",
+}
+
+
+class ClinicalNotFound(LookupError):
+    pass
+
+
+class ClinicalValidationFailed(ValueError):
+    pass
+
+
+class ClinicalConflict(RuntimeError):
+    pass
+
+
+def _iso(value):
+    return value.isoformat() if value is not None else None
+
+
+def _clean_row(row: dict | None) -> dict | None:
+    if row is None:
+        return None
+    return {
+        key: (_iso(value) if hasattr(value, "isoformat") else value)
+        for key, value in row.items()
+    }
+
+
+class ClinicalReviewService:
+    def __init__(self, database_url: str) -> None:
+        self._url = database_url
+
+    def _connect(self):
+        return psycopg.connect(self._url, row_factory=dict_row)
+
+    # -- reads ---------------------------------------------------------------
+
+    _CLAIM_SELECT = (
+        "select c.id, c.medicine_id, c.source_id, c.claim_type, c.claim_text,"
+        " c.jurisdiction, c.is_verified, c.verification_status, c.reviewer,"
+        " c.reviewed_at, c.review_notes, c.data_version, c.supersedes_claim_id,"
+        " c.superseded_by_claim_id, c.evidence_locator, c.document_sha256,"
+        " c.parser_name, c.parser_version, c.extraction_run_id,"
+        " c.evidence_classification, c.created_at, c.updated_at,"
+        " m.generic_name as medicine_generic_name, m.country_code as medicine_country_code,"
+        " m.verification_status as medicine_verification_status,"
+        " m.is_published as medicine_is_published,"
+        " m.regulatory_status as medicine_regulatory_status,"
+        " ms.title as source_title, ms.url as source_url,"
+        " ms.source_type as source_type, ms.publisher as source_publisher,"
+        " ms.reference_identifier as source_reference_identifier,"
+        " ms.data_version as source_data_version, ms.source_hash as source_hash,"
+        " ms.effective_at as source_effective_at,"
+        " ms.jurisdiction as source_jurisdiction, ms.licence_status as source_licence_status,"
+        " ms.source_id as registered_source_id, ms.artifact_id as artifact_id,"
+        " ms.parser_name as source_parser_name,"
+        " ms.parser_version as source_parser_version,"
+        " ms.extraction_run_id as source_extraction_run_id,"
+        " ms.ingestion_run_id as source_ingestion_run_id,"
+        " ms.source_row_hash as source_row_hash,"
+        " ms.original_text as source_original_text,"
+        " ms.licence_decision_id as licence_decision_id,"
+        " ms.provenance_schema_version as provenance_schema_version,"
+        " ms.provenance_status as provenance_status,"
+        " ms.verification_status as source_verification_status"
+        " from public.medicine_claims c"
+        " join public.medicines m on m.id = c.medicine_id"
+        " left join public.medicine_sources ms on ms.id = c.source_id"
+    )
+
+    def list_claims(
+        self, *, status: str | None = None, jurisdiction: str | None = None,
+        medicine_id: str | None = None, search: str | None = None,
+        limit: int = 50, offset: int = 0,
+    ) -> dict:
+        limit = max(1, min(int(limit or 50), 200))
+        offset = max(0, int(offset or 0))
+        clauses: list[str] = []
+        params: list = []
+        if status:
+            clauses.append("c.verification_status = %s")
+            params.append(status)
+        if jurisdiction:
+            clauses.append("c.jurisdiction = %s")
+            params.append(jurisdiction.strip().upper())
+        if medicine_id:
+            clauses.append("c.medicine_id = %s")
+            params.append(medicine_id)
+        if search:
+            clauses.append(
+                "(m.generic_name ilike %s or c.claim_text ilike %s or c.claim_type = %s)"
+            )
+            term = f"%{search.strip()}%"
+            params.extend([term, term, search.strip()])
+        joiner = " where " + " and ".join(clauses) if clauses else ""
+        with self._connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                f"select count(*) as n from public.medicine_claims c"
+                f" join public.medicines m on m.id = c.medicine_id{joiner}",
+                params,
+            )
+            total = int(cur.fetchone()["n"])
+            cur.execute(
+                self._CLAIM_SELECT + joiner
+                + " order by c.created_at desc, c.id desc limit %s offset %s",
+                [*params, limit, offset],
+            )
+            items = [_clean_row(dict(r)) for r in cur.fetchall()]
+            # List view: claim text preview only, full text in detail.
+            for item in items:
+                text = item.get("claim_text") or ""
+                item["claim_text_preview"] = text[:240]
+                item.pop("claim_text", None)
+        return {"total": total, "limit": limit, "offset": offset, "items": items}
+
+    def get_claim(self, claim_id: str) -> dict:
+        with self._connect() as conn, conn.cursor() as cur:
+            cur.execute(self._CLAIM_SELECT + " where c.id = %s", (claim_id,))
+            claim = cur.fetchone()
+            if claim is None:
+                raise ClinicalNotFound(claim_id)
+            claim = _clean_row(dict(claim))
+            medicine_id = claim["medicine_id"]
+
+            cur.execute(
+                "select id, claim_type, claim_text, jurisdiction, is_verified,"
+                " verification_status, reviewer, reviewed_at, evidence_locator,"
+                " document_sha256, parser_name, parser_version, extraction_run_id,"
+                " evidence_classification, source_id, created_at"
+                " from public.medicine_claims where medicine_id = %s"
+                " and id <> %s order by claim_type, created_at",
+                (medicine_id, claim_id),
+            )
+            related = [_clean_row(dict(r)) for r in cur.fetchall()]
+            same_type = [
+                r for r in related if r.get("claim_type") == claim.get("claim_type")
+            ]
+
+            cur.execute(
+                "select id, title, url, source_type, publisher,"
+                " reference_identifier, data_version, source_hash, effective_at,"
+                " jurisdiction, licence_status, source_id, artifact_id,"
+                " parser_name, parser_version, extraction_run_id, ingestion_run_id,"
+                " source_row_hash, licence_decision_id, provenance_schema_version,"
+                " provenance_status, verification_status, is_verified"
+                " from public.medicine_sources where medicine_id = %s"
+                " order by created_at, id",
+                (medicine_id,),
+            )
+            medicine_sources = [_clean_row(dict(r)) for r in cur.fetchall()]
+
+            artifact = None
+            if claim.get("artifact_id"):
+                cur.execute(
+                    "select id, original_filename, document_title, source_url,"
+                    " mime_type, file_size_bytes, sha256, status, lifecycle_status,"
+                    " jurisdiction, source_id, publication_date, retrieved_at"
+                    " from public.evidence_artifacts where id = %s",
+                    (claim["artifact_id"],),
+                )
+                artifact = _clean_row(cur.fetchone())
+
+            licence_by_scope: dict = {}
+            if claim.get("registered_source_id"):
+                cur.execute(
+                    "select distinct on (scope) scope, decision, evidence_reference,"
+                    " reason, restrictions, reviewer_id, created_at"
+                    " from public.source_licence_decisions where source_id = %s"
+                    " order by scope, created_at desc, id desc",
+                    (claim["registered_source_id"],),
+                )
+                licence_by_scope = {
+                    r["scope"]: _clean_row(dict(r)) for r in cur.fetchall()
+                }
+
+            cur.execute(
+                "select id, action, actor, details, ingestion_run_id, created_at"
+                " from public.medicine_audit_log where medicine_id = %s"
+                " order by created_at desc, id desc limit 100",
+                (medicine_id,),
+            )
+            audit_history = [_clean_row(dict(r)) for r in cur.fetchall()]
+
+        return {
+            "claim": claim,
+            "medicine_id": medicine_id,
+            "same_type_claims": same_type,
+            "related_claims": related,
+            "medicine_sources": medicine_sources,
+            "artifact": artifact,
+            "licence_by_scope": licence_by_scope,
+            "audit_history": audit_history,
+        }
+
+    # -- decisions -------------------------------------------------------------
+
+    def decide(
+        self, actor: Actor, claim_id: str, *, decision: str,
+        reason: str | None, correlation_id: str | None,
+    ) -> dict:
+        if decision not in CLINICAL_DECISIONS:
+            raise ClinicalValidationFailed(
+                f"decision must be one of {', '.join(CLINICAL_DECISIONS)}"
+            )
+        reason_clean = (reason or "").strip()
+        if decision != "verify" and not reason_clean:
+            raise ClinicalValidationFailed(f"decision {decision} requires a reason")
+        if len(reason_clean) > 2000:
+            raise ClinicalValidationFailed("reason is too long")
+
+        with self._connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                "select c.id, c.medicine_id, c.verification_status,"
+                " c.evidence_locator, c.document_sha256, c.parser_name,"
+                " c.parser_version, ms.licence_status as source_licence_status,"
+                " ms.source_id as registered_source_id"
+                " from public.medicine_claims c"
+                " left join public.medicine_sources ms on ms.id = c.source_id"
+                " where c.id = %s for update of c",
+                (claim_id,),
+            )
+            claim = cur.fetchone()
+            if claim is None:
+                raise ClinicalNotFound(claim_id)
+            current = claim["verification_status"]
+            if current == "verified":
+                raise ClinicalConflict(
+                    "verified claims are immutable; use the correction workflow"
+                )
+            if current == "superseded":
+                raise ClinicalConflict("superseded claims cannot be decided")
+            if current == "rejected" and decision != "reject":
+                raise ClinicalConflict("rejected claims cannot be re-decided")
+            if decision == "verify":
+                missing = [
+                    label for label, value in (
+                        ("evidence_locator", claim.get("evidence_locator")),
+                        ("document_sha256", claim.get("document_sha256")),
+                        ("parser_name", claim.get("parser_name")),
+                    ) if not value
+                ]
+                if missing:
+                    raise ClinicalValidationFailed(
+                        "claim lacks persistent evidence traceability "
+                        f"({', '.join(missing)}); it cannot be verified"
+                    )
+                if claim.get("source_licence_status") == "restricted":
+                    raise ClinicalValidationFailed(
+                        "claim source licence is restricted; it cannot be verified"
+                    )
+
+            if decision == "verify":
+                new_status, is_verified = "verified", True
+            elif decision == "reject":
+                new_status, is_verified = "rejected", False
+            elif decision == "request_correction":
+                new_status, is_verified = "needs_correction", False
+            else:  # defer: status unchanged, decision recorded on the row
+                new_status, is_verified = current, bool(
+                    claim.get("is_verified")
+                )
+
+            notes_prefix = {
+                "verify": "Verified",
+                "reject": "Rejected",
+                "defer": "Deferred",
+                "request_correction": "Correction requested",
+            }[decision]
+            notes = f"{notes_prefix}: {reason_clean}" if reason_clean else notes_prefix
+            cur.execute(
+                "update public.medicine_claims"
+                " set verification_status = %s, is_verified = %s, reviewer = %s,"
+                " reviewed_at = now(), review_notes = %s, updated_at = now()"
+                " where id = %s returning id, verification_status, is_verified,"
+                " reviewer, reviewed_at, review_notes",
+                (new_status, is_verified, actor.email, notes, claim_id),
+            )
+            updated = _clean_row(dict(cur.fetchone()))
+
+            cur.execute(
+                "insert into public.medicine_audit_log"
+                " (medicine_id, action, actor, details)"
+                " values (%s, %s, %s, %s)",
+                (
+                    claim["medicine_id"],
+                    _AUDIT_ACTION[decision],
+                    actor.email,
+                    Json({
+                        "claim_id": claim_id,
+                        "decision": decision,
+                        "reason": reason_clean or None,
+                        "previous_status": current,
+                        "reviewer": actor.email,
+                    }),
+                ),
+            )
+            cur.execute(
+                "insert into public.admin_audit_logs"
+                " (actor_id, event_type, outcome, target_type, target_id, reason, correlation_id)"
+                " values (%s, 'clinical_claim_decision', 'success', 'medicine_claim', %s, %s, %s)",
+                (
+                    actor.user_id, claim_id,
+                    f"decision={decision};{reason_clean}"[:1000],
+                    correlation_id,
+                ),
+            )
+            conn.commit()
+        return {
+            "claim_id": claim_id,
+            "decision": decision,
+            "previous_status": current,
+            "status": updated["verification_status"],
+            "is_verified": bool(updated["is_verified"]),
+            "reviewer": updated["reviewer"],
+            "reviewed_at": updated["reviewed_at"],
+            "review_notes": updated["review_notes"],
+        }

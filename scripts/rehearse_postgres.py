@@ -44,6 +44,7 @@ MIGRATIONS = [
     "20261212280000_phase413_artifact_replacement.sql",
     "20261212290000_phase416_independent_source_licence_review.sql",
     "20261212300000_phase421_provenance_hardening.sql",
+    "20261212310000_phase423_dailymed_registration.sql",
 ]
 DSN = os.environ.get(
     "MEDIMIND_REHEARSAL_DATABASE_URL",
@@ -665,7 +666,7 @@ def main():
 
     # --- Phase 4.12 source registry / licence / provenance probes ---
     cur.execute("select count(*) from public.sources")
-    check("phase412-sources-seeded-22", cur.fetchone()[0] == 22)
+    check("phase412-sources-seeded-23", cur.fetchone()[0] == 23)
     cur.execute(
         "select jurisdiction, usage from public.sources where source_id in"
         " ('who_eml_2025','ema_medicines','nhsrc_aam_shc_eml','nhsrc_aam_phc_uphc_eml')"
@@ -688,6 +689,14 @@ def main():
         "select count(*) from public.sources where jurisdiction='IN'"
     )
     check("phase412-twenty-indian-sources", cur.fetchone()[0] == 20)
+    # Phase 4.23: DailyMed registered as the 23rd source (US).
+    cur.execute(
+        "select jurisdiction, usage from public.sources where source_id='dailymed_spl'"
+    )
+    check(
+        "phase423-dailymed-registered-us-permission-required",
+        cur.fetchone() == ("US", "permission_required"),
+    )
     # Pre-existing probe artifact stays unresolved (NULL) after migration 18.
     cur.execute("select source_id from public.evidence_artifacts where id=%s", (probe_artifact_id,))
     check("phase412-unmatched-artifact-source-null", cur.fetchone()[0] is None)

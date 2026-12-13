@@ -135,15 +135,36 @@ class IngestionPipeline:
         assert staged is not None
         existing = self._repository.find_duplicate(staged.medicine)
         if existing is not None:
+            # Phase 4.23 §4: a duplicate *medicine* no longer discards the
+            # incoming document's evidence. Conflicts are reported first
+            # (against the pre-attach stored claims), then distinct
+            # sources/claims from the new document are attached as new
+            # pending-review candidates; identical re-ingestion attaches
+            # nothing (evidence-level idempotency).
+            self._report_conflicts(index, staged, existing, report)
+            try:
+                attached = self._repository.attach_evidence(
+                    str(existing["id"]), staged, ingestion_run_id=run_id, actor=operator
+                )
+            except Exception as exc:
+                report.rejected += 1
+                report.rejections.append(
+                    {"index": index, "errors": [f"evidence attach failed ({type(exc).__name__})"]}
+                )
+                logger.warning("Ingestion evidence attach failed: %s", type(exc).__name__)
+                return
             report.duplicates += 1
+            report.sources_attached += int(attached.get("sources_added", 0))
+            report.claims_attached += int(attached.get("claims_added", 0))
             report.duplicate_of.append(
                 {
                     "index": index,
                     "generic_name": staged.medicine.generic_name,
                     "existing_medicine_id": existing.get("id"),
+                    "sources_attached": int(attached.get("sources_added", 0)),
+                    "claims_attached": int(attached.get("claims_added", 0)),
                 }
             )
-            self._report_conflicts(index, staged, existing, report)
             return
         try:
             medicine_id = self._repository.stage_record(
@@ -162,9 +183,10 @@ class IngestionPipeline:
     def _report_conflicts(self, index, staged, existing, report) -> None:
         """Compare an incoming duplicate's claims with the stored claims.
 
-        The stored record is never modified. Any incoming claim whose text
-        is not already stored under the same claim type is reported as a
-        conflict for human review; identical re-ingestion reports none.
+        Runs before evidence attach (Phase 4.23): any incoming claim whose
+        text is not already stored under the same claim type is reported
+        as a conflict for human review, then attached as a distinct
+        pending candidate. Identical re-ingestion reports none.
         """
         existing_id = existing.get("id")
         if not existing_id:

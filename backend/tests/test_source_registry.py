@@ -18,10 +18,10 @@ NEW_SOURCE_IDS = {
 }
 
 
-def test_registry_has_22_sources_including_six_new():
-    assert len(SOURCES) == 22
+def test_registry_has_23_sources_including_six_new_and_dailymed():
+    assert len(SOURCES) == 23
     assert NEW_SOURCE_IDS <= set(SOURCES)
-    assert len(list_sources()) == 22
+    assert len(list_sources()) == 23
 
 
 def test_existing_classifications_preserved():
@@ -43,8 +43,9 @@ def test_new_sources_start_unresolved_permission_required():
 def test_jurisdiction_is_data():
     assert get_source("who_eml_2025").jurisdiction == "GLOBAL"
     assert get_source("ema_medicines").jurisdiction == "EU"
+    assert get_source("dailymed_spl").jurisdiction == "US"
     for source_id, definition in SOURCES.items():
-        if source_id not in ("who_eml_2025", "ema_medicines"):
+        if source_id not in ("who_eml_2025", "ema_medicines", "dailymed_spl"):
             assert definition.jurisdiction == "IN", source_id
             assert definition.to_dict()["jurisdiction"] == "IN", source_id
 

@@ -8,6 +8,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import ArtifactsView from "./ArtifactsView";
 import AuditLogsView from "./AuditLogsView";
+import { ClinicalClaimsView } from "./ClinicalClaimsView";
 import UsersView from "./UsersView";
 import {
   fetchArtifactBlob,
@@ -37,7 +38,7 @@ import {
 } from "./api";
 
 type ViewId =
-  | "overview" | "users" | "sources" | "artifacts" | "proposals" | "conflicts"
+  | "overview" | "users" | "sources" | "artifacts" | "clinical" | "proposals" | "conflicts"
   | "duplicates" | "nonmedicine" | "unresolved" | "history" | "qa" | "audit";
 
 const NAV: Array<{ id: ViewId; label: string; permissions: string[] }> = [
@@ -45,6 +46,7 @@ const NAV: Array<{ id: ViewId; label: string; permissions: string[] }> = [
   { id: "users", label: "Users & Admins", permissions: ["admin.users.manage"] },
   { id: "sources", label: "Sources", permissions: ["records.view"] },
   { id: "artifacts", label: "Evidence & Storage", permissions: ["records.view"] },
+  { id: "clinical", label: "Clinical Review", permissions: ["records.view"] },
   { id: "proposals", label: "Identity Proposals", permissions: ["records.view"] },
   { id: "conflicts", label: "Conflict Review", permissions: ["records.view"] },
   { id: "duplicates", label: "Duplicate Review", permissions: ["records.view"] },
@@ -176,6 +178,7 @@ export default function Dashboard({ me, onLogout, onRefreshSession, initialView 
           {effectiveView === "overview" && <OverviewView onOpen={(v) => go(v)} />}
           {effectiveView === "users" && <UsersView me={me} />}
           {effectiveView === "artifacts" && <ArtifactsView me={me} />}
+          {effectiveView === "clinical" && <ClinicalClaimsView me={me} />}
           {effectiveView === "audit" && <AuditLogsView />}
           {TYPE_BY_VIEW[effectiveView] && !selectedId && (
             <ReviewListView

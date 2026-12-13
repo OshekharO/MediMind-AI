@@ -35,6 +35,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "backend"))
 
 from app.ingestion.acquisition import (  # noqa: E402
+    classify_ingredient_match,
     evaluate_acquisition,
     ingredient_identity_match,
 )
@@ -90,15 +91,23 @@ def main() -> int:
         parser.error("--execute requires --confirm-dailymed-pilot")
     _load_env()
 
-    for scope in ("store", "extract"):
-        decision = evaluate_acquisition("dailymed_spl", scope=scope)
-        if not decision.allowed:
-            raise SystemExit(f"acquisition blocked for scope {scope}: {decision.blockers}")
-
     import psycopg
     database_url = os.environ["DATABASE_URL"]
+    latest_licence: dict[str, str | None] = {}
     with psycopg.connect(database_url) as conn:
         with conn.cursor() as cur:
+            # Phase 4.23: DailyMed is a registered permission-required
+            # source; store/extract require the latest recorded licence
+            # decisions to be exactly 'permitted' (no bypass anymore).
+            for scope in ("store", "extract"):
+                cur.execute(
+                    "select decision from public.source_licence_decisions"
+                    " where source_id='dailymed_spl' and scope=%s"
+                    " order by created_at desc, id desc limit 1",
+                    (scope,),
+                )
+                row = cur.fetchone()
+                latest_licence[scope] = row[0] if row else None
             cur.execute(
                 "select distinct normalized_name from public.medicines where country_code='IN'")
             in_names = {r[0] for r in cur.fetchall()}
@@ -111,6 +120,14 @@ def main() -> int:
             if not row:
                 raise SystemExit("Super Admin actor not found for artifact upload attribution")
             artifact_actor = str(row[0])
+
+    for scope in ("store", "extract"):
+        decision = evaluate_acquisition(
+            "dailymed_spl", scope=scope,
+            latest_licence_decision=latest_licence.get(scope),
+        )
+        if not decision.allowed:
+            raise SystemExit(f"acquisition blocked for scope {scope}: {decision.blockers}")
 
     adapter = DailyMedAdapter()
     acquired_at = datetime.now(timezone.utc).isoformat()
@@ -129,10 +146,15 @@ def main() -> int:
             spl_version=hit.get("spl_version"), published_date=hit.get("published_date"),
             accessed_at=acquired_at[:10])
         ingredient = record["ingredients"][0]["name"] if record["ingredients"] else None
+        # Phase 4.23: strict exact match still decides staging; the salt
+        # classifier records *why* a candidate stayed unresolved.
+        salt_match = classify_ingredient_match(ingredient, in_names)
         matched = ingredient_identity_match(ingredient, in_names)
         adapter_sha = record["sources"][0]["source_hash"]
         plan.append({
             "term": term, "setid": setid, "status": "matched" if matched else "unresolved_candidate",
+            "salt_classification": salt_match.classification,
+            "salt_tokens": list(salt_match.salt_tokens),
             "title": hit.get("title"), "spl_version": hit.get("spl_version"),
             "published_date": hit.get("published_date"),
             "effective_at": record["sources"][0].get("effective_at"),
@@ -169,7 +191,8 @@ def main() -> int:
             source_organisation="US National Library of Medicine (DailyMed)",
             document_title=item["title"] or "",
             publication_date=_iso_published(item["published_date"]),
-            retrieved_at=acquired_at, jurisdiction="US", purpose="evidence")
+            retrieved_at=acquired_at, jurisdiction="US", purpose="evidence",
+            source_id="dailymed_spl")
         item["artifact_id"] = uploaded.get("id")
         item["artifact_created"] = uploaded.get("created")
         item["artifact_status"] = uploaded.get("status")
@@ -183,10 +206,12 @@ def main() -> int:
             locator=item["setid"], original_text=item["title"] or item["setid"],
             jurisdiction="US", extraction_run_id=f"phase422-{item['setid']}",
             extracted_at=acquired_at)
-        # 'dailymed_spl' is not a row in the 22-source registry `sources`
-        # table, so the persisted FK field must stay NULL (it is only a
-        # hash-payload/parser label above). Parser identity still persists.
-        record["sources"][0]["extraction"]["source_id"] = None
+        # Phase 4.23: 'dailymed_spl' is now a registered source (migration
+        # 22), so the persisted source FK is stamped for real. Claims
+        # carry the document hash (adapter-stamped) plus this run id.
+        for claim in record.get("claims", []):
+            claim["document_sha256"] = item["wire_sha256"]
+            claim["extraction_run_id"] = f"phase422-{item['setid']}"
         first = pipeline.ingest_records([record], source_name="DailyMed SPL (Phase 4.22 pilot)", operator=ACTOR)
         second = pipeline.ingest_records([record], source_name="DailyMed SPL (Phase 4.22 pilot)", operator=ACTOR)
         item["ingest_first"] = {"staged": first.staged, "duplicates": first.duplicates, "rejected": first.rejected}

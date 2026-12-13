@@ -35,6 +35,86 @@ from app.ingestion.source_registry import (
     get_source,
 )
 
+# Phase 4.23 salt-form classifier. Exact normalized equality stays the
+# only auto-association rule; a name that differs only by trailing
+# salt/hydrate tokens is reported as `salt_variant` for human review and
+# is NEVER attached automatically. The original SPL expression is always
+# preserved verbatim in the result.
+SALT_SUFFIX_TOKENS = frozenset({
+    "hydrochloride", "dihydrochloride", "trihydrochloride", "hydrobromide",
+    "dihydrobromide", "hydroiodide", "sulfate", "sulphate", "bisulfate",
+    "bisulphate", "phosphate", "diphosphate", "acetate", "maleate",
+    "fumarate", "tartrate", "bitartrate", "succinate", "hemisuccinate",
+    "mesylate", "besylate", "tosylate", "esylate", "edisylate",
+    "napsylate", "isethionate", "citrate", "lactate", "gluconate",
+    "benzoate", "salicylate", "pamoate", "stearate", "palmitate",
+    "valerate", "propionate", "enanthate", "cypionate", "undecanoate",
+    "undecylenate", "decanoate", "bicarbonate", "carbonate", "hydroxide",
+    "oxide", "nitrate", "sodium", "potassium", "calcium", "magnesium",
+    "zinc", "tromethamine", "meglumine", "lysine", "arginine", "choline",
+    "trihydrate", "dihydrate", "monohydrate", "hemihydrate", "hydrate",
+    "anhydrous", "sesquihydrate", "pentahydrate",
+})
+
+MATCH_EXACT = "exact"
+MATCH_SALT_VARIANT = "salt_variant"
+MATCH_NONE = "no_match"
+
+
+@dataclass(frozen=True)
+class IngredientMatch:
+    """Classifier result; `spl_ingredient_name` is the original preserved."""
+
+    classification: str  # exact | salt_variant | no_match
+    spl_ingredient_name: str
+    matched_candidate: str | None = None
+    salt_tokens: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict:
+        return {
+            "classification": self.classification,
+            "spl_ingredient_name": self.spl_ingredient_name,
+            "matched_candidate": self.matched_candidate,
+            "salt_tokens": list(self.salt_tokens),
+        }
+
+
+def _strip_salt_suffixes(normalized: str) -> tuple[str, tuple[str, ...]]:
+    tokens = normalized.split()
+    stripped: list[str] = []
+    while len(tokens) > 1 and tokens[-1] in SALT_SUFFIX_TOKENS:
+        stripped.append(tokens.pop())
+    return " ".join(tokens), tuple(reversed(stripped))
+
+
+def classify_ingredient_match(spl_ingredient_name: str | None,
+                              candidate_normalized_names) -> IngredientMatch:
+    """Classify an SPL ingredient name against staged candidates.
+
+    `exact`: normalized forms are identical.
+    `salt_variant`: forms differ only by trailing salt/hydrate tokens on
+    either side (e.g. SPL 'cetirizine hydrochloride' vs candidate
+    'cetirizine'; 'atorvastatin calcium trihydrate' vs 'atorvastatin').
+    Human review must decide equivalence; nothing auto-attaches.
+    `no_match`: anything else.
+    """
+    original = (spl_ingredient_name or "").strip()
+    if not original:
+        return IngredientMatch(MATCH_NONE, original)
+    target = normalize_name(original)
+    candidates = [str(c) for c in candidate_normalized_names if str(c).strip()]
+    for candidate in candidates:
+        if target == normalize_name(candidate):
+            return IngredientMatch(MATCH_EXACT, original, candidate, ())
+    base, salt_tokens = _strip_salt_suffixes(target)
+    for candidate in candidates:
+        cand_norm = normalize_name(candidate)
+        cand_base, cand_salt = _strip_salt_suffixes(cand_norm)
+        if base == cand_norm or target == cand_base or base == cand_base:
+            tokens = salt_tokens or cand_salt
+            return IngredientMatch(MATCH_SALT_VARIANT, original, candidate, tokens)
+    return IngredientMatch(MATCH_NONE, original)
+
 
 def ingredient_identity_match(spl_ingredient_name: str | None,
                               candidate_normalized_names) -> bool:
@@ -43,17 +123,21 @@ def ingredient_identity_match(spl_ingredient_name: str | None,
     Matches only on exact normalized ingredient-name equality. Salt forms
     (e.g. SPL 'CETIRIZINE HYDROCHLORIDE' vs staged 'cetirizine') deliberately
     do NOT match: salt stripping would be inference, so such documents stay
-    unresolved acquisition candidates until a reviewer decides.
+    unresolved acquisition candidates until a reviewer decides. Use
+    `classify_ingredient_match` when the salt-variant distinction itself
+    must be recorded for that reviewer.
     """
-    if not spl_ingredient_name:
-        return False
-    target = normalize_name(spl_ingredient_name)
-    return any(target == normalize_name(str(c)) for c in candidate_normalized_names)
+    return classify_ingredient_match(
+        spl_ingredient_name, candidate_normalized_names
+    ).classification == MATCH_EXACT
+
 
 ACQUISITION_SCOPES = ("store", "extract")
 
-# DailyMed is the Phase 2.2 US SPL source; it is not part of the 22-source
-# Indian registry, so it is declared here with its real jurisdiction.
+# DailyMed SPL source id/jurisdiction (Phase 4.23: registered in the code
+# registry and DB `sources` like every other source; the former
+# acquisition bypass was removed so store/extract require recorded
+# licence decisions exactly like permission-required sources).
 DAILYMED_SOURCE_ID = "dailymed_spl"
 DAILYMED_JURISDICTION = "US"
 
@@ -97,17 +181,6 @@ def evaluate_acquisition(
         return AcquisitionDecision(
             False, source_id, None, scope,
             blockers=(f"scope_blocked:{scope}",),
-        )
-    if source_id == DAILYMED_SOURCE_ID:
-        jurisdiction = DAILYMED_JURISDICTION
-        blockers: list[str] = []
-        if document_jurisdiction is not None and document_jurisdiction != jurisdiction:
-            blockers.append("jurisdiction_mismatch")
-        # US federal SPL publication: no per-document licence decision is
-        # required beyond the operator scope check above.
-        return AcquisitionDecision(
-            not blockers, source_id, jurisdiction, scope,
-            blockers=tuple(blockers),
         )
     try:
         definition = get_source(source_id)

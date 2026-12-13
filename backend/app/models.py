@@ -178,6 +178,11 @@ class IngestionReport:
     staged: int = 0
     rejected: int = 0
     duplicates: int = 0
+    # Phase 4.23: evidence attached to an already-staged medicine when a
+    # later document (e.g. a second SPL version) contributes distinct
+    # sources/claims. Identical passages re-ingested are counted nowhere.
+    sources_attached: int = 0
+    claims_attached: int = 0
     staged_ids: list[str] = field(default_factory=list)
     rejections: list[dict] = field(default_factory=list)
     duplicate_of: list[dict] = field(default_factory=list)

@@ -189,22 +189,23 @@ def _sql(statement, params=()):
             return cur.fetchall() if cur.description else []
 
 
-def test_sources_enriched_22_pending_licences(app_client, service):
+def test_sources_enriched_23_pending_licences(app_client, service):
     actors = _actors(app_client, service)
     client, _me = actors["root"]
     resp = client.get("/api/admin/sources")
     assert resp.status_code == 200, resp.text
     body = resp.json()
-    assert body["total"] == 22
+    assert body["total"] == 23
     by_id = {s["source_id"]: s for s in body["sources"]}
     assert by_id["who_eml_2025"]["jurisdiction"] == "GLOBAL"
     assert by_id["ema_medicines"]["jurisdiction"] == "EU"
+    assert by_id["dailymed_spl"]["jurisdiction"] == "US"
     assert by_id["gujarat_edl"]["identity_licence_status"] == "pending"
     assert by_id["gujarat_edl"]["licence_by_scope"]["identity_only"]["decision"] == "pending"
     assert by_id["gujarat_edl"]["artifact_count"] == 0
     assert body["unresolved_artifact_count"] == 0
-    assert len(body["eligibility_blockers"]) == 20
-    assert len(body["licence_blockers"]) == 22
+    assert len(body["eligibility_blockers"]) == 21
+    assert len(body["licence_blockers"]) == 23
 
 
 def test_sources_anonymous_401(app_client, service):

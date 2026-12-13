@@ -44,8 +44,11 @@ PARSER_VERSIONS: dict[str, tuple[str, str]] = {
     "pmbi_products": ("pmbi_csv", "1.1.0"),
     "cdsco_manual": ("cdsco_manual_file", "1.1.0"),
     # Introduced in Phase 4.22 for the DailyMed pilot; the adapter itself
-    # predates parser versioning, so this is its first declared version.
-    "dailymed_spl": ("dailymed_spl", "1.0.0"),
+    # predates parser versioning, so this was its first declared version.
+    # Bumped to 1.1.0 in Phase 4.23 when claims began carrying the
+    # document SHA-256 + parser identity stamps (historical 1.0.0 source
+    # stamps are never rewritten).
+    "dailymed_spl": ("dailymed_spl", "1.1.0"),
 }
 _DEFAULT_PARSER = ("structured_record", "1.1.0")
 
