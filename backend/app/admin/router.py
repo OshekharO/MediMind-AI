@@ -367,11 +367,12 @@ def list_users(search: str | None = None, role: str | None = None,
 
 
 @router.get("/users/{user_id}")
-def get_user(user_id: str,
+def get_user(user_id: str, audit_limit: int = 20, audit_offset: int = 0,
              actor: Actor = Depends(require_permission("admin.users.manage")),
              service: AdminAuthService = Depends(get_admin_service)) -> dict:
     try:
-        return service.get_user(user_id)
+        return service.get_user(user_id, audit_limit=audit_limit,
+                                audit_offset=audit_offset)
     except NotFound:
         raise HTTPException(status_code=404, detail="Administrator not found.")
 

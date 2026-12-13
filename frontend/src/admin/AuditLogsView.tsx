@@ -4,7 +4,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { fetchAuditLogs, type AuditEntry } from "./api";
 
-const PAGE_SIZE = 50;
+const PAGE_SIZE = 7;
 
 export default function AuditLogsView() {
   const [rows, setRows] = useState<AuditEntry[] | null>(null);

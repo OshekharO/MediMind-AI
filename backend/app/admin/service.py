@@ -703,10 +703,21 @@ class AdminAuthService:
                 users = [self._public_user(r) for r in cur.fetchall()]
         return {"users": users, "total": total, "limit": limit, "offset": offset}
 
-    def get_user(self, target_user_id: str) -> dict:
+    def get_user(self, target_user_id: str, *, audit_limit: int = 20,
+                 audit_offset: int = 0) -> dict:
         uid = self._parse_user_uuid(target_user_id)
         if uid is None:
             raise NotFound("administrator not found")
+        # Recent-audit paging (detail panel): clamped, stable ordering.
+        try:
+            audit_limit = int(audit_limit)
+        except (TypeError, ValueError):
+            audit_limit = 20
+        audit_limit = max(1, min(100, audit_limit))
+        try:
+            audit_offset = max(0, int(audit_offset))
+        except (TypeError, ValueError):
+            audit_offset = 0
         with self._connect() as conn:
             with conn.cursor() as cur:
                 cur.execute(
@@ -731,10 +742,17 @@ class AdminAuthService:
                     item["status"] = self._invitation_status(inv)
                     invitations.append(item)
                 cur.execute(
+                    "select count(*) as n from public.admin_audit_logs"
+                    " where actor_id = %s or target_id = %s",
+                    (uid, uid),
+                )
+                audit_total = int(cur.fetchone()["n"])
+                cur.execute(
                     "select id, actor_id, event_type, outcome, target_type, target_id,"
                     " reason, created_at from public.admin_audit_logs"
-                    " where actor_id = %s or target_id = %s order by created_at desc limit 20",
-                    (uid, uid),
+                    " where actor_id = %s or target_id = %s"
+                    " order by created_at desc, id desc limit %s offset %s",
+                    (uid, uid, audit_limit, audit_offset),
                 )
                 recent_audit = [
                     {**r, "id": str(r["id"]),
@@ -743,6 +761,9 @@ class AdminAuthService:
                 ]
         user["invitations"] = invitations
         user["recent_audit"] = recent_audit
+        user["recent_audit_total"] = audit_total
+        user["recent_audit_limit"] = audit_limit
+        user["recent_audit_offset"] = audit_offset
         return user
 
     def reactivate_user(self, actor: Actor, target_user_id: str, *,

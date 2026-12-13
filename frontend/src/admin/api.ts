@@ -392,6 +392,9 @@ export interface AdminUser {
 export interface AdminUserDetail extends AdminUser {
   invitations: InvitationEntry[];
   recent_audit: AuditEntry[];
+  recent_audit_total: number;
+  recent_audit_limit: number;
+  recent_audit_offset: number;
 }
 
 export interface InvitationEntry {
@@ -449,8 +452,15 @@ export function fetchUsers(params: {
   return jget(`/api/admin/users?${query.toString()}`);
 }
 
-export function fetchUserDetail(userId: string): Promise<AdminUserDetail> {
-  return jget(`/api/admin/users/${encodeURIComponent(userId)}`);
+export function fetchUserDetail(
+  userId: string,
+  opts?: { auditLimit?: number; auditOffset?: number },
+): Promise<AdminUserDetail> {
+  const query = new URLSearchParams();
+  if (opts?.auditLimit !== undefined) query.set("audit_limit", String(opts.auditLimit));
+  if (opts?.auditOffset !== undefined) query.set("audit_offset", String(opts.auditOffset));
+  const qs = query.toString();
+  return jget(`/api/admin/users/${encodeURIComponent(userId)}${qs ? `?${qs}` : ""}`);
 }
 
 export function fetchRoles(): Promise<{ roles: Array<{ role: string; permissions: string[] }> }> {

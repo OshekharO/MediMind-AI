@@ -329,3 +329,41 @@ def test_last_super_admin_and_self_guards_unchanged(client, service):
                        headers={**ORIGIN, "X-CSRF-Token": _csrf(client)}).status_code == 403
     assert client.post(f"/api/admin/users/{me_id}/reactivate", json={},
                        headers={**ORIGIN, "X-CSRF-Token": _csrf(client)}).status_code == 403
+
+
+def test_user_detail_recent_audit_pagination(client, service):
+    _boot_and_login(client, service)
+    _, payload = _invite_accept(client, "paged413@example.org", ["Data Reviewer"])
+    uid = payload["user"]["id"]
+
+    # Generate several audit rows targeting this user (profile edits by admin).
+    for i in range(7):
+        resp = client.patch(
+            f"/api/admin/users/{uid}/profile", json={"display_name": f"Paged {i}"},
+            headers={**ORIGIN, "X-CSRF-Token": _csrf(client)},
+        )
+        assert resp.status_code == 200, resp.text
+
+    page1 = client.get(f"/api/admin/users/{uid}?audit_limit=5&audit_offset=0").json()
+    total = page1["recent_audit_total"]
+    assert total >= 7
+    assert len(page1["recent_audit"]) == 5
+    assert page1["recent_audit_limit"] == 5 and page1["recent_audit_offset"] == 0
+
+    page2 = client.get(f"/api/admin/users/{uid}?audit_limit=5&audit_offset=5").json()
+    ids1 = {r["id"] for r in page1["recent_audit"]}
+    ids2 = {r["id"] for r in page2["recent_audit"]}
+    assert ids1.isdisjoint(ids2)
+    assert len(ids1) + len(ids2) == min(total, 10)
+
+    # Default keeps the previous behaviour (up to 20 rows, most recent first).
+    default = client.get(f"/api/admin/users/{uid}").json()
+    assert len(default["recent_audit"]) == min(total, 20)
+    assert default["recent_audit"][0]["id"] == page1["recent_audit"][0]["id"]
+
+    # Clamping: nonsensical limits are bounded, never errors.
+    clamped_low = client.get(f"/api/admin/users/{uid}?audit_limit=0").json()
+    assert len(clamped_low["recent_audit"]) == 1
+    clamped_high = client.get(f"/api/admin/users/{uid}?audit_limit=9999").json()
+    assert clamped_high["recent_audit_limit"] == 100
+    assert len(clamped_high["recent_audit"]) == min(total, 100)

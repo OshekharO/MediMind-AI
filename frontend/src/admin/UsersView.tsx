@@ -26,6 +26,7 @@ import {
 } from "./api";
 
 const PAGE_SIZE = 20;
+const AUDIT_PAGE_SIZE = 5;
 
 function fmtDate(value: string | null | undefined): string {
   return value ? value.slice(0, 16).replace("T", " ") : "—";
@@ -44,6 +45,7 @@ export default function UsersView({ me }: { me: AdminMe }) {
   const [roleNames, setRoleNames] = useState<string[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [detail, setDetail] = useState<AdminUserDetail | null>(null);
+  const [auditOffset, setAuditOffset] = useState(0);
   const [confirmAction, setConfirmAction] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [oneTimeToken, setOneTimeToken] = useState<{ label: string; token: string; expires: string; roles: string[] } | null>(null);
@@ -88,19 +90,23 @@ export default function UsersView({ me }: { me: AdminMe }) {
       .catch(() => setRoleNames([]));
   }, []);
 
-  const loadDetail = useCallback((id: string) => {
-    fetchUserDetail(id)
+  const loadDetail = useCallback((id: string, offset: number, resetForm: boolean) => {
+    fetchUserDetail(id, { auditLimit: AUDIT_PAGE_SIZE, auditOffset: offset })
       .then((fresh) => {
         setDetail(fresh);
-        setEditRoles(fresh.roles);
-        setDisplayName(fresh.display_name ?? "");
+        if (resetForm) {
+          setEditRoles(fresh.roles);
+          setDisplayName(fresh.display_name ?? "");
+        }
       })
       .catch((e) => setError(e instanceof Error ? e.message : "Could not load administrator."));
   }, []);
 
   useEffect(() => {
-    if (selectedId) loadDetail(selectedId);
-    else setDetail(null);
+    if (selectedId) {
+      setAuditOffset(0);
+      loadDetail(selectedId, 0, true);
+    } else setDetail(null);
   }, [selectedId, loadDetail]);
 
   async function act(label: string, fn: () => Promise<unknown>, after?: () => void) {
@@ -113,7 +119,7 @@ export default function UsersView({ me }: { me: AdminMe }) {
       setConfirmAction(null);
       loadUsers();
       loadInvitations();
-      if (selectedId) loadDetail(selectedId);
+      if (selectedId) loadDetail(selectedId, auditOffset, true);
       after?.();
     } catch (e) {
       setError(e instanceof Error ? e.message : `${label} failed.`);
@@ -414,6 +420,37 @@ export default function UsersView({ me }: { me: AdminMe }) {
                   </li>
                 ))}
               </ul>
+              {(detail.recent_audit_total ?? detail.recent_audit.length) > AUDIT_PAGE_SIZE && (
+                <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-slate-600">
+                  <button
+                    type="button"
+                    disabled={auditOffset <= 0 || busy}
+                    onClick={() => {
+                      const next = Math.max(0, auditOffset - AUDIT_PAGE_SIZE);
+                      setAuditOffset(next);
+                      loadDetail(detail.id, next, false);
+                    }}
+                    className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-medium text-slate-700 disabled:opacity-40"
+                  >
+                    Previous
+                  </button>
+                  <span>
+                    Showing {auditOffset + 1}–{auditOffset + detail.recent_audit.length} of {detail.recent_audit_total ?? detail.recent_audit.length}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={busy || auditOffset + AUDIT_PAGE_SIZE >= (detail.recent_audit_total ?? 0)}
+                    onClick={() => {
+                      const next = auditOffset + AUDIT_PAGE_SIZE;
+                      setAuditOffset(next);
+                      loadDetail(detail.id, next, false);
+                    }}
+                    className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-medium text-slate-700 disabled:opacity-40"
+                  >
+                    Next
+                  </button>
+                </div>
+              )}
             </div>
           )}
         </section>

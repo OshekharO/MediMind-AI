@@ -200,3 +200,21 @@ Re-verified after the polish: `npm run build` PASS
 (`index-D5yk6KcH.js`, 339.88 kB), `npm run lint` exit 0 (same 8 pre-existing
 warnings), Playwright **18/18 passed**. No backend, migration, or deployment
 change involved.
+
+## 6. Addendum 2 — Audit pagination polish (same local session)
+
+- **Users & Admins → Recent audit activity: 5 per page.** The user-detail
+  endpoint now accepts `audit_limit`/`audit_offset` query parameters
+  (clamped 1–100, offset ≥0, stable `created_at desc, id desc` ordering),
+  returns `recent_audit_total`, and defaults to the previous behaviour
+  (20 rows). The detail panel pages at 5 rows with Previous/Next and a
+  “Showing X–Y of Z” label; paging reloads do not clobber in-progress
+  role/display-name edits, and the page resets when a different user is
+  selected.
+- **Audit Logs view: 7 per page.** `PAGE_SIZE` changed 50 → 7; the existing
+  Previous/Next controls (enabled by page fullness) work unchanged.
+- Coverage: new `test_user_detail_recent_audit_pagination` (disjoint pages,
+  total, default compatibility, clamping). Re-verified: users + acceptance
+  env-gated suites **20 passed**; full backend **396 passed, 115 skipped**;
+  frontend build PASS (`index-e00lSK_j.js`, 340.96 kB), lint exit 0,
+  Playwright **18/18**. Local only; nothing deployed.
