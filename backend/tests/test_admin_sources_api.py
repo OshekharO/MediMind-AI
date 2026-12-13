@@ -150,7 +150,7 @@ def _invite(app_client, service, email, role):
     assert created.status_code == 201, created.text
     fresh = TestClient(app)
     accepted = fresh.post("/api/admin/auth/accept-invitation",
-                          json={"token": created.json()["invitation_token"], "password": USER_PW},
+                          json={"email": email, "token": created.json()["invitation_token"], "password": USER_PW},
                           headers=ORIGIN)
     assert accepted.status_code == 200, accepted.text
     return fresh, _login(fresh, email, USER_PW)

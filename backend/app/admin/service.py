@@ -429,8 +429,12 @@ class AdminAuthService:
                 return raw_token, expires
 
     def accept_invitation(self, raw_token: str, password: str, display_name: str | None,
-                          *, correlation_id=None) -> Actor:
-        errors = validate_password(password)
+                          *, email: str | None = None, correlation_id=None) -> Actor:
+        # Phase 4.14.1: the invitee presents email + token; the token is
+        # looked up by hash, then the email is verified against the
+        # invitation row. Failure classes are distinguished with safe,
+        # fixed messages (the caller already holds the token); audit
+        # reasons carry codes only -- never the raw token or password.
         with self._connect() as conn:
             with conn.cursor() as cur:
                 cur.execute(
@@ -439,31 +443,47 @@ class AdminAuthService:
                     (hash_token(raw_token or ""),),
                 )
                 inv = cur.fetchone()
-                valid = (
-                    inv is not None
-                    and inv["consumed_at"] is None
-                    and inv["revoked_at"] is None
-                    and _now() < inv["expires_at"]
-                )
-                if not valid:
+
+                def fail(reason: str, message: str):
                     self._audit(
                         cur, actor_id=None, event_type="invitation_acceptance_failed",
                         outcome="failure", target_type="admin_invitation",
-                        target_id=inv["id"] if inv else None, reason="invalid_or_expired",
+                        target_id=inv["id"] if inv else None, reason=reason,
                         correlation_id=correlation_id,
                     )
                     conn.commit()
-                    raise InvalidToken(GENERIC_TOKEN_FAILURE)
+                    raise InvalidToken(message)
+
+                if inv is None:
+                    fail("invalid_token", "Invalid invitation token.")
+                if email is None or normalize_email(email) != inv["email"]:
+                    fail("email_mismatch",
+                         "The email address does not match this invitation.")
+                if inv["consumed_at"] is not None:
+                    fail("already_used", "This invitation has already been used.")
+                if inv["revoked_at"] is not None:
+                    fail("revoked", "This invitation has been revoked.")
+                if not _now() < inv["expires_at"]:
+                    fail("expired", "This invitation has expired.")
+                errors = validate_password(password, email=inv["email"])
                 if errors:
                     raise ValidationFailed("; ".join(errors))
                 cur.execute(
                     "select id from public.admin_users where lower(email) = %s", (inv["email"],)
                 )
                 if cur.fetchone() is not None:
-                    raise InvalidToken(GENERIC_TOKEN_FAILURE)
+                    fail("account_exists", "An account with this email already exists.")
                 role_names = inv["role_names"]
                 if isinstance(role_names, str):
                     role_names = json.loads(role_names)
+                if not role_names:
+                    fail("invalid_invitation", "This invitation is not valid.")
+                cur.execute(
+                    "select name from public.admin_roles where name = any(%s)",
+                    (list(role_names),),
+                )
+                if {r["name"] for r in cur.fetchall()} != set(role_names):
+                    fail("invalid_role", "This invitation is not valid.")
                 cur.execute(
                     "insert into public.admin_users (email, password_hash, display_name)"
                     " values (%s,%s,%s) returning id, email, display_name",

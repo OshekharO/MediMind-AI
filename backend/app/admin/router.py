@@ -203,6 +203,7 @@ class InvitationCreateRequest(BaseModel):
 
 
 class AcceptInvitationRequest(BaseModel):
+    email: str = Field(max_length=254)
     token: str = Field(max_length=512)
     password: str = Field(max_length=128)
     display_name: str | None = Field(default=None, max_length=120)
@@ -308,10 +309,13 @@ def accept_invitation(payload: AcceptInvitationRequest, request: Request,
     try:
         actor = service.accept_invitation(
             payload.token, payload.password, payload.display_name,
-            correlation_id=_correlation_id(request),
+            email=payload.email, correlation_id=_correlation_id(request),
         )
-    except InvalidToken:
-        raise HTTPException(status_code=401, detail=GENERIC_TOKEN_FAILURE)
+    except InvalidToken as exc:
+        # Phase 4.14.1: safe, fixed failure-class messages from the service
+        # (invalid token / email mismatch / expired / revoked / already
+        # used). No token or password data is ever included.
+        raise HTTPException(status_code=401, detail=str(exc) or GENERIC_TOKEN_FAILURE)
     except ValidationFailed as exc:
         raise HTTPException(status_code=422, detail=str(exc))
     return _actor_payload(actor)

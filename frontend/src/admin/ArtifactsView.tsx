@@ -43,12 +43,38 @@ function formatBytes(bytes: number): string {
   return `${bytes} B`;
 }
 
-function Stat({ label, value, detail }: { label: string; value: string | number; detail?: string }) {
+function mimeLabel(mime: string): string {
+  switch (mime) {
+    case "application/pdf":
+      return "PDF";
+    case "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet":
+      return "XLSX";
+    case "text/csv":
+      return "CSV";
+    case "application/json":
+      return "JSON";
+    case "text/plain":
+      return "Text";
+    default:
+      return mime;
+  }
+}
+
+function Stat({ label, value, detail, small = false, title }: { label: string; value: string | number; detail?: string; small?: boolean; title?: string }) {
   return (
-    <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+    <div className="min-w-0 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
       <p className="text-xs font-semibold tracking-wider text-slate-500 uppercase">{label}</p>
-      <p className="mt-1 text-xl font-bold text-slate-900">{value}</p>
-      {detail && <p className="mt-1 text-xs text-slate-500">{detail}</p>}
+      <p
+        title={title}
+        className={
+          small
+            ? "mt-1 text-sm leading-snug font-semibold text-slate-900 [overflow-wrap:anywhere]"
+            : "mt-1 text-xl font-bold text-slate-900"
+        }
+      >
+        {value}
+      </p>
+      {detail && <p className="mt-1 text-[11px] leading-snug text-slate-500 [overflow-wrap:anywhere]">{detail}</p>}
     </div>
   );
 }
@@ -85,6 +111,8 @@ export default function ArtifactsView({ me }: { me: AdminMe }) {
   // Upload form
   const uploadFileRef = useRef<HTMLInputElement>(null);
   const [uploadPct, setUploadPct] = useState<number | null>(null);
+  const [dragActive, setDragActive] = useState(false);
+  const [uploadSelection, setUploadSelection] = useState<{ name: string; size: number } | null>(null);
 
   // Replace form
   const replaceFileRef = useRef<HTMLInputElement>(null);
@@ -170,6 +198,19 @@ export default function ArtifactsView({ me }: { me: AdminMe }) {
     }
   }
 
+  // Transfer a dropped/selected file onto the uncontrolled upload input so
+  // submitUpload remains the single read path.
+  function setUploadFiles(files: FileList | null) {
+    const input = uploadFileRef.current;
+    const file = files?.[0] ?? null;
+    if (input && file) {
+      const dt = new DataTransfer();
+      dt.items.add(file);
+      input.files = dt.files;
+    }
+    setUploadSelection(file ? { name: file.name, size: file.size } : null);
+  }
+
   async function submitUpload(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const formEl = event.currentTarget;
@@ -190,6 +231,7 @@ export default function ArtifactsView({ me }: { me: AdminMe }) {
       setNotice(`Uploaded: ${String(res.original_filename ?? file.name)} (${String(res.status ?? "")}).`);
       formEl.reset();
       if (fileInput) fileInput.value = "";
+      setUploadSelection(null);
       if (typeof res.id === "string") setSelectedId(res.id);
       refreshAll();
     } catch (e) {
@@ -277,10 +319,10 @@ export default function ArtifactsView({ me }: { me: AdminMe }) {
           <Stat label="Unresolved source" value={overview.unresolved_source_count} detail="active artifacts with no source association" />
           <Stat label="Review links" value={overview.link_count} detail={`${overview.linked_artifact_count} artifact(s) linked`} />
           <Stat label="Replacements" value={overview.replacements.replaced_events} detail={`${overview.replacements.replaced_by_events} predecessor event(s)`} />
-          <Stat label="By status" value={Object.entries(overview.by_status).map(([k, v]) => `${k}: ${v}`).join(" · ") || "—"} />
-          <Stat label="By lifecycle" value={Object.entries(overview.by_lifecycle).map(([k, v]) => `${k}: ${v}`).join(" · ") || "—"} />
-          <Stat label="By jurisdiction" value={Object.entries(overview.by_jurisdiction).map(([k, v]) => `${k}: ${v}`).join(" · ") || "—"} />
-          <Stat label="By MIME type" value={Object.entries(overview.by_mime_type).map(([k, v]) => `${k}: ${v}`).join(" · ") || "—"} />
+          <Stat label="By status" small title={Object.entries(overview.by_status).map(([k, v]) => `${k}: ${v}`).join(" · ")} value={Object.entries(overview.by_status).map(([k, v]) => `${k}: ${v}`).join(" · ") || "—"} />
+          <Stat label="By lifecycle" small title={Object.entries(overview.by_lifecycle).map(([k, v]) => `${k}: ${v}`).join(" · ")} value={Object.entries(overview.by_lifecycle).map(([k, v]) => `${k}: ${v}`).join(" · ") || "—"} />
+          <Stat label="By jurisdiction" small title={Object.entries(overview.by_jurisdiction).map(([k, v]) => `${k}: ${v}`).join(" · ")} value={Object.entries(overview.by_jurisdiction).map(([k, v]) => `${k}: ${v}`).join(" · ") || "—"} />
+          <Stat label="By MIME type" small title={Object.entries(overview.by_mime_type).map(([k, v]) => `${k}: ${v}`).join(" · ")} value={Object.entries(overview.by_mime_type).map(([k, v]) => `${mimeLabel(k)}: ${v}`).join(" · ") || "—"} />
         </div>
       )}
 
@@ -292,10 +334,49 @@ export default function ArtifactsView({ me }: { me: AdminMe }) {
             existing record instead of a duplicate.
           </p>
           <form onSubmit={submitUpload} className="mt-3 grid gap-3 sm:grid-cols-2">
-            <label className="block">
+            <div className="sm:col-span-2">
               <span className="text-xs font-medium text-slate-600">File (PDF, XLSX, JSON, CSV, TXT)</span>
-              <input ref={uploadFileRef} type="file" required className="mt-1 block w-full text-sm" />
-            </label>
+              <div
+                role="button"
+                tabIndex={0}
+                aria-label="Upload evidence document: drag and drop a file here, or activate to choose a file"
+                onClick={() => uploadFileRef.current?.click()}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    uploadFileRef.current?.click();
+                  }
+                }}
+                onDragEnter={(e) => { e.preventDefault(); setDragActive(true); }}
+                onDragOver={(e) => { e.preventDefault(); setDragActive(true); }}
+                onDragLeave={(e) => { e.preventDefault(); setDragActive(false); }}
+                onDrop={(e) => { e.preventDefault(); setDragActive(false); setUploadFiles(e.dataTransfer.files); }}
+                className={`mt-1 flex cursor-pointer flex-col items-center justify-center rounded-xl border-2 border-dashed px-4 py-8 text-center transition focus:ring-2 focus:ring-teal-200 focus:outline-none ${
+                  dragActive
+                    ? "border-teal-600 bg-teal-50"
+                    : "border-slate-300 bg-slate-50 hover:border-teal-500 hover:bg-teal-50/50"
+                }`}
+              >
+                <svg aria-hidden="true" className="h-8 w-8 text-teal-700" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.8}>
+                  <path strokeLinecap="round" strokeLinejoin="round" d="M7 16.5v2.25A2.25 2.25 0 0 0 9.25 21h5.5A2.25 2.25 0 0 0 17 18.75V16.5m-10-9 3-3m0 0 3 3m-3-3v12" />
+                </svg>
+                <p className="mt-2 max-w-full text-sm font-medium text-slate-800 [overflow-wrap:anywhere]">
+                  {uploadSelection ? uploadSelection.name : "Drag and drop your file here"}
+                </p>
+                <p className="mt-1 text-xs text-slate-500">
+                  {uploadSelection
+                    ? `${formatBytes(uploadSelection.size)} — click to choose a different file`
+                    : "or click to choose a file"}
+                </p>
+              </div>
+              <input
+                ref={uploadFileRef}
+                type="file"
+                aria-label="File (PDF, XLSX, JSON, CSV, TXT)"
+                className="sr-only"
+                onChange={(e) => setUploadFiles(e.target.files)}
+              />
+            </div>
             <label className="block">
               <span className="text-xs font-medium text-slate-600">Source ID (optional, explicit only)</span>
               <input name="source_id" placeholder="e.g. pib_pmbjp" className={inputCls} />

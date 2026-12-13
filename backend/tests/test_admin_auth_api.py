@@ -110,7 +110,7 @@ def invite_and_accept(client, service, super_client, email, roles, password=USER
     fresh = TestClient(app)
     accepted = fresh.post(
         "/api/admin/auth/accept-invitation",
-        json={"token": token, "password": password, "display_name": email.split("@")[0]},
+        json={"email": email, "token": token, "password": password, "display_name": email.split("@")[0]},
         headers=ORIGIN,
     )
     assert accepted.status_code == 200, accepted.text
@@ -269,12 +269,12 @@ def test_invitation_lifecycle_and_reuse_prevention(client, service):
     from app.main import app
     fresh = TestClient(app)
     accepted = fresh.post("/api/admin/auth/accept-invitation",
-                          json={"token": token, "password": USER_PW}, headers=ORIGIN)
+                          json={"email": "rev@example.org", "token": token, "password": USER_PW}, headers=ORIGIN)
     assert accepted.status_code == 200, accepted.text
     assert accepted.json()["roles"] == ["Data Reviewer"]
     # Consumed: reuse refused generically.
     reuse = fresh.post("/api/admin/auth/accept-invitation",
-                       json={"token": token, "password": USER_PW}, headers=ORIGIN)
+                       json={"email": "rev@example.org", "token": token, "password": USER_PW}, headers=ORIGIN)
     assert reuse.status_code == 401
     # Stored value is a hash, never the raw token.
     rows = sql("select token_hash from public.admin_invitations")
@@ -295,7 +295,7 @@ def test_invitation_expiry(client, service):
     from app.main import app
     fresh = TestClient(app)
     resp = fresh.post("/api/admin/auth/accept-invitation",
-                      json={"token": token, "password": USER_PW}, headers=ORIGIN)
+                      json={"email": "late@example.org", "token": token, "password": USER_PW}, headers=ORIGIN)
     assert resp.status_code == 401
 
 

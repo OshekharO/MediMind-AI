@@ -53,6 +53,39 @@ export async function adminLogin(email: string, password: string): Promise<Admin
   return rememberCsrf((await response.json()) as AdminMe);
 }
 
+export interface AcceptInvitationResult {
+  user: { id: string; email: string; display_name: string | null };
+  roles: string[];
+  permissions: string[];
+}
+
+// Phase 4.14.1: manual invitation acceptance. The backend re-validates the
+// email/token pair, expiry, revocation, and password policy; its safe
+// failure-class messages (401/422 detail) are surfaced verbatim. Neither
+// the token nor the password is stored anywhere by this client.
+export async function acceptInvitation(
+  email: string,
+  token: string,
+  password: string,
+): Promise<AcceptInvitationResult> {
+  const response = await adminFetch("/api/admin/auth/accept-invitation", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email, token, password }),
+  });
+  if (!response.ok) {
+    let detail: string | null = null;
+    try {
+      const body = (await response.json()) as { detail?: unknown };
+      if (body && typeof body.detail === "string") detail = body.detail;
+    } catch {
+      detail = null;
+    }
+    throw genericError(response.status, detail ?? "Invitation could not be accepted.");
+  }
+  return (await response.json()) as AcceptInvitationResult;
+}
+
 export async function fetchAdminMe(): Promise<AdminMe> {
   const response = await adminFetch("/api/admin/auth/me", { method: "GET" });
   if (!response.ok) {

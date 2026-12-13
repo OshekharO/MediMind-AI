@@ -124,7 +124,7 @@ def _actors(app_client, service):
     assert created.status_code == 201, created.text
     fresh = TestClient(app)
     accepted = fresh.post("/api/admin/auth/accept-invitation",
-                          json={"token": created.json()["invitation_token"], "password": USER_PW},
+                          json={"email": "data412@example.org", "token": created.json()["invitation_token"], "password": USER_PW},
                           headers=ORIGIN)
     assert accepted.status_code == 200, accepted.text
     reviewer_me = _login(fresh, "data412@example.org", USER_PW)

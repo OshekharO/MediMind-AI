@@ -95,7 +95,7 @@ def _invite_accept(super_client, email, roles, password=USER_PW):
     fresh = TestClient(app)
     accepted = fresh.post(
         "/api/admin/auth/accept-invitation",
-        json={"token": resp.json()["invitation_token"], "password": password,
+        json={"email": email, "token": resp.json()["invitation_token"], "password": password,
               "display_name": email.split("@")[0]},
         headers=ORIGIN,
     )
@@ -266,10 +266,10 @@ def test_invitation_revoke_and_resend_rotation(client, service):
 
     fresh = TestClient(app)
     old_try = fresh.post("/api/admin/auth/accept-invitation",
-                         json={"token": old_token, "password": USER_PW}, headers=ORIGIN)
+                         json={"email": "rotate413@example.org", "token": old_token, "password": USER_PW}, headers=ORIGIN)
     assert old_try.status_code == 401
     ok = fresh.post("/api/admin/auth/accept-invitation",
-                    json={"token": new_token, "password": USER_PW}, headers=ORIGIN)
+                    json={"email": "rotate413@example.org", "token": new_token, "password": USER_PW}, headers=ORIGIN)
     assert ok.status_code == 200, ok.text
 
     # Resending a consumed invitation conflicts.
@@ -292,7 +292,7 @@ def test_invitation_revoke_and_resend_rotation(client, service):
     assert again.status_code == 409
     dead = TestClient(app).post(
         "/api/admin/auth/accept-invitation",
-        json={"token": created2.json()["invitation_token"], "password": USER_PW}, headers=ORIGIN)
+        json={"email": "revoke413@example.org", "token": created2.json()["invitation_token"], "password": USER_PW}, headers=ORIGIN)
     assert dead.status_code == 401
 
 

@@ -46,7 +46,8 @@ export default function UsersView({ me }: { me: AdminMe }) {
   const [detail, setDetail] = useState<AdminUserDetail | null>(null);
   const [confirmAction, setConfirmAction] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [oneTimeToken, setOneTimeToken] = useState<{ label: string; token: string; expires: string } | null>(null);
+  const [oneTimeToken, setOneTimeToken] = useState<{ label: string; token: string; expires: string; roles: string[] } | null>(null);
+  const [tokenCopied, setTokenCopied] = useState(false);
 
   const [inviteEmail, setInviteEmail] = useState("");
   const [inviteRoles, setInviteRoles] = useState<string[]>([]);
@@ -125,6 +126,28 @@ export default function UsersView({ me }: { me: AdminMe }) {
     setList(list.includes(role) ? list.filter((r) => r !== role) : [...list, role]);
   }
 
+  // Copy the one-time token for manual delivery. The token stays only in
+  // component state; nothing is persisted to storage or logs.
+  async function copyToken(token: string) {
+    try {
+      await navigator.clipboard.writeText(token);
+      setTokenCopied(true);
+      return;
+    } catch {
+      const ta = document.createElement("textarea");
+      ta.value = token;
+      document.body.appendChild(ta);
+      ta.select();
+      try {
+        document.execCommand("copy");
+        setTokenCopied(true);
+      } catch {
+        setTokenCopied(false);
+      }
+      ta.remove();
+    }
+  }
+
   const isSelf = detail ? detail.id === me.user.id : false;
 
   return (
@@ -140,11 +163,20 @@ export default function UsersView({ me }: { me: AdminMe }) {
         <div className="mt-4 rounded-2xl border border-amber-300 bg-amber-50 p-4 text-sm text-amber-950">
           <p className="font-semibold">{oneTimeToken.label} — shown once, deliver it yourself to the invitee.</p>
           <p className="mt-1 break-all font-mono text-xs">{oneTimeToken.token}</p>
+          {oneTimeToken.roles.length > 0 && (
+            <p className="mt-1 text-xs">Assigned role{oneTimeToken.roles.length > 1 ? "s" : ""}: {oneTimeToken.roles.join(", ")}</p>
+          )}
           <p className="mt-1 text-xs">Expires {fmtDate(oneTimeToken.expires)}. No email is sent by MediMind; only the hash is stored server-side.</p>
-          <button type="button" onClick={() => setOneTimeToken(null)}
-            className="mt-2 rounded-lg border border-amber-300 bg-white px-3 py-1.5 text-xs font-medium text-amber-900 hover:bg-amber-100">
-            Hide token
-          </button>
+          <div className="mt-2 flex flex-wrap gap-2">
+            <button type="button" onClick={() => void copyToken(oneTimeToken.token)}
+              className="rounded-lg border border-amber-300 bg-white px-3 py-1.5 text-xs font-medium text-amber-900 hover:bg-amber-100">
+              {tokenCopied ? "Copied" : "Copy token"}
+            </button>
+            <button type="button" onClick={() => { setOneTimeToken(null); setTokenCopied(false); }}
+              className="rounded-lg border border-amber-300 bg-white px-3 py-1.5 text-xs font-medium text-amber-900 hover:bg-amber-100">
+              Hide token
+            </button>
+          </div>
         </div>
       )}
       {notice && <p role="status" className="mt-3 rounded-lg border border-teal-200 bg-teal-50 px-4 py-3 text-sm text-teal-900">{notice}</p>}
@@ -159,7 +191,8 @@ export default function UsersView({ me }: { me: AdminMe }) {
             e.preventDefault();
             act("Invitation created", async () => {
               const res = await createInvitation({ email: inviteEmail.trim(), roles: inviteRoles });
-              setOneTimeToken({ label: `Invitation for ${res.email}`, token: res.invitation_token, expires: res.expires_at });
+              setOneTimeToken({ label: `Invitation for ${res.email}`, token: res.invitation_token, expires: res.expires_at, roles: [...inviteRoles] });
+              setTokenCopied(false);
               setInviteEmail("");
               setInviteRoles([]);
             });
@@ -415,7 +448,8 @@ export default function UsersView({ me }: { me: AdminMe }) {
                     <button type="button" disabled={busy}
                       onClick={() => act("Invitation resent", async () => {
                         const res = await resendInvitation(inv.id);
-                        setOneTimeToken({ label: `New invitation for ${res.email} (previous token invalidated)`, token: res.invitation_token, expires: res.expires_at });
+                        setOneTimeToken({ label: `New invitation for ${res.email} (previous token invalidated)`, token: res.invitation_token, expires: res.expires_at, roles: [...inv.role_names] });
+                        setTokenCopied(false);
                       })}
                       className="rounded-lg border border-slate-300 px-2 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50">
                       Resend

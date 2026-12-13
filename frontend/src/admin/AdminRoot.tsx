@@ -5,6 +5,7 @@
 // /api/admin/auth/me returns and never treats frontend state as security.
 
 import { useCallback, useEffect, useState, type FormEvent } from "react";
+import AcceptInvitation from "./AcceptInvitation";
 import Dashboard from "./Dashboard";
 import { adminLogin, adminLogout, fetchAdminMe, type AdminMe } from "./api";
 
@@ -76,6 +77,13 @@ export default function AdminRoot() {
         setNotice("Your session has expired. Please sign in again.");
       });
   }, []);
+
+  // Phase 4.14.1: /admin/accept-invitation is public (pre-authentication).
+  // It renders regardless of session phase; the backend validates the
+  // email/token pair on submit. Placed after all hooks.
+  if (window.location.pathname.startsWith("/admin/accept-invitation")) {
+    return <AcceptInvitation />;
+  }
 
   if (phase === "checking") {
     return (
@@ -161,6 +169,14 @@ export default function AdminRoot() {
             {signingIn ? "Signing in…" : "Sign in"}
           </button>
         </form>
+        <p className="mt-4 text-sm">
+          <a
+            href="/admin/accept-invitation"
+            className="font-medium text-teal-700 underline hover:text-teal-800"
+          >
+            Don’t have an account? Accept an invitation
+          </a>
+        </p>
         <p className="mt-4 text-xs text-slate-500">
           If this is a medical emergency, call 112 (India) or go to the nearest hospital now.
         </p>
