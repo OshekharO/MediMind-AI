@@ -26,6 +26,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from app.ingestion.normalizer import normalize_name
 from app.ingestion.source_registry import (
     USAGE_EXCLUDED,
     USAGE_MANUAL_ONLY,
@@ -33,6 +34,21 @@ from app.ingestion.source_registry import (
     USAGE_SUPPORTED,
     get_source,
 )
+
+
+def ingredient_identity_match(spl_ingredient_name: str | None,
+                              candidate_normalized_names) -> bool:
+    """Strict identity association for acquired documents (Phase 4.22).
+
+    Matches only on exact normalized ingredient-name equality. Salt forms
+    (e.g. SPL 'CETIRIZINE HYDROCHLORIDE' vs staged 'cetirizine') deliberately
+    do NOT match: salt stripping would be inference, so such documents stay
+    unresolved acquisition candidates until a reviewer decides.
+    """
+    if not spl_ingredient_name:
+        return False
+    target = normalize_name(spl_ingredient_name)
+    return any(target == normalize_name(str(c)) for c in candidate_normalized_names)
 
 ACQUISITION_SCOPES = ("store", "extract")
 

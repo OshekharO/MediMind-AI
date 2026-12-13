@@ -126,6 +126,22 @@ def sniff_mime(content: bytes, filename: str) -> str:
         raise ArtifactValidationFailed("content is not valid UTF-8 text") from exc
     stripped = text.lstrip()
     if stripped.startswith("<"):
+        # Phase 4.22 narrow exception: genuine HL7 SPL documents (DailyMed)
+        # are legitimate clinical evidence. Accept ONLY a well-formed XML
+        # document in the HL7 v3 namespace with a document/ClinicalDocument
+        # root (real SPLs use lowercase <document>), no DOCTYPE (no
+        # entity-expansion surface), under a .xml filename. All other
+        # HTML/XML-shaped uploads stay rejected.
+        if ext == ".xml" and "<!DOCTYPE" not in text[:4096].upper():
+            try:
+                import xml.etree.ElementTree as _ET
+
+                root = _ET.fromstring(content)
+            except Exception as exc:
+                raise ArtifactValidationFailed("malformed XML document") from exc
+            local = root.tag.rsplit("}", 1)[-1]
+            if root.tag.startswith("{urn:hl7-org:v3}") and local in ("document", "ClinicalDocument"):
+                return "application/xml"
         raise ArtifactValidationFailed("HTML/XML uploads are not accepted as evidence")
     if ext == ".json":
         try:
