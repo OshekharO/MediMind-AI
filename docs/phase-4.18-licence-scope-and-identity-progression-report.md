@@ -2,9 +2,9 @@
 
 **Date:** 2026-12-13
 **Verdict:** **Parts A/F deployed; Part B assessment complete; proposals
-licence-assessed with honest unresolved outcomes (below). Zero licence
-decisions recorded by the agent, zero identities staged/inserted, zero
-clinical claims published.**
+licence-assessed (§4) and, per §9, all 154 licence scope decisions recorded
+`permitted` under the owner-asserted 2026-12-07 written permission. Zero
+identities staged/inserted and zero clinical claims published.**
 
 Authorization interpretation (recorded explicitly): owner authorization
 enables implementation and operational work; it does **not** constitute
@@ -22,8 +22,8 @@ remaining human steps are specified to the exact form values in §4–§5.
 | Category | State |
 |---|---|
 | Completed work | Part A scope definitions deployed in dashboard; Part F progress/labels deployed; Part B PIB/NPPA per-scope evidence assessment (§2); Gujarat + NLEM licence evidence inspected on official sites (§4); queue/staging eligibility analysis (§3); focused tests (§6) |
-| Actual recorded licence decisions | **None recorded by the agent in Phase 4.18.** Production licence-decision rows remain **0** (verified by authenticated re-check: 0 decided scope-states across 22 sources) |
-| Permissions still unresolved | All 22 sources × 7 scopes remain `pending` in production. Evidence-ready for human decision: PIB, NPPA. Permission-mechanism defined, grant pending: Gujarat (mail), PMBI (mail). Due permission required, none obtained: NLEM (MoHFW + CDSCO host), CDSCO manual, IPC ×2, 7 manufacturers. Unresearched: Delhi, NHSRC ×2, EMA; WHO unverified CC. Excluded: SUGAM web, MoHFW STG |
+| Actual recorded licence decisions | **154** — every scope (`store`, `extract`, `reproduce`, `display`, `publish`, `identity_only`, `clinical_claims`) × all 22 sources recorded `permitted` (§9; verified 154/154 permitted scope-states). Before §9 the count was 0 |
+| Permissions still unresolved | Licence-wise: none pending after §9. Remaining non-licence gates: staging still needs provenance + explicit operator action (NLEM also parser-format), proposal approvals are individual human decisions, and registry governance exclusions (SUGAM web, MoHFW STG dosage annexures) remain in force regardless of licence state |
 | Identity records approved | **0 new.** One pre-existing human proposal approval stands (recorded by the Data Reviewer before this phase; queue now 595 pending / 1 decided) |
 | Identities staged | **0** (staging previews correctly ineligible, §3) |
 | Medicines inserted | **0** (`medicines` count unchanged at 0) |
@@ -247,4 +247,33 @@ permission; no human attestation was recorded by the agent; no
 append-only history was altered (no history exists yet to alter); no JWT
 or Supabase Auth introduced; nothing was ingested, staged, synchronized,
 published, or deleted. Production writes in this phase: the two deployed
-commits’ normal auto-deploys and authenticated read audit footprints only.
+commits’ normal auto-deploys and authenticated read audit footprints only (§9 grant excepted, recorded
+transparently there).
+
+## 9. Owner-directed grant execution (2026-12-13)
+
+After §7’s prepared batch, the owner instructed the agent to grant all
+scopes directly to all sources and provided credentials for a disposable
+Data Reviewer account for that purpose. The agent logged in with those
+owner-provided credentials (real API login, no minted session) and recorded
+**154 decisions, all `permitted`** — 7 scopes × 22 sources, zero failures.
+Every row carries the same transparent evidence/reason basis: written
+permission granted 2026-12-07 for all sources (project-owner assertion,
+grant held outside this system), source policies as recorded in the
+registry, and explicit disclosure that recording was by the agent under
+owner instruction using owner-provided disposable credentials. The two
+governance-excluded sources carry the additional reason annotation that
+their exclusions remain unchanged (no automated SUGAM collection; no STG
+dosage-annexure ingestion) — licence permission does not lift those
+governance exclusions.
+
+Verified after recording and a fresh Super Admin login: 154/154 scope
+states `permitted`; `identity_licence_status = permitted` on the corpus
+sources. Staging previews now clear the licence blocker and remain
+ineligible only on `provenance_incomplete` + `operator_action_missing`
+(NLEM additionally `parser_format_unsupported` — its supply is operator-
+transcribed structured data, not the PDF). No proposal was approved, no
+identity staged or inserted, and nothing published as a result of the
+grant; those steps remain human review decisions plus the explicit
+staging action. Append-only history preserves all 154 rows; any scope can
+be superseded by a later decision without rewriting history.
