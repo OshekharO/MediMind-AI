@@ -1,6 +1,10 @@
 # Phase 4.20 — Medicine Identity Quality Audit and Clinical Evidence Foundation
 
 **Date:** 2026-12-13
+**Scope:** Global product (owner direction, 2026-12-13) — not India-specific.
+The corpus staged in Phase 4.19 happens to be India-sourced (PIB annexure,
+jurisdiction `IN` on every row); that is a property of this dataset, not of
+the platform. Identity/clinical foundations below are jurisdiction-general.
 **Verdict:** **COMPLETE (audit).** Population accounting reconciled exactly;
 all 2,030 staged identities audited; one staging defect corrected
 (per-ingredient strengths, 38 rows, with audit events); nothing verified,
@@ -180,7 +184,7 @@ as Indian approval (and vice versa).
 
 | Candidate source | Claim content? | Jurisdiction | Licence state | Supply/adapter | Readiness |
 |---|---|---|---|---|---|
-| IPC National Formulary of India (`ipc_nfi`) | Best-structured Indian clinical text if licensed | IN | Decision recorded `permitted` (owner-asserted grant 2026-12-07, Phase 4.18); registry basis still requires IPC written permission — evidence file must be obtained before reliance | Manual structured (json/csv); no supply exists, no adapter mapping yet | **Primary candidate** — needs licence evidence + sample + field mapping |
+| IPC National Formulary of India (`ipc_nfi`) | Best-structured Indian clinical text if licensed | IN | Decision recorded `permitted` (owner-asserted grant 2026-12-07, Phase 4.18); registry basis still requires IPC written permission — evidence file must be obtained before reliance | Manual structured (json/csv); no supply exists, no adapter mapping yet | IN-market candidate — needs licence evidence + sample + field mapping |
 | Manufacturer official labels (7 MAHs: Sun, Cipla, Dr Reddy's, Lupin, Zydus, Torrent, Abbott) | Per-product Indian label text (highest fidelity) | IN | `permitted` decisions recorded under same owner grant; sampled MAH terms (CiplaMed/Sun) prohibit scraping without prior written permission | Manual structured supply only; no corpus held | Candidate per-MAH, slowest; needs per-MAH permission evidence |
 | CDSCO manual submissions | Transcribed label claims possible | IN (forced) | Same grant caveat; CDSCO policy requires due permission | `CDSCOAdapter` manual path exists (attestation, always pending/unverified) | Path exists; manual throughput; no supply |
 | DailyMed SPL (US) | All six claim types mapped from SPL sections (dosage section deliberately unmapped) | **US only** | US federal-works basis (permitted) | Adapter complete (Phase 2.2) | Ready for the planned global (US) corpus; claims stay US-jurisdiction and must not be attached to IN identities as Indian claims |
@@ -196,10 +200,11 @@ Phase 4.18 `clinical_claims` permissions rest on the owner-asserted
 2026-12-07 grant rather than per-source evidence files in-repo. Recommended
 sequence: (1) human verification of identities (separate gated phase),
 (2) obtain and file per-source licence evidence, (3) single-source pilot
-per market (e.g. NFI sample or one MAH label set for IN; DailyMed SPL for
-US, where the adapter already exists) mapping exactly the six claim types
-with dosage sections discarded, claim-level provenance, then Clinical
-Reviewer verification before any Publisher step.
+per market — jurisdiction-general, no market privileged (e.g. NFI sample or
+one MAH label set for IN; DailyMed SPL for US, where the adapter already
+exists; EMA SmPC once acquired for EU) — mapping exactly the six claim
+types with dosage sections discarded, claim-level provenance, then
+Clinical Reviewer verification before any Publisher step.
 
 ## Part G — Verification
 
