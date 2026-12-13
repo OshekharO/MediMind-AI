@@ -40,6 +40,7 @@ MIGRATIONS = [
     "20261212240000_phase49_evidence_artifacts.sql",
     "20261212250000_phase491_supabase_storage_provider.sql",
     "20261212260000_phase410_artifact_lifecycle.sql",
+    "20261212270000_phase412_source_registry_provenance.sql",
 ]
 DSN = os.environ.get(
     "MEDIMIND_REHEARSAL_DATABASE_URL",
@@ -511,7 +512,7 @@ def main():
         " join public.admin_roles r on r.id=rp.role_id where r.name='Super Admin')"
     )
     roles_count, super_perms = cur.fetchone()
-    check("admin-seed-roles-permissions", roles_count == 5 and super_perms == 11,
+    check("admin-seed-roles-permissions", roles_count == 5 and super_perms == 12,
           f"(roles={roles_count}, super_admin_permissions={super_perms})")
     cur.execute("set role anon")
     expect_error(cur, "rls-anon-no-access-admin-users", "select id from public.admin_users")
@@ -657,6 +658,101 @@ def main():
         " values (%s,%s,'bogus_event')",
         (probe_artifact_id, probe_user_id),
     )
+
+    # --- Phase 4.12 source registry / licence / provenance probes ---
+    cur.execute("select count(*) from public.sources")
+    check("phase412-sources-seeded-22", cur.fetchone()[0] == 22)
+    cur.execute(
+        "select jurisdiction, usage from public.sources where source_id in"
+        " ('who_eml_2025','ema_medicines','nhsrc_aam_shc_eml','nhsrc_aam_phc_uphc_eml')"
+        " order by source_id"
+    )
+    check(
+        "phase412-new-source-classifications",
+        cur.fetchall() == [
+            ("EU", "permission_required"),
+            ("IN", "permission_required"),
+            ("IN", "permission_required"),
+            ("GLOBAL", "permission_required"),
+        ],
+    )
+    cur.execute("select jurisdiction from public.sources where source_id='who_eml_2025'")
+    check("phase412-who-global", cur.fetchone()[0] == "GLOBAL")
+    cur.execute("select jurisdiction from public.sources where source_id='ema_medicines'")
+    check("phase412-ema-eu", cur.fetchone()[0] == "EU")
+    cur.execute(
+        "select count(*) from public.sources where jurisdiction='IN'"
+    )
+    check("phase412-twenty-indian-sources", cur.fetchone()[0] == 20)
+    # Pre-existing probe artifact stays unresolved (NULL) after migration 18.
+    cur.execute("select source_id from public.evidence_artifacts where id=%s", (probe_artifact_id,))
+    check("phase412-unmatched-artifact-source-null", cur.fetchone()[0] is None)
+    # Valid FK assignment works; bogus source rejected by FK.
+    cur.execute(
+        "update public.evidence_artifacts set source_id='pib_pmbjp' where id=%s",
+        (probe_artifact_id,),
+    )
+    check("phase412-artifact-source-fk-accepts", True)
+    expect_error(
+        cur, "phase412-artifact-source-fk-rejects-bogus",
+        "update public.evidence_artifacts set source_id='bogus_source' where id=%s",
+        (probe_artifact_id,),
+    )
+    cur.execute(
+        "insert into public.evidence_artifact_events (artifact_id, actor_id, event_type)"
+        " values (%s,%s,'source_assigned') returning id",
+        (probe_artifact_id, probe_user_id),
+    )
+    check("phase412-source-assigned-event-accepted", cur.fetchone()[0] is not None)
+    # Licence decisions: valid insert, append-only, FK/scope/decision checks.
+    cur.execute(
+        "insert into public.source_licence_decisions"
+        " (source_id, scope, decision, evidence_reference, reason, reviewer_id)"
+        " values ('gujarat_edl','identity_only','permitted','rehearsal evidence','rehearsal probe',%s)"
+        " returning id",
+        (probe_user_id,),
+    )
+    licence_probe_id = cur.fetchone()[0]
+    check("phase412-licence-decision-insert", licence_probe_id is not None)
+    expect_error(
+        cur, "phase412-licence-decisions-append-only",
+        "update public.source_licence_decisions set decision='not_permitted' where id=%s",
+        (licence_probe_id,),
+    )
+    expect_error(
+        cur, "phase412-licence-decision-bad-scope",
+        "insert into public.source_licence_decisions"
+        " (source_id, scope, decision, evidence_reference, reason)"
+        " values ('gujarat_edl','bogus_scope','permitted','e','r')",
+    )
+    expect_error(
+        cur, "phase412-licence-decision-unknown-source",
+        "insert into public.source_licence_decisions"
+        " (source_id, scope, decision, evidence_reference, reason)"
+        " values ('bogus_source','identity_only','permitted','e','r')",
+    )
+    expect_error(
+        cur, "phase412-source-bad-jurisdiction",
+        "insert into public.sources (source_id, display_name, publisher, jurisdiction,"
+        " source_type, usage) values ('bogus_src','X','Y','XX','regulator','supported')",
+    )
+    cur.execute(
+        "select r.name from public.admin_role_permissions rp"
+        " join public.admin_roles r on r.id=rp.role_id"
+        " join public.admin_permissions p on p.id=rp.permission_id"
+        " where p.name='review.queue.sync'"
+    )
+    check(
+        "phase412-sync-permission-super-admin-only",
+        [r[0] for r in cur.fetchall()] == ["Super Admin"],
+    )
+    cur.execute("set role anon")
+    expect_error(cur, "rls-anon-no-access-sources", "select source_id from public.sources")
+    expect_error(
+        cur, "rls-anon-no-access-licence-decisions",
+        "select id from public.source_licence_decisions",
+    )
+    cur.execute("reset role")
 
     failed = [name for name, ok in results if not ok]
     print(f"SUMMARY: {len(results) - len(failed)}/{len(results)} checks passed; failures={failed}")

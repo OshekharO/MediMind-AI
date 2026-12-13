@@ -399,7 +399,8 @@ class ArtifactService:
                *, expected_sha256: str | None = None, source_url: str = "",
                source_organisation: str = "", document_title: str = "",
                publication_date: str | None = None, retrieved_at: str | None = None,
-               jurisdiction: str = "IN", purpose: str = "evidence") -> dict:
+               jurisdiction: str = "IN", purpose: str = "evidence",
+               source_id: str | None = None) -> dict:
         if not content:
             raise ArtifactValidationFailed("empty file")
         if len(content) > self.max_bytes:
@@ -417,6 +418,18 @@ class ArtifactService:
         if purpose_norm not in ARTIFACT_PURPOSES:
             raise ArtifactValidationFailed(
                 "purpose must be 'evidence' or 'synthetic_test'")
+        # Phase 4.12 R1: optional explicit artifact-to-source assignment
+        # at upload. Validated against the registry; the DB FK enforces
+        # it again. Never inferred from filename/organisation/URL.
+        source_norm = (source_id or "").strip().lower() or None
+        if source_norm is not None:
+            from app.ingestion.source_registry import get_source
+
+            try:
+                get_source(source_norm)
+            except KeyError as exc:
+                raise ArtifactValidationFailed(
+                    f"unknown source_id {source_norm!r}") from exc
         object_key = f"artifacts/{sha}/{uuid.uuid4()}"
         with self._connect() as conn:
             with conn.cursor() as cur:
@@ -427,9 +440,14 @@ class ArtifactService:
                     # Content identity wins: the stored row's purpose is the
                     # first writer's. A mismatched requested purpose is
                     # recorded in the event detail, never silently applied.
+                    # Same for source_id (Phase 4.12): duplicates never
+                    # re-point the source; use the explicit assignment
+                    # endpoint with a reason instead.
                     self._event(cur, existing["id"], actor_id, "duplicate_upload",
                                 {"filename": safe_name,
-                                 "requested_purpose": purpose_norm})
+                                 "requested_purpose": purpose_norm,
+                                 "requested_source_id": source_norm,
+                                 "stored_source_id": existing.get("source_id")})
                     conn.commit()
                     result = _public_row(existing)
                     result["created"] = False
@@ -447,14 +465,14 @@ class ArtifactService:
                     " (sha256, original_filename, storage_provider, object_key, mime_type,"
                     "  file_size_bytes, source_url, source_organisation, document_title,"
                     "  publication_date, retrieved_at, jurisdiction, status, expected_sha256,"
-                    "  uploaded_by, verified_at, artifact_purpose)"
+                    "  uploaded_by, verified_at, artifact_purpose, source_id)"
                     " values (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s::date,%s::timestamptz,%s,%s,%s,%s,"
-                    "  case when %s='verified' then now() end, %s)"
+                    "  case when %s='verified' then now() end, %s, %s)"
                     " returning *",
                     (sha, safe_name, self.store.name, object_key, mime, len(content),
                      source_url, source_organisation, document_title,
                      publication_date, retrieved_at, jurisdiction, status, expected,
-                     actor_id, status, purpose_norm),
+                     actor_id, status, purpose_norm, source_norm),
                 )
                 row = cur.fetchone()
                 self._event(cur, row["id"], actor_id, "uploaded",
@@ -488,13 +506,16 @@ class ArtifactService:
         return _public_row(row) if row else None
 
     def list_artifacts(self, status: str | None = None, limit: int = 100,
-                       offset: int = 0) -> dict:
+                       offset: int = 0, source_id: str | None = None) -> dict:
         limit = max(1, min(limit, 500))
         offset = max(0, offset)
         clauses, params = [], []
         if status:
             clauses.append("status=%s")
             params.append(status)
+        if source_id:
+            clauses.append("source_id=%s")
+            params.append(source_id)
         where = f"where {' and '.join(clauses)}" if clauses else ""
         with self._connect() as conn:
             with conn.cursor() as cur:
@@ -598,6 +619,68 @@ class ArtifactService:
         return {"artifact_id": str(artifact_id), "item_id": item_id,
                 "locator": locator or "", "created": bool(inserted)}
 
+    def assign_source(self, artifact_id: str, source_id: str, actor_id=None,
+                      reason: str = "") -> dict:
+        """Phase 4.12 R1: controlled, auditable artifact-to-source assignment.
+
+        Explicit operator action only (validated source, mandatory
+        reason for any change, append-only `source_assigned` event with
+        the previous value). Re-assigning the same source is an
+        idempotent no-op. Removed artifacts (incl. the B7 tombstone)
+        can never be assigned: their metadata is sealed. Resolution is
+        never inferred from filename/organisation/URL similarity.
+        """
+        aid = self._parse_uuid(artifact_id)
+        if aid is None:
+            raise ArtifactNotFound("artifact not found")
+        source_norm = (source_id or "").strip().lower()
+        if not source_norm:
+            raise ArtifactValidationFailed("source_id is required")
+        from app.ingestion.source_registry import get_source
+
+        try:
+            get_source(source_norm)
+        except KeyError as exc:
+            raise ArtifactValidationFailed(
+                f"unknown source_id {source_norm!r}") from exc
+        reason_clean = (reason or "").strip()
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "select * from public.evidence_artifacts where id=%s for update",
+                    (str(aid),))
+                row = cur.fetchone()
+                if row is None:
+                    raise ArtifactNotFound("artifact not found")
+                if row.get("lifecycle_status") == "removed":
+                    raise ArtifactConflict(
+                        "a removed artifact cannot be assigned a source")
+                previous = row.get("source_id")
+                if previous == source_norm:
+                    conn.commit()
+                    result = _public_row(row)
+                    result.update({"assigned": False, "idempotent_replay": True,
+                                   "previous_source_id": previous})
+                    return result
+                if not reason_clean:
+                    raise ArtifactValidationFailed(
+                        "a reason is required to assign/change an artifact source")
+                cur.execute(
+                    "update public.evidence_artifacts"
+                    " set source_id=%s, updated_at=now() where id=%s",
+                    (source_norm, row["id"]))
+                self._event(cur, row["id"], actor_id, "source_assigned", {
+                    "source_id": source_norm,
+                    "previous_source_id": previous,
+                    "method": "admin_api",
+                    "reason": reason_clean,
+                })
+                conn.commit()
+        result = _public_row({**row, "source_id": source_norm})
+        result.update({"assigned": True, "idempotent_replay": False,
+                       "previous_source_id": previous})
+        return result
+
     def item_artifacts(self, item_id: str) -> list[dict]:
         with self._connect() as conn:
             with conn.cursor() as cur:
@@ -624,8 +707,24 @@ class ArtifactService:
                 cur.execute(
                     "select id, sha256 from public.evidence_artifacts where status='hash_mismatch'")
                 mismatched = [{"id": str(r["id"]), "sha256": r["sha256"]} for r in cur.fetchall()]
+                # Phase 4.12 R6: per-source counts + unresolved associations
+                # (active artifacts with no source are explicit gaps, never
+                # silently inferred). Removed tombstones excluded.
+                cur.execute(
+                    "select coalesce(source_id, '') as sid, count(*) as n"
+                    " from public.evidence_artifacts where lifecycle_status <> 'removed'"
+                    " group by source_id")
+                by_source: dict[str, int] = {}
+                unresolved_source_count = 0
+                for r in cur.fetchall():
+                    if r["sid"]:
+                        by_source[r["sid"]] = int(r["n"])
+                    else:
+                        unresolved_source_count = int(r["n"])
         return {"by_status": by_status, "by_lifecycle": by_lifecycle,
-                "missing": missing, "hash_mismatch": mismatched}
+                "missing": missing, "hash_mismatch": mismatched,
+                "by_source": by_source,
+                "unresolved_source_count": unresolved_source_count}
 
     def reconcile(self, actor_id=None) -> dict:
         with self._connect() as conn:

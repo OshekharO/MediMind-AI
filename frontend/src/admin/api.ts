@@ -99,6 +99,13 @@ export interface ReviewSummary {
     item_id: string; item_type: string; decision: string;
     actor_email: string; decided_at: string | null;
   }>;
+  // Phase 4.12 R5: read-only sync status (GETs never write). Present
+  // when the backend reports queue reconciliation state.
+  queue_sync?: {
+    file_available: boolean; file_total: number; db_total: number;
+    new_items: number; existing_unchanged: number; conflicts: string[];
+    file_error?: string;
+  };
 }
 
 export interface ReviewItemSummary {
@@ -140,10 +147,32 @@ export interface ReviewEvidence {
   note?: string;
 }
 
+export interface LicenceScopeStatus {
+  decision: string; // permitted | not_permitted | pending
+  evidence_reference?: string;
+  reason?: string;
+  reviewer_email?: string | null;
+  decided_at?: string | null;
+}
+
 export interface SourceEntry {
   source_id: string; display_name: string; publisher: string; jurisdiction: string;
   source_type: string; usage: string; licence_basis: string; formats: string[];
   homepage: string; notes: string;
+  // Phase 4.12 enriched fields (optional for backward compatibility).
+  canonical_url?: string;
+  publication_date?: string | null;
+  artifact_count?: number;
+  identity_licence_status?: string;
+  licence_by_scope?: Record<string, LicenceScopeStatus>;
+}
+
+export interface SourcesResponse {
+  sources: SourceEntry[];
+  total: number;
+  eligibility_blockers: SourceEntry[];
+  licence_blockers: SourceEntry[];
+  unresolved_artifact_count: number;
 }
 
 async function jget<T>(path: string): Promise<T> {
@@ -219,8 +248,41 @@ export function runApplyPreview(): Promise<Record<string, unknown>> {
   return jpost<Record<string, unknown>>("/api/admin/review/apply-preview");
 }
 
-export function fetchSources(): Promise<{ sources: SourceEntry[]; eligibility_blockers: SourceEntry[] }> {
+export function fetchSources(): Promise<SourcesResponse> {
   return jget("/api/admin/sources");
+}
+
+// Phase 4.12 R5: explicit queue sync (the ONLY sync path). dry_run
+// writes nothing; backend permission `review.queue.sync` is enforced
+// server-side regardless of what this client shows.
+export function syncReviewQueue(payload: { dry_run: boolean; expected_count?: number }): Promise<Record<string, unknown>> {
+  return jpost("/api/admin/review/sync", payload);
+}
+
+// Phase 4.12 R3: append-only licence decisions. No reviewer identity in
+// the payload -- the backend derives it from the session.
+export function recordLicenceDecision(
+  sourceId: string,
+  payload: { scope: string; decision: string; evidence_reference: string; reason: string },
+): Promise<Record<string, unknown>> {
+  return jpost(`/api/admin/sources/${encodeURIComponent(sourceId)}/licence-decisions`, payload);
+}
+
+// Phase 4.12 R7: read-only staging-gate report (blockers listed).
+export function fetchStagingReadiness(
+  sourceId: string,
+  artifactId?: string,
+): Promise<Record<string, unknown>> {
+  const query = artifactId ? `?artifact_id=${encodeURIComponent(artifactId)}` : "";
+  return jget(`/api/admin/sources/${encodeURIComponent(sourceId)}/staging-readiness${query}`);
+}
+
+// Phase 4.12 R1: explicit artifact-to-source assignment (audited).
+export function assignArtifactSource(
+  artifactId: string,
+  payload: { source_id: string; reason: string },
+): Promise<Record<string, unknown>> {
+  return jpost(`/api/admin/artifacts/${encodeURIComponent(artifactId)}/source`, payload);
 }
 
 // --- Phase 4.9 hosted evidence artifacts (backend-mediated only) ---
@@ -243,6 +305,9 @@ export interface ArtifactEntry {
   verified_at: string | null;
   created_at: string;
   locator?: string;
+  // Phase 4.12 R1: durable artifact-to-source association (null = unresolved).
+  source_id?: string | null;
+  lifecycle_status?: string;
 }
 
 export function fetchItemArtifacts(itemId: string): Promise<{ item_id: string; artifacts: ArtifactEntry[] }> {

@@ -27,8 +27,16 @@ from app.admin.review_service import (
     IdempotencyConflict,
     ReviewNotFound,
     ReviewService,
+    ReviewSyncConflict,
+    ReviewSyncValidationFailed,
     ReviewValidationFailed,
     VersionConflict,
+)
+from app.admin.source_service import (
+    SourceConflict,
+    SourceNotFound,
+    SourceService,
+    SourceValidationFailed,
 )
 from app.admin.router import (
     NOT_CONFIGURED,
@@ -40,7 +48,6 @@ from app.admin.router import (
     require_permission,
 )
 from app.config import get_settings
-from app.ingestion.source_registry import list_sources
 
 review_router = APIRouter(prefix="/api/admin/review", tags=["admin-review"])
 sources_router = APIRouter(prefix="/api/admin", tags=["admin-sources"])
@@ -56,6 +63,18 @@ def get_review_service() -> ReviewService:
     if not settings.database_url:
         raise HTTPException(status_code=503, detail=NOT_CONFIGURED)
     return _review_service_for(settings.database_url)
+
+
+@lru_cache(maxsize=4)
+def _source_service_for(database_url: str) -> SourceService:
+    return SourceService(database_url)
+
+
+def get_source_service() -> SourceService:
+    settings = get_settings()
+    if not settings.database_url:
+        raise HTTPException(status_code=503, detail=NOT_CONFIGURED)
+    return _source_service_for(settings.database_url)
 
 
 class DecisionRequest(BaseModel):
@@ -153,10 +172,95 @@ def apply_preview(actor: Actor = Depends(require_permission("review.identity.dec
     return service.apply_preview()
 
 
+class SyncRequest(BaseModel):
+    dry_run: bool = False
+    expected_count: int | None = Field(default=None, ge=0)
+
+
+@review_router.post("/sync")
+def sync_review_queue(payload: SyncRequest,
+                      actor: Actor = Depends(require_permission("review.queue.sync")),
+                      _: Actor = Depends(csrf_protect),
+                      service: ReviewService = Depends(get_review_service)) -> dict:
+    """Phase 4.12 R5: the ONLY sync path. Explicit, permissioned
+    (`review.queue.sync`), CSRF+Origin protected, insert-if-missing,
+    decisions never overwritten. `dry_run` writes nothing."""
+    if payload.dry_run:
+        return {"dry_run": True, **service.preview_sync()}
+    try:
+        result = service.sync_items_explicit(expected_count=payload.expected_count)
+    except ReviewSyncValidationFailed as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    except ReviewSyncConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    return {"dry_run": False, **result}
+
+
 @sources_router.get("/sources")
-def sources(actor: Actor = Depends(require_permission("records.view"))) -> dict:
-    """Read-only registry view. Modifications require sources.manage and are
-    not exposed by any endpoint in this phase."""
-    entries = [d.to_dict() for d in list_sources()]
-    blockers = [e for e in entries if e["usage"] != "supported"]
-    return {"sources": entries, "total": len(entries), "eligibility_blockers": blockers}
+def sources(actor: Actor = Depends(require_permission("records.view")),
+            service: SourceService = Depends(get_source_service)) -> dict:
+    """Enriched registry view (Phase 4.12): classifications plus, per
+    source, the latest human licence decision per scope (pending when
+    none recorded) and active artifact counts. Read-only."""
+    return service.list_sources_enriched()
+
+
+class LicenceDecisionRequest(BaseModel):
+    scope: str = Field(max_length=32)
+    decision: str = Field(max_length=32)
+    evidence_reference: str = Field(max_length=1000)
+    reason: str = Field(max_length=2000)
+
+
+def _source_not_found() -> HTTPException:
+    return HTTPException(status_code=404, detail="Source not found.")
+
+
+@sources_router.get("/sources/{source_id}/licence-decisions")
+def licence_history(source_id: str,
+                    actor: Actor = Depends(require_permission("records.view")),
+                    service: SourceService = Depends(get_source_service)) -> dict:
+    try:
+        return service.licence_history(source_id)
+    except SourceNotFound:
+        raise _source_not_found()
+
+
+@sources_router.post("/sources/{source_id}/licence-decisions", status_code=201)
+def record_licence_decision(source_id: str, payload: LicenceDecisionRequest,
+                            request: Request,
+                            actor: Actor = Depends(require_permission("sources.manage")),
+                            _: Actor = Depends(csrf_protect),
+                            service: SourceService = Depends(get_source_service)) -> dict:
+    """Append-only human licence decision. Reviewer identity comes from
+    the session only. The uploader/registrar of the source cannot
+    decide (self-approval fails closed, 409)."""
+    try:
+        return service.record_licence_decision(
+            actor, source_id, payload.scope, payload.decision,
+            payload.evidence_reference, payload.reason,
+            correlation_id=_correlation_id(request),
+        )
+    except SourceNotFound:
+        raise _source_not_found()
+    except SourceValidationFailed as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    except SourceConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+
+
+@sources_router.get("/sources/{source_id}/staging-readiness")
+def staging_readiness(source_id: str, artifact_id: str | None = None,
+                      operator_action: str = "",
+                      provenance_complete: bool = False,
+                      actor: Actor = Depends(require_permission("records.view")),
+                      service: SourceService = Depends(get_source_service)) -> dict:
+    """Phase 4.12 R7 gate report (read-only): every unmet condition is a
+    named blocker. Passing readiness stages nothing by itself."""
+    try:
+        return service.staging_readiness(
+            source_id, artifact_id=artifact_id,
+            operator_action=operator_action,
+            provenance_complete=provenance_complete)
+    except SourceNotFound:
+        raise _source_not_found()

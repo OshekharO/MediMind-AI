@@ -185,7 +185,7 @@ def cmd_sync_db(args) -> int:
     """
     import os as _os
 
-    from app.admin.review_service import ReviewService
+    from app.admin.review_service import ReviewService, ReviewSyncConflict, ReviewSyncValidationFailed
 
     # Require an explicit DATABASE_URL in the process environment. Never
     # fall back to settings/.env files: silently syncing against whichever
@@ -196,10 +196,18 @@ def cmd_sync_db(args) -> int:
         raise ValueError("DATABASE_URL must be set explicitly in the environment for sync-db")
     service = ReviewService(database_url)
     try:
-        inserted = service.sync_items_from_file()
+        if getattr(args, "dry_run", False):
+            # Phase 4.12 R5: dry-run reconciles and writes nothing.
+            _emit({"dry_run": True, **service.preview_sync()})
+            return 0
+        result = service.sync_items_explicit(
+            expected_count=getattr(args, "expected_count", None))
+    except (ReviewSyncValidationFailed, ReviewSyncConflict) as exc:
+        raise ValueError(str(exc)) from exc
     except Exception as exc:  # never leak connection details in CLI output
         raise ValueError(f"sync failed ({type(exc).__name__}); check DATABASE_URL and migration status") from exc
-    _emit({"synced_new_items": inserted,
+    _emit({"synced_new_items": result["inserted"], "file_total": result["file_total"],
+           "db_total": result["db_total"],
            "note": "Existing items/decisions untouched (insert-if-missing)."})
     return 0
 
@@ -246,7 +254,10 @@ def main(argv=None) -> int:
     apply_p = sub.add_parser("apply-preview", help="apply approved proposals locally (no DB writes)")
     apply_p.add_argument("--out", default=None, help="optional local JSON snapshot path for resulting records")
 
-    sub.add_parser("sync-db", help="Phase 4.8: import review items into PostgreSQL (insert-if-missing)")
+    sync_p = sub.add_parser("sync-db", help="Phase 4.8/4.12: import review items into PostgreSQL (insert-if-missing; reads never sync)")
+    sync_p.add_argument("--dry-run", action="store_true", help="reconcile only; writes nothing")
+    sync_p.add_argument("--expected-count", type=int, default=None,
+                        help="fail closed unless the sync file has exactly this many items")
 
     args = parser.parse_args(argv)
     handlers = {

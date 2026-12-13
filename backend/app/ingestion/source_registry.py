@@ -7,9 +7,12 @@ whether an adapter may run at all, and `permission_required` sources
 additionally need recorded licence evidence (see
 `app.ingestion.document_adapters`) before any file is parsed.
 
-This registry is descriptive code, not a migration: licence *decisions*
-on staged rows still belong to reviewers via the existing review CLI
-(`licence_status` starts `unknown` on every staged source).
+This registry is descriptive code, not a migration on its own: since
+Phase 4.12 the same 22 sources are seeded into the DB-backed
+`public.sources` table (migration 18), and human licence *decisions*
+are append-only rows in `public.source_licence_decisions` recorded by
+the backend from the authenticated session. This module stays the
+source of truth for local adapter tooling and must mirror the DB seed.
 """
 
 from dataclasses import dataclass
@@ -38,10 +41,10 @@ class SourceDefinition:
     formats: tuple[str, ...]
     homepage: str
     notes: str = ""
-
-    @property
-    def jurisdiction(self) -> str:
-        return "IN"
+    # Phase 4.12 (R1/R2): jurisdiction is data, not a hard-coded "IN".
+    # GLOBAL/EU sources must stay representable and must never be
+    # presented as Indian approval.
+    jurisdiction: str = "IN"
 
     def to_dict(self) -> dict:
         return {
@@ -209,6 +212,107 @@ SOURCES: dict[str, SourceDefinition] = {
         _manufacturer("zydus", "Zydus Lifesciences"),
         _manufacturer("torrent_pharma", "Torrent Pharmaceuticals"),
         _manufacturer("abbott_india", "Abbott India"),
+        # Phase 4.12 R1/R2: the six corpus sources that had no registry
+        # entry (Phase 4.11 audit). Classifications mirror migration 18's
+        # public.sources seed exactly; all start permission_required
+        # with unresolved licence basis -- nothing is invented, and the
+        # two NHSRC documents stay distinct sources.
+        SourceDefinition(
+            source_id="gujarat_edl",
+            display_name="Gujarat Essential Drugs List 2025-26",
+            publisher="Gujarat Medical Services Corporation Ltd (GMSCL)",
+            source_type="regulator",
+            usage=USAGE_PERMISSION_REQUIRED,
+            licence_basis=(
+                "Unresolved: no licence classification researched or recorded for "
+                "this document in repo evidence. Private retention only; "
+                "reproduction, extraction, and identity-only use are not "
+                "established pending a recorded human licence decision."
+            ),
+            formats=("pdf",),
+            homepage="https://gmscl.gujarat.gov.in/",
+            notes="State essential-drugs list (identity/presence evidence only). 26 of 32 Phase 4.5 research proposals cite this document; that research reading does not establish a usage right.",
+        ),
+        SourceDefinition(
+            source_id="delhi_eml",
+            display_name="Delhi Essential Medicines List 2013",
+            publisher="Government of NCT of Delhi",
+            source_type="regulator",
+            usage=USAGE_PERMISSION_REQUIRED,
+            licence_basis=(
+                "Unresolved: licence classification unresearched in repo "
+                "evidence. Private retention only pending a recorded human "
+                "licence decision."
+            ),
+            formats=("pdf",),
+            homepage="https://aaagh.delhi.gov.in/",
+            notes="Superseded 2013 list (identity/presence evidence only; OCR-grade source).",
+        ),
+        SourceDefinition(
+            source_id="nhsrc_aam_shc_eml",
+            display_name="NHSRC Ayushman Arogya Mandir SHC essential medicines list",
+            publisher="National Health Systems Resource Centre (NHSRC)",
+            source_type="regulator",
+            usage=USAGE_PERMISSION_REQUIRED,
+            licence_basis=(
+                "Unresolved: licence classification unresearched in repo "
+                "evidence; no prior registry entry existed. Private retention "
+                "only pending a recorded human licence decision."
+            ),
+            formats=("pdf",),
+            homepage="https://nhsrcindia.org/",
+            notes="Facility-level (SHC) essential medicines list; name-only identity evidence. Distinct source from the PHC/UPHC list.",
+        ),
+        SourceDefinition(
+            source_id="nhsrc_aam_phc_uphc_eml",
+            display_name="NHSRC Ayushman Arogya Mandir PHC/UPHC essential medicines list",
+            publisher="National Health Systems Resource Centre (NHSRC)",
+            source_type="regulator",
+            usage=USAGE_PERMISSION_REQUIRED,
+            licence_basis=(
+                "Unresolved: licence classification unresearched in repo "
+                "evidence; no prior registry entry existed. Private retention "
+                "only pending a recorded human licence decision."
+            ),
+            formats=("pdf",),
+            homepage="https://nhsrcindia.org/",
+            notes="Facility-level (PHC/UPHC) essential medicines list; name-only identity evidence. Distinct source from the SHC list.",
+        ),
+        SourceDefinition(
+            source_id="who_eml_2025",
+            display_name="WHO Model List of Essential Medicines 2025 (24th)",
+            publisher="World Health Organization",
+            source_type="guideline_list",
+            usage=USAGE_PERMISSION_REQUIRED,
+            licence_basis=(
+                "Recorded in Phase 4.5 research as CC BY-NC-SA (exact version "
+                "and IGO terms unverified from document front matter). "
+                "Supplementary international presence evidence only; never "
+                "Indian approval. A human licence decision is required before "
+                "any reliance."
+            ),
+            formats=("pdf",),
+            homepage="https://www.who.int/",
+            notes="International model list. Jurisdiction GLOBAL must never be presented as Indian approval.",
+            jurisdiction="GLOBAL",
+        ),
+        SourceDefinition(
+            source_id="ema_medicines",
+            display_name="EMA medicines output report (dataset)",
+            publisher="European Medicines Agency",
+            source_type="regulator",
+            usage=USAGE_PERMISSION_REQUIRED,
+            licence_basis=(
+                "Unresolved: reuse terms not captured in repo research. "
+                "Private retention only; supplementary product-index/presence "
+                "evidence in research only. A human licence decision is "
+                "required before any reliance."
+            ),
+            formats=("xlsx",),
+            homepage="https://www.ema.europa.eu/en",
+            notes="EU product index (not product information). Jurisdiction EU must never be presented as Indian approval.",
+            jurisdiction="EU",
+        ),
     )
 }
 
@@ -248,3 +352,21 @@ def eligibility(source_id: str, licence_evidence: str | None) -> tuple[bool, str
     if definition.usage == USAGE_MANUAL_ONLY:
         return True, "manual-submission source; per-record attestation still required"
     return False, f"source {source_id} is excluded from ingestion: {definition.notes or definition.licence_basis}"
+
+
+# Phase 4.12 R1: controlled artifact-to-source resolution is by EXACT
+# full-document SHA-256 only (Phase 4.4 manifest, re-verified in
+# Phase 4.11). Never infer a source from filename, organisation, or URL
+# similarity. The B7 synthetic-test tombstone hash is deliberately
+# absent: it has no source and must stay unresolved (NULL).
+DOCUMENT_SHA256_TO_SOURCE: dict[str, str] = {
+    "f54a140d9dc82880dcbb7672c18942417e8c9fe904376c742b6319665cdf9a08": "pib_pmbjp",
+    "af77341daa9dc5e6a17823dfd62a45c504ac2efb1b8f3a9e0d48404150ff7e57": "nppa_prices",
+    "17dfa27760a73cee226392109a4e96f2594921431cfd6b7a8acfe8eab5e01533": "nlem",
+    "73df25962cf941b10fb513c3fd4c896e6383e5ac8a265ed604f0f9d7dfc5f2ac": "gujarat_edl",
+    "dd0fd7940087188fcdcbbe675efe7df7c43de4ea6161b6b6bdcf43bd1d105050": "delhi_eml",
+    "113d4e6a94a6a0d05b11fdaa939554ca67e961dc76bd9200ab7e26d3e78821fb": "nhsrc_aam_shc_eml",
+    "0677d3c5cd39d8f093cc37d6bdd0af03993aa123896ad9c095fae22d85a586f0": "nhsrc_aam_phc_uphc_eml",
+    "69daf7c8399b85978ba85e143d3af34e6ccf7f3d493b1e056daa7ef909d64eb2": "who_eml_2025",
+    "9998be545198fef589dd932ee3262b9917b4e030d69d7e2eda48653f97075fb1": "ema_medicines",
+}

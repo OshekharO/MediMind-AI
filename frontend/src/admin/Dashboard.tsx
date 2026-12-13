@@ -17,8 +17,10 @@ import {
   fetchReviewSummary,
   fetchSources,
   hasPermission,
+  recordLicenceDecision,
   runApplyPreview,
   submitReviewDecision,
+  syncReviewQueue,
   verifyArtifact,
   type AdminMe,
   type ArtifactEntry,
@@ -169,7 +171,7 @@ export default function Dashboard({ me, onLogout, onRefreshSession }: DashboardP
               onBack={() => setSelectedId(null)}
             />
           )}
-          {view === "sources" && <SourcesView />}
+          {view === "sources" && <SourcesView me={me} />}
           {view === "history" && <HistoryView />}
           {view === "qa" && <QaView me={me} />}
         </section>
@@ -522,6 +524,7 @@ function ArtifactsPanel({ itemId }: { itemId: string }) {
                   SHA-256 {a.sha256.slice(0, 16)}…{a.sha256.slice(-8)}
                   {a.locator ? ` · locator ${a.locator}` : ""}
                   {a.verified_at ? ` · verified ${a.verified_at.slice(0, 10)}` : ""}
+                  {` · Source: ${a.source_id ?? "unresolved"}`}
                 </p>
                 {a.source_url && (
                   <a href={a.source_url} target="_blank" rel="noreferrer" className="mt-1 inline-block text-xs text-teal-700 underline">
@@ -754,14 +757,71 @@ function ReviewDetailView({ itemId, me, onBack }: {
   );
 }
 
-function SourcesView() {
+function SourcesView({ me }: { me: AdminMe }) {
   const [sources, setSources] = useState<SourceEntry[] | null>(null);
+  const [unresolvedArtifacts, setUnresolvedArtifacts] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
-  useEffect(() => {
+  const [syncBusy, setSyncBusy] = useState(false);
+  const [syncResult, setSyncResult] = useState<string | null>(null);
+  const [syncError, setSyncError] = useState<string | null>(null);
+  const [licenceFor, setLicenceFor] = useState<string | null>(null);
+  const [licScope, setLicScope] = useState("identity_only");
+  const [licDecision, setLicDecision] = useState("permitted");
+  const [licEvidence, setLicEvidence] = useState("");
+  const [licReason, setLicReason] = useState("");
+  const [licBusy, setLicBusy] = useState(false);
+  const [licError, setLicError] = useState<string | null>(null);
+
+  const canSync = hasPermission(me, "review.queue.sync");
+  const canDecideLicence = hasPermission(me, "sources.manage");
+
+  const load = useCallback(() => {
     fetchSources()
-      .then((res) => setSources(res.sources))
+      .then((res) => {
+        setSources(res.sources);
+        setUnresolvedArtifacts(res.unresolved_artifact_count ?? null);
+      })
       .catch((e) => setError(e instanceof Error ? e.message : "Could not load the source registry."));
   }, []);
+  useEffect(() => { load(); }, [load]);
+
+  async function runSync(dryRun: boolean) {
+    setSyncBusy(true);
+    setSyncError(null);
+    setSyncResult(null);
+    try {
+      const res = await syncReviewQueue({ dry_run: dryRun });
+      setSyncResult(
+        dryRun
+          ? `Dry run (nothing written): file ${String(res.file_total ?? 0)} items, database ${String(res.db_total ?? 0)}, ${String(res.new_items ?? 0)} would be inserted, ${String((res.conflicts as unknown[] | undefined)?.length ?? 0)} conflicts.`
+          : `Sync complete: ${String(res.inserted ?? 0)} inserted, ${String(res.file_total ?? 0)} in file, ${String(res.db_total ?? 0)} in database. Existing decisions untouched.`,
+      );
+    } catch (e) {
+      setSyncError(e instanceof Error ? e.message : "Queue sync failed.");
+    } finally {
+      setSyncBusy(false);
+    }
+  }
+
+  async function submitLicence(sourceId: string) {
+    setLicBusy(true);
+    setLicError(null);
+    try {
+      await recordLicenceDecision(sourceId, {
+        scope: licScope, decision: licDecision,
+        evidence_reference: licEvidence.trim(), reason: licReason.trim(),
+      });
+      setLicenceFor(null);
+      setLicEvidence("");
+      setLicReason("");
+      load();
+    } catch (e) {
+      setLicError(e instanceof Error ? e.message : "Licence decision could not be recorded.");
+    } finally {
+      setLicBusy(false);
+    }
+  }
+
   if (error) return <StateBox kind="error" message={error} />;
   if (!sources) return <StateBox kind="loading" message="Loading source registry…" />;
   return (
@@ -769,14 +829,39 @@ function SourcesView() {
       <h1 className="text-xl font-bold text-slate-900">Source registry</h1>
       <p className="mt-1 text-sm text-slate-600">
         Public accessibility never implies eligibility. Permission-required and excluded
-        sources are blockers until licence evidence is recorded.
+        sources are blockers until licence evidence is recorded. Licence status below is
+        the latest human decision per scope (pending = no decision recorded yet); private
+        storage of a document never implies any usage right.
       </p>
+      {unresolvedArtifacts !== null && unresolvedArtifacts > 0 && (
+        <div className="mt-3"><StateBox kind="empty" message={`${unresolvedArtifacts} active artifact(s) have no resolved source association yet. Assignments are explicit and audited; they are never inferred.`} /></div>
+      )}
+      {canSync && (
+        <div className="mt-4 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+          <h2 className="text-sm font-semibold text-slate-900">Review queue sync</h2>
+          <p className="mt-1 text-xs text-slate-600">
+            Reading the dashboard never writes. Sync is an explicit action: insert-if-missing
+            only, recorded decisions are never overwritten. Run a dry run first.
+          </p>
+          <div className="mt-3 flex flex-wrap gap-2">
+            <button type="button" disabled={syncBusy} onClick={() => runSync(true)} className="rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50">
+              {syncBusy ? "Working…" : "Dry-run sync preview"}
+            </button>
+            <button type="button" disabled={syncBusy} onClick={() => runSync(false)} className="rounded-lg bg-teal-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-teal-800 disabled:opacity-50">
+              Sync queue now
+            </button>
+          </div>
+          {syncResult && <p className="mt-2 text-xs text-teal-900">{syncResult}</p>}
+          {syncError && <p className="mt-2 text-xs text-red-700">{syncError}</p>}
+        </div>
+      )}
       <div className="mt-5 overflow-x-auto rounded-2xl border border-slate-200 bg-white shadow-sm">
         <table className="min-w-full text-left text-sm">
           <thead className="bg-slate-50 text-xs text-slate-500 uppercase">
             <tr>
               <th className="px-4 py-3">Source</th><th className="px-4 py-3">Publisher</th>
               <th className="px-4 py-3">Jurisdiction</th><th className="px-4 py-3">Usage</th>
+              <th className="px-4 py-3">Identity licence</th><th className="px-4 py-3">Artifacts</th>
               <th className="px-4 py-3">Licence basis</th>
             </tr>
           </thead>
@@ -788,6 +873,35 @@ function SourcesView() {
                     <a href={s.homepage} target="_blank" rel="noreferrer" className="text-teal-700 underline">{s.display_name}</a>
                   ) : s.display_name}
                   <span className="block font-mono text-xs font-normal text-slate-400">{s.source_id}</span>
+                  {canDecideLicence && (
+                    <button type="button" onClick={() => { setLicenceFor(licenceFor === s.source_id ? null : s.source_id); setLicError(null); }} className="mt-1 text-xs font-medium text-teal-700 underline">
+                      {licenceFor === s.source_id ? "Close licence form" : "Record licence decision"}
+                    </button>
+                  )}
+                  {licenceFor === s.source_id && (
+                    <span className="mt-2 block space-y-2 rounded-lg border border-slate-200 bg-slate-50 p-3">
+                      <label className="block text-xs text-slate-600">Scope
+                        <select value={licScope} onChange={(e) => setLicScope(e.target.value)} className="mt-1 block w-full rounded border border-slate-300 px-2 py-1 text-sm">
+                          {["store", "extract", "reproduce", "display", "publish", "identity_only", "clinical_claims"].map((sc) => (
+                            <option key={sc} value={sc}>{sc}</option>
+                          ))}
+                        </select>
+                      </label>
+                      <label className="block text-xs text-slate-600">Decision
+                        <select value={licDecision} onChange={(e) => setLicDecision(e.target.value)} className="mt-1 block w-full rounded border border-slate-300 px-2 py-1 text-sm">
+                          <option value="permitted">permitted</option>
+                          <option value="not_permitted">not_permitted</option>
+                        </select>
+                      </label>
+                      <input value={licEvidence} onChange={(e) => setLicEvidence(e.target.value)} placeholder="Evidence reference (policy/letter id)" className="block w-full rounded border border-slate-300 px-2 py-1 text-sm" />
+                      <input value={licReason} onChange={(e) => setLicReason(e.target.value)} placeholder="Reason (required)" className="block w-full rounded border border-slate-300 px-2 py-1 text-sm" />
+                      <button type="button" disabled={licBusy || !licEvidence.trim() || !licReason.trim()} onClick={() => submitLicence(s.source_id)} className="rounded-lg bg-teal-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-teal-800 disabled:opacity-50">
+                        {licBusy ? "Recording…" : "Record decision"}
+                      </button>
+                      <span className="block text-xs text-slate-500">Recorded under your session identity. Uploaders of this source&apos;s artifacts cannot decide (self-approval is blocked server-side).</span>
+                      {licError && <span className="block text-xs text-red-700">{licError}</span>}
+                    </span>
+                  )}
                 </td>
                 <td className="px-4 py-3 text-slate-700">{s.publisher}</td>
                 <td className="px-4 py-3 text-slate-700">{s.jurisdiction}</td>
@@ -798,6 +912,14 @@ function SourcesView() {
                       : "rounded-full bg-amber-100 px-2 py-0.5 text-xs font-medium text-amber-900"
                   }>{s.usage}</span>
                 </td>
+                <td className="px-4 py-3">
+                  <span className={
+                    s.identity_licence_status === "permitted"
+                      ? "rounded-full bg-teal-100 px-2 py-0.5 text-xs font-medium text-teal-900"
+                      : "rounded-full bg-amber-100 px-2 py-0.5 text-xs font-medium text-amber-900"
+                  }>{s.identity_licence_status ?? "pending"}</span>
+                </td>
+                <td className="px-4 py-3 text-slate-700">{s.artifact_count ?? 0}</td>
                 <td className="max-w-md px-4 py-3 text-slate-600">{s.licence_basis}</td>
               </tr>
             ))}

@@ -140,17 +140,21 @@ def clean(service, review_service):
 def app_client(service, review_service):
     from fastapi.testclient import TestClient
 
-    from app.admin.review_router import get_review_service
+    from app.admin.review_router import get_review_service, get_source_service
     from app.admin.router import get_admin_service
+    from app.admin.source_service import SourceService
     from app.main import app
 
     app.dependency_overrides[get_admin_service] = lambda: service
     app.dependency_overrides[get_review_service] = lambda: review_service
+    # Phase 4.12: /api/admin/sources is served by SourceService.
+    app.dependency_overrides[get_source_service] = lambda: SourceService(DSN)
     try:
         yield TestClient(app)
     finally:
         app.dependency_overrides.pop(get_admin_service, None)
         app.dependency_overrides.pop(get_review_service, None)
+        app.dependency_overrides.pop(get_source_service, None)
 
 
 def _login(client, email, password):
@@ -218,7 +222,7 @@ def test_summary_counts_live_data(app_client, service):
     assert body["by_type"]["proposal"] == {"total": 1, "decided": 0, "pending": 1}
     assert body["conflicts_by_tier"] == {"strength_mismatch": 1}
     assert body["unresolved_entry_count"] == 1
-    assert body["source_blockers"]["total_sources"] == 16
+    assert body["source_blockers"]["total_sources"] == 22
     assert body["source_blockers"]["permission_required"] > 0
 
 
@@ -243,7 +247,7 @@ def test_sources_registry_readonly(app_client, service):
     resp = app_client.get("/api/admin/sources")
     assert resp.status_code == 200, resp.text
     body = resp.json()
-    assert body["total"] == 16
+    assert body["total"] == 22
     assert any(s["source_id"] == "pib_pmbjp" and s["usage"] == "supported" for s in body["sources"])
     assert all(s["usage"] != "supported" for s in body["eligibility_blockers"])
 

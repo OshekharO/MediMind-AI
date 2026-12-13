@@ -40,6 +40,8 @@ EXPECTED = [
     "20261212250000_phase491_supabase_storage_provider.sql",
     # Phase 4.10 Stage C artifact lifecycle removal: prepared locally.
     "20261212260000_phase410_artifact_lifecycle.sql",
+    # Phase 4.12 source registry/provenance: prepared locally, NOT applied.
+    "20261212270000_phase412_source_registry_provenance.sql",
 ]
 
 DESTRUCTIVE_MARKERS = ("drop table", "drop column", "truncate", "delete from")
@@ -97,6 +99,19 @@ def main() -> int:
                    "removal_executed", "removal_verified", "removal_failed"):
         if needle not in lifecycle:
             failures.append(f"phase410 lifecycle migration missing {needle!r}")
+
+    registry = texts.get("20261212270000_phase412_source_registry_provenance.sql", "")
+    for needle in ("public.sources", "source_licence_decisions",
+                   "evidence_artifacts", "source_id", "source_assigned",
+                   "review.queue.sync", "nhsrc_aam_shc_eml",
+                   "nhsrc_aam_phc_uphc_eml", "who_eml_2025", "ema_medicines",
+                   "gujarat_edl", "delhi_eml"):
+        if needle not in registry:
+            failures.append(f"phase412 registry migration missing {needle!r}")
+    # The B7 tombstone hash must never appear in the backfill: B7 keeps
+    # source_id NULL by design.
+    if "2dfe898f53119c2321d02facfe062fde259ab0a0739fd2d960a932752c384fdf" in registry:
+        failures.append("phase412 migration must not match the B7 tombstone hash")
 
     if failures:
         print("\nMANIFEST CHECK: FAIL")

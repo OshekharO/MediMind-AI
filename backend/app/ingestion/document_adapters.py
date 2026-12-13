@@ -14,7 +14,13 @@ Common contract (`DocumentAdapter.build`):
 - unparsable rows are quarantined in `AdapterResult.errors` with a
   machine-readable reason (no silent loss, no guessed values);
 - duplicate identities inside one file are quarantined as duplicates;
-- jurisdiction is forced to IN on medicine, sources and claims;
+- jurisdiction is forced to IN on medicine, sources and claims for
+  Indian sources; non-IN registered sources (WHO GLOBAL, EMA EU) carry
+  their real jurisdiction in provenance and are blocked from Indian
+  identity staging by the Phase 4.12 staging gate;
+- Phase 4.12 R4: every source row is stamped with deterministic
+  extraction provenance (parser name/version, page/row locator,
+  source-row hash, full document SHA-256, extraction run id);
 - identity-only sources emit zero claims; claim-bearing structured
   adapters only accept the six supported claim types (dosage claim types
   are quarantined with an explicit reason).
@@ -31,6 +37,7 @@ from pathlib import Path
 from app.ingestion.adapters.base import AdapterError, AdapterResult
 from app.ingestion.adapters.cdsco import CDSCOAdapter, LicenseRestrictedError, extract_pdf_text
 from app.ingestion.normalizer import normalize_key, normalize_name, strength_key
+from app.ingestion.provenance import build_extraction_provenance, new_extraction_run_id
 from app.ingestion.source_registry import eligibility, get_source
 from app.models import CLAIM_TYPES
 
@@ -339,7 +346,8 @@ def _first(row: dict, *keys):
 
 class _Context:
     def __init__(self, *, path: Path, payload: bytes, operator: str, source_url: str,
-                 effective_at: str | None, data_version: int | None, accessed_at: str):
+                 effective_at: str | None, data_version: int | None, accessed_at: str,
+                 extraction_run_id: str | None = None) -> None:
         self.path = path
         self.payload = payload
         self.source_hash = sha256_hex(payload)
@@ -348,6 +356,8 @@ class _Context:
         self.effective_at = effective_at
         self.data_version = data_version
         self.accessed_at = accessed_at
+        # Phase 4.12 R4: one extraction run id per build() invocation.
+        self.extraction_run_id = extraction_run_id or new_extraction_run_id()
 
 
 class DocumentAdapter:
@@ -424,9 +434,10 @@ class DocumentAdapter:
     def _record(self, row: dict, ctx: _Context) -> dict | str:
         raise NotImplementedError
 
-    def _source(self, ctx: _Context, reference_identifier: str | None = None) -> dict:
+    def _source(self, ctx: _Context, reference_identifier: str | None = None,
+                original_text: str | None = None) -> dict:
         definition = get_source(self.source_id)
-        return {
+        source = {
             "title": f"{definition.display_name} - {ctx.path.name}",
             "url": ctx.source_url,
             "source_type": definition.source_type,
@@ -434,23 +445,41 @@ class DocumentAdapter:
             "reference_identifier": reference_identifier,
             "data_version": ctx.data_version,
             "accessed_at": ctx.accessed_at,
-            "jurisdiction": "IN",
+            "jurisdiction": definition.jurisdiction,
             "source_hash": ctx.source_hash,
             "effective_at": ctx.effective_at,
             "submitted_by": ctx.operator,
             "licence_status": "unknown",
         }
+        # Phase 4.12 R4: stamp future extractions with deterministic
+        # provenance. The original row text is preserved losslessly;
+        # canonicalization feeds only the row hash.
+        source["extraction"] = build_extraction_provenance(
+            source_id=self.source_id,
+            document_sha256=ctx.source_hash,
+            locator=reference_identifier,
+            original_text=original_text or "",
+            jurisdiction=definition.jurisdiction,
+            extraction_run_id=ctx.extraction_run_id,
+        )
+        return source
 
-    def _identity_record(self, ctx: _Context, parsed: dict, reference_identifier: str | None = None) -> dict:
+    def _identity_record(self, ctx: _Context, parsed: dict, reference_identifier: str | None = None,
+                         original_text: str | None = None) -> dict:
+        definition = get_source(self.source_id)
         return {
             "generic_name": parsed["generic_name"],
             "strength": parsed.get("strength"),
             "dosage_form": parsed.get("dosage_form"),
-            "country_code": "IN",
+            # Indian identity pipeline: non-IN sources keep their real
+            # jurisdiction in provenance and the staging gate blocks
+            # them from Indian identity staging (Phase 4.12 R7).
+            "country_code": definition.jurisdiction if definition.jurisdiction in ("IN", "US", "GB", "EU") else "IN",
             "regulatory_status": "unknown",
             "brands": [],
             "ingredients": [],
-            "sources": [self._source(ctx, reference_identifier)],
+            "sources": [self._source(ctx, reference_identifier,
+                                     original_text or str(parsed.get("generic_name") or ""))],
             "claims": [],
         }
 
@@ -475,7 +504,8 @@ class PmbiCsvAdapter(DocumentAdapter):
         # MRP, unit size and group columns are deliberately not read into
         # any record: MediMind stores no prices, and group is not identity.
         ref = _first(row, "drugcode", "code", "drug_code")
-        return self._identity_record(ctx, parsed, str(ref) if ref is not None else None)
+        return self._identity_record(ctx, parsed, str(ref) if ref is not None else None,
+                                     original_text=str(generic))
 
 
 class _LineAdapter(DocumentAdapter):
@@ -534,12 +564,13 @@ class PibAnnexureAdapter(_LineAdapter):
                 f"PIB annexure p.{row['page']} S.No.{row['serial']} "
                 f"DrugCode.{row['drug_code']}"
             )
-            return self._identity_record(ctx, parsed, reference)
+            return self._identity_record(ctx, parsed, reference,
+                                         original_text=str(row["_table_generic"]))
         if "_line" in row:
             parsed = parse_generic_string(row["_line"])
             if "error" in parsed:
                 return parsed["error"]
-            return self._identity_record(ctx, parsed)
+            return self._identity_record(ctx, parsed, original_text=row["_line"])
         generic = _first(row, "genericname", "generic_name", "name", "medicine")
         if generic is None or not str(generic).strip():
             return "missing generic name"
@@ -569,7 +600,7 @@ class NppaListAdapter(_LineAdapter):
             parsed = parse_generic_string(line)
             if "error" in parsed:
                 return parsed["error"]
-            return self._identity_record(ctx, parsed)
+            return self._identity_record(ctx, parsed, original_text=row["_line"])
         generic = _first(row, "formulation", "formulationname", "name", "genericname", "generic_name")
         if generic is None or not str(generic).strip():
             return "missing formulation name"
@@ -608,6 +639,7 @@ class StructuredRecordAdapter(DocumentAdapter):
         )
 
     def _record(self, row, ctx):
+        definition = get_source(self.source_id)
         generic = _first(row, "genericname", "generic_name", "generic", "name", "medicine", "medicinename")
         if generic is None or not str(generic).strip():
             return "missing generic_name"
@@ -622,7 +654,7 @@ class StructuredRecordAdapter(DocumentAdapter):
                 return "claim text is required"
             claims.append(
                 {"claim_type": claim_type, "text": str(claim["text"]).strip(),
-                 "source_index": 0, "jurisdiction": "IN"}
+                 "source_index": 0, "jurisdiction": definition.jurisdiction}
             )
         brands_raw = _as_list(_first(row, "brands", "brandnames", "brand_names"))
         brands = [str(b).strip() for b in brands_raw if str(b).strip()] if isinstance(brands_raw, list) else []
@@ -642,12 +674,13 @@ class StructuredRecordAdapter(DocumentAdapter):
             "strength": _opt(_first(row, "strength", "strengths", "strengthtext")),
             "dosage_form": _opt(_first(row, "dosageform", "dosage_form", "form", "forms")),
             "route": _opt(_first(row, "route", "routeofadministration", "route_of_admin")),
-            "country_code": "IN",
+            "country_code": definition.jurisdiction if definition.jurisdiction in ("IN", "US", "GB", "EU") else "IN",
             "regulatory_status": _opt(_first(row, "regulatory_status")) or "unknown",
             "requires_prescription": _as_bool(_first(row, "requires_prescription")),
             "brands": brands,
             "ingredients": ingredients,
-            "sources": [self._source(ctx, _opt(_first(row, "reference_identifier", "ref")))],
+            "sources": [self._source(ctx, _opt(_first(row, "reference_identifier", "ref")),
+                                     original_text=str(generic))],
             "claims": claims,
         }
         return record

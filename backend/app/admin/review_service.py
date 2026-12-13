@@ -70,6 +70,14 @@ class ReviewValidationFailed(Exception):
     pass
 
 
+class ReviewSyncValidationFailed(Exception):
+    """Sync payload file is missing/malformed; sync refuses (fail closed)."""
+
+
+class ReviewSyncConflict(Exception):
+    """Sync would collide with existing divergent rows; sync refuses."""
+
+
 def _iso(value):
     return value.isoformat() if value is not None else None
 
@@ -114,13 +122,99 @@ class ReviewService:
         data = json.loads(self._items_path.read_text(encoding="utf-8"))
         return self.sync_items(data.get("items", []))
 
-    def ensure_synced(self) -> None:
+    # Phase 4.12 R5: sync is an explicit, permissioned operator action.
+    # Read paths (summary/list/detail/evidence/apply-preview) NEVER call
+    # any sync method: GETs perform zero writes. The pre-4.12
+    # `ensure_synced()` write-on-read hook is removed entirely.
+
+    def _load_items_file(self) -> list[dict]:
+        if not self._items_path.exists():
+            raise ReviewSyncValidationFailed(
+                "review items file not present on this server")
+        try:
+            data = json.loads(self._items_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise ReviewSyncValidationFailed(
+                f"review items file is unreadable ({type(exc).__name__})") from exc
+        items = data.get("items") if isinstance(data, dict) else None
+        if not isinstance(items, list):
+            raise ReviewSyncValidationFailed("review items file has no items list")
+        seen: set[str] = set()
+        for index, item in enumerate(items):
+            if not isinstance(item, dict):
+                raise ReviewSyncValidationFailed(f"items[{index}] is not an object")
+            item_id = item.get("item_id")
+            if not isinstance(item_id, str) or not item_id.strip():
+                raise ReviewSyncValidationFailed(f"items[{index}] has no item_id")
+            if not isinstance(item.get("item_type"), str) or not item.get("item_type"):
+                raise ReviewSyncValidationFailed(f"items[{index}] has no item_type")
+            if item_id in seen:
+                raise ReviewSyncValidationFailed(
+                    f"duplicate item_id in sync file: {item_id}")
+            seen.add(item_id)
+        return items
+
+    @staticmethod
+    def _canonical(payload: dict) -> str:
+        return json.dumps(payload, ensure_ascii=False, sort_keys=True)
+
+    def preview_sync(self) -> dict:
+        """Dry-run reconciliation. Read-only: writes nothing."""
+        db_payloads: dict[str, str] = {}
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute("select item_id, payload from public.admin_review_items")
+                for r in cur.fetchall():
+                    db_payloads[r["item_id"]] = self._canonical(r["payload"])
+        if not self._items_path.exists():
+            return {"file_available": False, "file_total": 0,
+                    "db_total": len(db_payloads), "new_items": 0,
+                    "existing_unchanged": 0, "conflicts": [],
+                    "note": "Sync file not present on this server; nothing to sync."}
+        try:
+            items = self._load_items_file()
+        except ReviewSyncValidationFailed as exc:
+            return {"file_available": True, "file_total": 0,
+                    "db_total": len(db_payloads), "new_items": 0,
+                    "existing_unchanged": 0, "conflicts": [],
+                    "file_error": str(exc)}
+        new_items = 0
+        existing = 0
+        conflicts: list[str] = []
+        for item in items:
+            item_id = item["item_id"]
+            if item_id not in db_payloads:
+                new_items += 1
+            elif db_payloads[item_id] == self._canonical(item):
+                existing += 1
+            else:
+                conflicts.append(item_id)
+        return {"file_available": True, "file_total": len(items),
+                "db_total": len(db_payloads), "new_items": new_items,
+                "existing_unchanged": existing, "conflicts": conflicts}
+
+    def sync_items_explicit(self, *, expected_count: int | None = None) -> dict:
+        """Explicit sync: validate everything first, then insert-if-missing
+        in one transaction. Existing items and ALL decisions are never
+        overwritten. Fails closed (zero writes) on malformed payloads,
+        duplicate ids, divergent existing payloads, or count mismatch."""
+        items = self._load_items_file()
+        if expected_count is not None and int(expected_count) != len(items):
+            raise ReviewSyncConflict(
+                f"expected_count={expected_count} but sync file has {len(items)} items")
+        preview = self.preview_sync()
+        if preview.get("conflicts"):
+            raise ReviewSyncConflict(
+                "sync file payloads diverge from stored items for: "
+                + ", ".join(preview["conflicts"][:10]))
+        inserted = self.sync_items(items)
         with self._connect() as conn:
             with conn.cursor() as cur:
                 cur.execute("select count(*) as n from public.admin_review_items")
-                count = int(cur.fetchone()["n"])
-        if count == 0:
-            self.sync_items_from_file()
+                db_total = int(cur.fetchone()["n"])
+        return {"inserted": inserted, "file_total": len(items),
+                "db_total": db_total,
+                "existing_unchanged": preview["existing_unchanged"]}
 
     # -- queries ---------------------------------------------------------------
 
@@ -135,7 +229,10 @@ class ReviewService:
     def summary(self) -> dict:
         from app.ingestion.source_registry import list_sources
 
-        self.ensure_synced()
+        # Phase 4.12 R5: reads never write. Sync status is reported
+        # read-only so operators can decide whether an explicit,
+        # permissioned sync is needed.
+        queue_sync = self.preview_sync()
         with self._connect() as conn:
             with conn.cursor() as cur:
                 cur.execute("select count(*) as n from public.admin_review_items")
@@ -204,11 +301,11 @@ class ReviewService:
                 "excluded": usage_counts.get("excluded", 0),
             },
             "recent_activity": recent,
+            "queue_sync": queue_sync,
         }
 
     def list_items(self, *, item_type=None, status=None, decision=None, search=None,
                    priority=None, limit=50, offset=0) -> dict:
-        self.ensure_synced()
         clauses: list[str] = []
         params: list = []
         if item_type:
@@ -257,7 +354,6 @@ class ReviewService:
         return {"total": total, "limit": limit, "offset": offset, "items": items}
 
     def get_item(self, item_id: str) -> dict:
-        self.ensure_synced()
         with self._connect() as conn:
             with conn.cursor() as cur:
                 cur.execute(
@@ -487,7 +583,6 @@ class ReviewService:
         records = self._load_records()
         if records is None:
             return {"available": False, "reason": "preserved PIB annexure not present on this server"}
-        self.ensure_synced()
         with self._connect() as conn:
             with conn.cursor() as cur:
                 cur.execute("select payload from public.admin_review_items order by item_id")

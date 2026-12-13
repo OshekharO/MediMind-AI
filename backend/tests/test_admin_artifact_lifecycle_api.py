@@ -26,6 +26,7 @@ MIGRATIONS = [
     "20261212240000_phase49_evidence_artifacts.sql",
     "20261212250000_phase491_supabase_storage_provider.sql",
     "20261212260000_phase410_artifact_lifecycle.sql",
+    "20261212270000_phase412_source_registry_provenance.sql",
 ]
 ORIGIN = {"Origin": "http://localhost:5173"}
 SUPER_PW = "SuperAdmin-Horse-9!"
@@ -48,6 +49,7 @@ def service():
             cur.execute(
                 "drop table if exists public.evidence_artifact_events,"
                 " public.evidence_artifact_links, public.evidence_artifacts,"
+                " public.source_licence_decisions, public.sources,"
                 " public.admin_review_decisions, public.admin_review_items,"
                 " public.admin_audit_logs, public.admin_password_reset_tokens,"
                 " public.admin_invitations, public.admin_sessions,"
@@ -83,7 +85,8 @@ def clean(service, artifact_service):
         with conn.cursor() as cur:
             cur.execute(
                 "truncate public.evidence_artifact_events, public.evidence_artifact_links,"
-                " public.evidence_artifacts, public.admin_review_decisions,"
+                " public.evidence_artifacts, public.source_licence_decisions,"
+                " public.admin_review_decisions,"
                 " public.admin_review_items, public.admin_sessions,"
                 " public.admin_password_reset_tokens, public.admin_invitations,"
                 " public.admin_user_roles, public.admin_users, public.admin_audit_logs cascade"

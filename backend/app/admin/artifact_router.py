@@ -94,10 +94,12 @@ def _map_error(exc: Exception) -> HTTPException:
 
 
 @artifacts_router.get("")
-def list_artifacts(status: str | None = None, limit: int = 100, offset: int = 0,
+def list_artifacts(status: str | None = None, source_id: str | None = None,
+                   limit: int = 100, offset: int = 0,
                    actor: Actor = Depends(require_permission("records.view")),
                    service: ArtifactService = Depends(get_artifact_service)) -> dict:
-    return service.list_artifacts(status=status, limit=limit, offset=offset)
+    return service.list_artifacts(status=status, limit=limit, offset=offset,
+                                  source_id=source_id)
 
 
 @artifacts_router.get("/report")
@@ -123,6 +125,7 @@ async def upload(file: UploadFile = File(...),
                  retrieved_at: str | None = Form(default=None, max_length=64),
                  jurisdiction: str = Form(default="IN", max_length=16),
                  purpose: str = Form(default="evidence", max_length=32),
+                 source_id: str | None = Form(default=None, max_length=64),
                  actor: Actor = Depends(require_permission("sources.manage")),
                  _csrf: None = Depends(csrf_protect),
                  service: ArtifactService = Depends(get_artifact_service)) -> dict:
@@ -137,7 +140,7 @@ async def upload(file: UploadFile = File(...),
             source_organisation=source_organisation, document_title=document_title,
             publication_date=publication_date or None,
             retrieved_at=retrieved_at or None, jurisdiction=jurisdiction,
-            purpose=purpose,
+            purpose=purpose, source_id=source_id,
         )
     except (ArtifactValidationFailed, ArtifactStoreUnavailable,
             ArtifactIntegrityError) as exc:
@@ -205,6 +208,26 @@ def confirm_artifact_removal(artifact_id: str, body: RemovalConfirmRequest,
 class LinkRequest(BaseModel):
     item_id: str = Field(max_length=128)
     locator: str = Field(default="", max_length=500)
+
+
+class SourceAssignmentRequest(BaseModel):
+    source_id: str = Field(max_length=64)
+    reason: str = Field(default="", max_length=1000)
+
+
+@artifacts_router.post("/{artifact_id}/source")
+def assign_artifact_source(artifact_id: str, body: SourceAssignmentRequest,
+                           actor: Actor = Depends(require_permission("sources.manage")),
+                           _csrf: None = Depends(csrf_protect),
+                           service: ArtifactService = Depends(get_artifact_service)) -> dict:
+    """Phase 4.12 R1: explicit, auditable artifact-to-source assignment.
+    Mandatory reason for any change; removed artifacts refuse (409);
+    unknown sources are 422. Never inferred server-side."""
+    try:
+        return service.assign_source(artifact_id, body.source_id,
+                                     str(actor.user_id), reason=body.reason)
+    except (ArtifactNotFound, ArtifactConflict, ArtifactValidationFailed) as exc:
+        raise _map_error(exc) from exc
 
 
 @artifacts_router.post("/{artifact_id}/links")
