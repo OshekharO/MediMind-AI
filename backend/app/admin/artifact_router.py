@@ -95,17 +95,31 @@ def _map_error(exc: Exception) -> HTTPException:
 
 @artifacts_router.get("")
 def list_artifacts(status: str | None = None, source_id: str | None = None,
+                   search: str | None = None, jurisdiction: str | None = None,
+                   mime_type: str | None = None, purpose: str | None = None,
+                   lifecycle_status: str | None = None,
                    limit: int = 100, offset: int = 0,
                    actor: Actor = Depends(require_permission("records.view")),
                    service: ArtifactService = Depends(get_artifact_service)) -> dict:
     return service.list_artifacts(status=status, limit=limit, offset=offset,
-                                  source_id=source_id)
+                                  source_id=source_id, search=search,
+                                  jurisdiction=jurisdiction, mime_type=mime_type,
+                                  purpose=purpose, lifecycle_status=lifecycle_status)
 
 
 @artifacts_router.get("/report")
 def report(actor: Actor = Depends(require_permission("records.view")),
            service: ArtifactService = Depends(get_artifact_service)) -> dict:
     return service.report()
+
+
+@artifacts_router.get("/overview")
+def overview(actor: Actor = Depends(require_permission("records.view")),
+             service: ArtifactService = Depends(get_artifact_service)) -> dict:
+    """Phase 4.13: DB-metadata storage overview. Byte totals are sums of
+    recorded file sizes, explicitly not provider usage; no object keys,
+    credentials, or provider quota data are exposed."""
+    return service.overview()
 
 
 @artifacts_router.post("/upload")
@@ -155,6 +169,53 @@ def get_artifact(artifact_id: str,
     if row is None:
         raise _map_error(ArtifactNotFound(artifact_id))
     return row
+
+
+@artifacts_router.get("/{artifact_id}/versions")
+def artifact_versions(artifact_id: str,
+                      actor: Actor = Depends(require_permission("evidence.view")),
+                      service: ArtifactService = Depends(get_artifact_service)) -> dict:
+    try:
+        return service.versions(artifact_id)
+    except ArtifactNotFound as exc:
+        raise _map_error(exc) from exc
+
+
+@artifacts_router.get("/{artifact_id}/events")
+def artifact_events(artifact_id: str, limit: int = 100,
+                    actor: Actor = Depends(require_permission("evidence.view")),
+                    service: ArtifactService = Depends(get_artifact_service)) -> dict:
+    try:
+        return service.list_events(artifact_id, limit=limit)
+    except ArtifactNotFound as exc:
+        raise _map_error(exc) from exc
+
+
+@artifacts_router.post("/{artifact_id}/replace")
+async def replace_artifact(artifact_id: str,
+                           file: UploadFile = File(...),
+                           reason: str = Form(default="", max_length=1000),
+                           expected_sha256: str | None = Form(default=None, max_length=64),
+                           actor: Actor = Depends(require_permission("artifacts.replace")),
+                           _csrf: None = Depends(csrf_protect),
+                           service: ArtifactService = Depends(get_artifact_service)) -> dict:
+    """Phase 4.13: upload a replacement version as a NEW immutable artifact.
+
+    Super Admin-only (`artifacts.replace`) + CSRF + Origin. The
+    predecessor is preserved untouched and links are never redirected.
+    """
+    filename = file.filename or "document"
+    if len(filename) > 1024:
+        raise HTTPException(status_code=422, detail="filename is too long")
+    content = await file.read(service.max_bytes + 1)
+    try:
+        return service.replace(
+            artifact_id, content, filename, str(actor.user_id),
+            reason=reason, expected_sha256=expected_sha256,
+        )
+    except (ArtifactNotFound, ArtifactValidationFailed, ArtifactConflict,
+            ArtifactIntegrityError, ArtifactStoreUnavailable) as exc:
+        raise _map_error(exc) from exc
 
 
 @artifacts_router.post("/{artifact_id}/verify")

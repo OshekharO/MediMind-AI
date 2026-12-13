@@ -86,8 +86,26 @@ export default function AdminRoot() {
   }
 
   if (phase === "authenticated" && me) {
+    // Phase 4.13: /admin/users, /admin/artifacts and /admin/audit open on
+    // the matching dashboard view. The Dashboard re-checks permissions
+    // against the session payload and falls back to Overview when the
+    // signed-in administrator may not see that area; the backend remains
+    // the authority on every request.
+    const path = window.location.pathname;
+    const initialView = path.startsWith("/admin/users")
+      ? "users"
+      : path.startsWith("/admin/artifacts")
+        ? "artifacts"
+        : path.startsWith("/admin/audit")
+          ? "audit"
+          : undefined;
     return (
-      <Dashboard me={me} onLogout={onLogout} onRefreshSession={onRefreshSession} />
+      <Dashboard
+        me={me}
+        onLogout={onLogout}
+        onRefreshSession={onRefreshSession}
+        initialView={initialView}
+      />
     );
   }
 

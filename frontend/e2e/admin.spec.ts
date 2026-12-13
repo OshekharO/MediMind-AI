@@ -18,3 +18,16 @@ test("public chatbot route is unaffected by the admin shell", async ({ page }) =
   await page.goto("/");
   await expect(page.getByRole("heading", { name: /MediMind/i }).first()).toBeVisible();
 });
+
+// Phase 4.13: deep admin routes render the same fail-closed sign-in when
+// unauthenticated -- no dashboard shell leaks through path routing.
+test("admin users deep route shows sign-in when unauthenticated", async ({ page }) => {
+  await page.goto("/admin/users");
+  await expect(page.getByRole("heading", { name: "Administrator sign in" })).toBeVisible();
+  await expect(page.getByLabel("Email address")).toBeVisible();
+});
+
+test("admin artifacts deep route shows sign-in when unauthenticated", async ({ page }) => {
+  await page.goto("/admin/artifacts");
+  await expect(page.getByRole("heading", { name: "Administrator sign in" })).toBeVisible();
+});

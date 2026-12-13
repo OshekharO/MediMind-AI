@@ -6,6 +6,9 @@
 // gates the area; the backend re-checks every permission regardless.
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import ArtifactsView from "./ArtifactsView";
+import AuditLogsView from "./AuditLogsView";
+import UsersView from "./UsersView";
 import {
   fetchArtifactBlob,
   fetchItemArtifacts,
@@ -32,19 +35,22 @@ import {
 } from "./api";
 
 type ViewId =
-  | "overview" | "proposals" | "conflicts" | "duplicates"
-  | "nonmedicine" | "unresolved" | "sources" | "history" | "qa";
+  | "overview" | "users" | "sources" | "artifacts" | "proposals" | "conflicts"
+  | "duplicates" | "nonmedicine" | "unresolved" | "history" | "qa" | "audit";
 
 const NAV: Array<{ id: ViewId; label: string; permissions: string[] }> = [
   { id: "overview", label: "Overview", permissions: ["records.view"] },
+  { id: "users", label: "Users & Admins", permissions: ["admin.users.manage"] },
+  { id: "sources", label: "Sources", permissions: ["records.view"] },
+  { id: "artifacts", label: "Evidence & Storage", permissions: ["records.view"] },
   { id: "proposals", label: "Identity Proposals", permissions: ["records.view"] },
   { id: "conflicts", label: "Conflict Review", permissions: ["records.view"] },
   { id: "duplicates", label: "Duplicate Review", permissions: ["records.view"] },
   { id: "nonmedicine", label: "Non-Medicine Review", permissions: ["records.view"] },
   { id: "unresolved", label: "Unresolved Records", permissions: ["records.view"] },
-  { id: "sources", label: "Source Registry", permissions: ["records.view"] },
   { id: "history", label: "Review History", permissions: ["audit.view", "review.identity.decide"] },
-  { id: "qa", label: "QA & Apply Preview", permissions: ["records.view"] },
+  { id: "qa", label: "QA & Readiness", permissions: ["records.view"] },
+  { id: "audit", label: "Audit Logs", permissions: ["audit.view"] },
 ];
 
 const TYPE_BY_VIEW: Partial<Record<ViewId, string>> = {
@@ -91,15 +97,21 @@ interface DashboardProps {
   me: AdminMe;
   onLogout: () => void;
   onRefreshSession: () => void;
+  initialView?: ViewId;
 }
 
-export default function Dashboard({ me, onLogout, onRefreshSession }: DashboardProps) {
-  const [view, setView] = useState<ViewId>("overview");
-  const [selectedId, setSelectedId] = useState<string | null>(null);
-
+export default function Dashboard({ me, onLogout, onRefreshSession, initialView }: DashboardProps) {
   const visibleNav = NAV.filter((item) =>
     item.permissions.some((p) => hasPermission(me, p)),
   );
+  const [view, setView] = useState<ViewId>(() =>
+    initialView && visibleNav.some((n) => n.id === initialView) ? initialView : "overview",
+  );
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+
+  // If the permitted nav changed (e.g. session refresh), an unreachable
+  // view falls back to overview rather than rendering a hidden area.
+  const effectiveView: ViewId = visibleNav.some((n) => n.id === view) ? view : "overview";
 
   function go(next: ViewId) {
     setView(next);
@@ -139,10 +151,10 @@ export default function Dashboard({ me, onLogout, onRefreshSession }: DashboardP
               <button
                 key={item.id}
                 type="button"
-                aria-current={view === item.id ? "page" : undefined}
+                aria-current={effectiveView === item.id ? "page" : undefined}
                 onClick={() => go(item.id)}
                 className={
-                  view === item.id
+                  effectiveView === item.id
                     ? "rounded-lg bg-teal-700 px-3 py-2 text-left text-sm font-semibold text-white"
                     : "rounded-lg px-3 py-2 text-left text-sm font-medium text-slate-700 hover:bg-slate-200"
                 }
@@ -154,16 +166,19 @@ export default function Dashboard({ me, onLogout, onRefreshSession }: DashboardP
         </aside>
 
         <section className="min-w-0 flex-1">
-          {view === "overview" && <OverviewView onOpen={(v) => go(v)} />}
-          {TYPE_BY_VIEW[view] && !selectedId && (
+          {effectiveView === "overview" && <OverviewView onOpen={(v) => go(v)} />}
+          {effectiveView === "users" && <UsersView me={me} />}
+          {effectiveView === "artifacts" && <ArtifactsView me={me} />}
+          {effectiveView === "audit" && <AuditLogsView />}
+          {TYPE_BY_VIEW[effectiveView] && !selectedId && (
             <ReviewListView
-              key={view}
-              itemType={TYPE_BY_VIEW[view] as string}
-              title={NAV.find((n) => n.id === view)?.label ?? "Review"}
+              key={effectiveView}
+              itemType={TYPE_BY_VIEW[effectiveView] as string}
+              title={NAV.find((n) => n.id === effectiveView)?.label ?? "Review"}
               onOpen={setSelectedId}
             />
           )}
-          {TYPE_BY_VIEW[view] && selectedId && (
+          {TYPE_BY_VIEW[effectiveView] && selectedId && (
             <ReviewDetailView
               key={selectedId}
               itemId={selectedId}
@@ -171,9 +186,9 @@ export default function Dashboard({ me, onLogout, onRefreshSession }: DashboardP
               onBack={() => setSelectedId(null)}
             />
           )}
-          {view === "sources" && <SourcesView me={me} />}
-          {view === "history" && <HistoryView />}
-          {view === "qa" && <QaView me={me} />}
+          {effectiveView === "sources" && <SourcesView me={me} />}
+          {effectiveView === "history" && <HistoryView />}
+          {effectiveView === "qa" && <QaView me={me} />}
         </section>
       </div>
     </main>

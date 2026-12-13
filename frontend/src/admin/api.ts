@@ -308,6 +308,10 @@ export interface ArtifactEntry {
   // Phase 4.12 R1: durable artifact-to-source association (null = unresolved).
   source_id?: string | null;
   lifecycle_status?: string;
+  // Phase 4.13: replacement lineage + purpose (optional for older backends).
+  replaces_artifact_id?: string | null;
+  artifact_purpose?: string;
+  uploaded_by?: string | null;
 }
 
 export function fetchItemArtifacts(itemId: string): Promise<{ item_id: string; artifacts: ArtifactEntry[] }> {
@@ -329,4 +333,284 @@ export async function fetchArtifactBlob(
     throw new Error(`Document request failed (${resp.status}). It may be missing or fail integrity checks.`);
   }
   return resp.blob();
+}
+
+// --- Phase 4.13 user & invitation administration -------------------------------
+// Invitation/resend tokens are returned by the backend exactly once for
+// operator-controlled delivery. This client keeps them in component state
+// only -- never localStorage, never URLs, never logs -- and never claims
+// an email was sent (no mail integration exists).
+
+export interface AdminUser {
+  id: string;
+  email: string;
+  display_name: string | null;
+  is_active: boolean;
+  deactivated_at: string | null;
+  last_login_at: string | null;
+  password_changed_at?: string | null;
+  created_at: string;
+  updated_at?: string | null;
+  roles: string[];
+  active_session_count: number;
+  last_activity_at: string | null;
+}
+
+export interface AdminUserDetail extends AdminUser {
+  invitations: InvitationEntry[];
+  recent_audit: AuditEntry[];
+}
+
+export interface InvitationEntry {
+  id: string;
+  email: string;
+  role_names: string[];
+  invited_by: string | null;
+  created_at: string;
+  expires_at: string;
+  consumed_at: string | null;
+  consumed_by: string | null;
+  revoked_at: string | null;
+  status: "pending" | "consumed" | "revoked" | "expired";
+}
+
+export interface AuditEntry {
+  id: string;
+  actor_id: string | null;
+  event_type: string;
+  outcome: string;
+  target_type: string | null;
+  target_id: string | null;
+  reason: string | null;
+  created_at: string;
+}
+
+async function jpatch<T>(path: string, body?: unknown): Promise<T> {
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  if (csrfToken) headers["X-CSRF-Token"] = csrfToken;
+  const response = await adminFetch(path, {
+    method: "PATCH",
+    headers,
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  if (!response.ok) {
+    let detail: unknown = null;
+    try { detail = (await response.json())?.detail; } catch { detail = null; }
+    const err = new Error(
+      typeof detail === "string" ? detail : `Request failed (${response.status}).`,
+    ) as Error & { status?: number; detail?: unknown };
+    err.status = response.status;
+    err.detail = detail;
+    throw err;
+  }
+  return (await response.json()) as T;
+}
+
+export function fetchUsers(params: {
+  search?: string; role?: string; status?: string; limit?: number; offset?: number;
+}): Promise<{ users: AdminUser[]; total: number; limit: number; offset: number }> {
+  const query = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== undefined) query.set(key, String(value));
+  }
+  return jget(`/api/admin/users?${query.toString()}`);
+}
+
+export function fetchUserDetail(userId: string): Promise<AdminUserDetail> {
+  return jget(`/api/admin/users/${encodeURIComponent(userId)}`);
+}
+
+export function fetchRoles(): Promise<{ roles: Array<{ role: string; permissions: string[] }> }> {
+  return jget("/api/admin/roles");
+}
+
+export function createInvitation(payload: { email: string; roles: string[] }): Promise<{
+  invitation_token: string; expires_at: string; email: string;
+}> {
+  return jpost("/api/admin/auth/invitations", payload);
+}
+
+export function setUserRoles(userId: string, roles: string[]): Promise<Record<string, unknown>> {
+  return jpatch(`/api/admin/users/${encodeURIComponent(userId)}/roles`, { roles });
+}
+
+export function deactivateUser(userId: string): Promise<Record<string, unknown>> {
+  return jpost(`/api/admin/users/${encodeURIComponent(userId)}/deactivate`);
+}
+
+export function reactivateUser(userId: string, reason?: string): Promise<Record<string, unknown>> {
+  return jpost(`/api/admin/users/${encodeURIComponent(userId)}/reactivate`, { reason: reason ?? null });
+}
+
+export function revokeUserSessions(userId: string, reason?: string): Promise<Record<string, unknown>> {
+  return jpost(`/api/admin/users/${encodeURIComponent(userId)}/revoke-sessions`, { reason: reason ?? null });
+}
+
+export function updateUserProfile(userId: string, displayName: string | null): Promise<Record<string, unknown>> {
+  return jpatch(`/api/admin/users/${encodeURIComponent(userId)}/profile`, { display_name: displayName });
+}
+
+export function fetchInvitations(params: {
+  status?: string; limit?: number; offset?: number;
+}): Promise<{ invitations: InvitationEntry[]; total: number }> {
+  const query = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== undefined) query.set(key, String(value));
+  }
+  return jget(`/api/admin/invitations?${query.toString()}`);
+}
+
+export function revokeInvitation(invitationId: string): Promise<Record<string, unknown>> {
+  return jpost(`/api/admin/invitations/${encodeURIComponent(invitationId)}/revoke`);
+}
+
+export function resendInvitation(invitationId: string): Promise<{
+  invitation_token: string; expires_at: string; invitation_id: string; email: string;
+}> {
+  return jpost(`/api/admin/invitations/${encodeURIComponent(invitationId)}/resend`);
+}
+
+export function fetchAuditLogs(params: {
+  event_type?: string; limit?: number; offset?: number;
+}): Promise<{ audit_logs: AuditEntry[] }> {
+  const query = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== undefined) query.set(key, String(value));
+  }
+  return jget(`/api/admin/audit-logs?${query.toString()}`);
+}
+
+// --- Phase 4.13 evidence & storage management ----------------------------------
+
+export interface ArtifactOverview {
+  storage_provider: string;
+  access_model: string;
+  bytes_basis: string;
+  total: number;
+  active_count: number;
+  total_bytes: number;
+  active_bytes: number;
+  by_status: Record<string, number>;
+  by_lifecycle: Record<string, number>;
+  by_mime_type: Record<string, number>;
+  by_jurisdiction: Record<string, number>;
+  by_purpose: Record<string, number>;
+  by_source: Record<string, number>;
+  unresolved_source_count: number;
+  pending_verification: number;
+  failed_verification: number;
+  pending_removal: number;
+  removal_failed: number;
+  tombstones: number;
+  link_count: number;
+  linked_artifact_count: number;
+  replacements: { replaced_events: number; replaced_by_events: number };
+}
+
+export interface ArtifactEvent {
+  id: string;
+  artifact_id: string | null;
+  actor_id: string | null;
+  event_type: string;
+  detail: Record<string, unknown>;
+  created_at: string;
+}
+
+export function fetchArtifacts(params: {
+  status?: string; source_id?: string; search?: string; jurisdiction?: string;
+  mime_type?: string; purpose?: string; lifecycle_status?: string;
+  limit?: number; offset?: number;
+}): Promise<{ total: number; artifacts: ArtifactEntry[] }> {
+  const query = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== undefined) query.set(key, String(value));
+  }
+  return jget(`/api/admin/artifacts?${query.toString()}`);
+}
+
+export function fetchArtifactOverview(): Promise<ArtifactOverview> {
+  return jget("/api/admin/artifacts/overview");
+}
+
+export function fetchArtifact(artifactId: string): Promise<ArtifactEntry> {
+  return jget(`/api/admin/artifacts/${encodeURIComponent(artifactId)}`);
+}
+
+export function fetchArtifactVersions(artifactId: string): Promise<{
+  artifact_id: string; chain: ArtifactEntry[];
+  predecessors: ArtifactEntry[]; successors: ArtifactEntry[];
+}> {
+  return jget(`/api/admin/artifacts/${encodeURIComponent(artifactId)}/versions`);
+}
+
+export function fetchArtifactEvents(artifactId: string): Promise<{
+  artifact_id: string; events: ArtifactEvent[];
+}> {
+  return jget(`/api/admin/artifacts/${encodeURIComponent(artifactId)}/events?limit=100`);
+}
+
+export function inspectArtifactRemoval(artifactId: string): Promise<Record<string, unknown>> {
+  return jpost(`/api/admin/artifacts/${encodeURIComponent(artifactId)}/removal/inspect`);
+}
+
+export function confirmArtifactRemoval(
+  artifactId: string,
+  payload: { expected_sha256: string; removal_operation_id: string; reason: string; confirmation_phrase: string },
+): Promise<Record<string, unknown>> {
+  return jpost(`/api/admin/artifacts/${encodeURIComponent(artifactId)}/removal/confirm`, payload);
+}
+
+// Multipart uploads go through XMLHttpRequest so progress can be shown;
+// credentials + CSRF follow the same contract as fetch calls above.
+function xhrUpload(
+  path: string,
+  form: FormData,
+  onProgress?: (percent: number) => void,
+): Promise<Record<string, unknown>> {
+  return new Promise((resolve, reject) => {
+    if (!apiConfigured) {
+      reject(new Error(API_CONFIG_ERROR));
+      return;
+    }
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", `${API_BASE}${path}`);
+    xhr.withCredentials = true;
+    if (csrfToken) xhr.setRequestHeader("X-CSRF-Token", csrfToken);
+    xhr.upload.onprogress = (event) => {
+      if (event.lengthComputable && onProgress) {
+        onProgress(Math.round((event.loaded / event.total) * 100));
+      }
+    };
+    xhr.onerror = () => reject(new Error("Upload failed: network error."));
+    xhr.onload = () => {
+      let parsed: Record<string, unknown> = {};
+      try { parsed = JSON.parse(xhr.responseText) as Record<string, unknown>; } catch { parsed = {}; }
+      if (xhr.status >= 200 && xhr.status < 300) {
+        resolve(parsed);
+      } else {
+        const detail = typeof parsed.detail === "string" ? parsed.detail : `Request failed (${xhr.status}).`;
+        const err = new Error(detail) as Error & { status?: number };
+        err.status = xhr.status;
+        reject(err);
+      }
+    };
+    xhr.send(form);
+  });
+}
+
+export function uploadArtifact(
+  form: FormData,
+  onProgress?: (percent: number) => void,
+): Promise<Record<string, unknown>> {
+  return xhrUpload("/api/admin/artifacts/upload", form, onProgress);
+}
+
+export function replaceArtifact(
+  artifactId: string,
+  form: FormData,
+  onProgress?: (percent: number) => void,
+): Promise<Record<string, unknown>> {
+  return xhrUpload(
+    `/api/admin/artifacts/${encodeURIComponent(artifactId)}/replace`, form, onProgress,
+  );
 }

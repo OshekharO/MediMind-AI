@@ -27,6 +27,7 @@ MIGRATIONS = [
     "20261212250000_phase491_supabase_storage_provider.sql",
     "20261212260000_phase410_artifact_lifecycle.sql",
     "20261212270000_phase412_source_registry_provenance.sql",
+    "20261212280000_phase413_artifact_replacement.sql",
 ]
 ORIGIN = {"Origin": "http://localhost:5173"}
 SUPER_PW = "SuperAdmin-Horse-9!"

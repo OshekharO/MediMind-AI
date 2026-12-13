@@ -24,6 +24,7 @@ M49 = ROOT / "supabase" / "migrations" / "20261212240000_phase49_evidence_artifa
 M491 = ROOT / "supabase" / "migrations" / "20261212250000_phase491_supabase_storage_provider.sql"
 M410 = ROOT / "supabase" / "migrations" / "20261212260000_phase410_artifact_lifecycle.sql"
 M412 = ROOT / "supabase" / "migrations" / "20261212270000_phase412_source_registry_provenance.sql"
+M413 = ROOT / "supabase" / "migrations" / "20261212280000_phase413_artifact_replacement.sql"
 ORIGIN = {"Origin": "http://localhost:5173"}
 SUPER_PW = "SuperAdmin-Horse-9!"
 USER_PW = "Reviewer-Horse-9!"
@@ -58,6 +59,7 @@ def service():
             cur.execute(M491.read_text(encoding="utf-8"))
             cur.execute(M410.read_text(encoding="utf-8"))
             cur.execute(M412.read_text(encoding="utf-8"))
+            cur.execute(M413.read_text(encoding="utf-8"))
     return AdminAuthService(DSN)
 
 

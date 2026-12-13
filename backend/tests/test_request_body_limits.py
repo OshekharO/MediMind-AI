@@ -21,7 +21,11 @@ from app.main import (
     ARTIFACT_UPLOAD_PATH,
     DEFAULT_BODY_MAX_BYTES,
     MaxRequestBodyMiddleware,
+    is_artifact_replace_path,
 )
+
+REPLACE_UUID = "123e4567-e89b-12d3-a456-426614174000"
+REPLACE = f"/api/admin/artifacts/{REPLACE_UUID}/replace"
 
 UPLOAD = ARTIFACT_UPLOAD_PATH
 # Dummy ceilings: ordinary 10 bytes, upload 20 bytes of file + 5 overhead.
@@ -139,6 +143,43 @@ def test_near_max_file_not_rejected_for_multipart_overhead():
 def test_oversized_actual_file_rejected():
     status, downstream = _run(path=UPLOAD, chunks=(b"f" * (UPLOAD_LIMIT + 1),))
     assert status == 413 and not downstream.called
+
+
+# --- Dummy-ASGI: exact replace exemption (Phase 4.13) ---------------------------
+
+def test_exact_replace_accepts_at_and_below_ceiling():
+    status, downstream = _run(path=REPLACE, chunks=(b"f" * (LIMIT + 1),))
+    assert status == 200 and len(downstream.body) == LIMIT + 1
+    status, downstream = _run(path=REPLACE, chunks=(b"f" * UPLOAD_LIMIT,))
+    assert status == 200 and len(downstream.body) == UPLOAD_LIMIT
+    status, downstream = _run(path=REPLACE, chunks=(b"f" * (UPLOAD_LIMIT + 1),))
+    assert status == 413 and not downstream.called
+
+
+@pytest.mark.parametrize("method,path", [
+    ("GET", REPLACE),
+    ("PUT", REPLACE),
+    ("DELETE", REPLACE),
+    ("POST", REPLACE + "/"),
+    ("POST", REPLACE + "/extra"),
+    ("POST", f"/api/admin/artifacts/{REPLACE_UUID}/replacex"),
+    ("POST", "/api/admin/artifacts/not-a-uuid/replace"),
+    ("POST", "/api/admin/artifacts//replace"),
+    ("POST", f"/api/admin/artifacts/{REPLACE_UUID}/verify"),
+    ("POST", "/api/admin/artifacts/upload/replace"),
+])
+def test_replace_variants_get_no_exemption(method, path):
+    status, downstream = _run(method=method, path=path, chunks=(b"x" * (LIMIT + 1),))
+    assert status == 413 and not downstream.called
+
+
+def test_is_artifact_replace_path_matcher():
+    assert is_artifact_replace_path("POST", REPLACE)
+    assert not is_artifact_replace_path("POST", "/api/admin/artifacts/x/replace")
+    assert not is_artifact_replace_path("GET", REPLACE)
+    assert not is_artifact_replace_path("POST", REPLACE + "/")
+    assert not is_artifact_replace_path(None, REPLACE)
+    assert not is_artifact_replace_path("POST", None)
 
 
 def test_excessive_overhead_rejected():
@@ -315,6 +356,24 @@ def test_real_exact_upload_passes_middleware_to_auth_gate(client):
         headers=ORIGIN)
     assert response.status_code != 413
     assert response.status_code == 503
+
+
+def test_real_exact_replace_passes_middleware_to_auth_gate(client):
+    # Phase 4.13: >64 KiB multipart to the exact replace route passes the
+    # middleware and reaches the auth gate (503 without DATABASE_URL).
+    response = client.post(
+        REPLACE, files={"file": ("big.pdf", BIG_PDF, "application/pdf")},
+        data={"reason": "replacement probe"}, headers=ORIGIN)
+    assert response.status_code != 413
+    assert response.status_code == 503
+
+
+def test_real_replace_variants_get_no_exemption(client):
+    for path in (REPLACE + "/", "/api/admin/artifacts/not-a-uuid/replace"):
+        response = client.post(
+            path, files={"file": ("big.pdf", BIG_PDF, "application/pdf")},
+            data={"reason": "x"}, headers=ORIGIN)
+        assert response.status_code == 413, path
 
 
 def test_real_small_requests_still_work(client):

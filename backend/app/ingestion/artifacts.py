@@ -374,6 +374,9 @@ def _public_row(row: dict) -> dict:
     for field in ("removal_operation_id", "removal_requested_by"):
         value = out.get(field)
         out[field] = str(value) if value is not None else None
+    if "replaces_artifact_id" in out:
+        value = out.get("replaces_artifact_id")
+        out["replaces_artifact_id"] = str(value) if value is not None else None
     return out
 
 
@@ -506,7 +509,10 @@ class ArtifactService:
         return _public_row(row) if row else None
 
     def list_artifacts(self, status: str | None = None, limit: int = 100,
-                       offset: int = 0, source_id: str | None = None) -> dict:
+                       offset: int = 0, source_id: str | None = None,
+                       search: str | None = None, jurisdiction: str | None = None,
+                       mime_type: str | None = None, purpose: str | None = None,
+                       lifecycle_status: str | None = None) -> dict:
         limit = max(1, min(limit, 500))
         offset = max(0, offset)
         clauses, params = [], []
@@ -516,6 +522,27 @@ class ArtifactService:
         if source_id:
             clauses.append("source_id=%s")
             params.append(source_id)
+        if jurisdiction:
+            clauses.append("jurisdiction=%s")
+            params.append(jurisdiction)
+        if mime_type:
+            clauses.append("mime_type=%s")
+            params.append(mime_type)
+        if purpose:
+            clauses.append("artifact_purpose=%s")
+            params.append(purpose)
+        if lifecycle_status:
+            clauses.append("lifecycle_status=%s")
+            params.append(lifecycle_status)
+        term = (search or "").strip()
+        if term:
+            pattern = f"%{term}%"
+            clauses.append(
+                "(original_filename ilike %s or document_title ilike %s"
+                " or source_organisation ilike %s or source_url ilike %s"
+                " or sha256 ilike %s)"
+            )
+            params.extend([pattern] * 5)
         where = f"where {' and '.join(clauses)}" if clauses else ""
         with self._connect() as conn:
             with conn.cursor() as cur:
@@ -529,6 +556,269 @@ class ArtifactService:
                 )
                 rows = [_public_row(r) for r in cur.fetchall()]
         return {"total": total, "limit": limit, "offset": offset, "artifacts": rows}
+
+    def overview(self) -> dict:
+        """Phase 4.13 storage overview from DATABASE metadata only.
+
+        Byte totals are sums of recorded file_size_bytes over artifact
+        rows -- explicitly NOT provider-reported bucket usage (the
+        backend never queries provider quota/usage APIs, and no object
+        key or credential is exposed here)."""
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                def grouped(column: str) -> dict:
+                    cur.execute(
+                        f"select coalesce({column}::text,'') as k, count(*) as n"
+                        f" from public.evidence_artifacts group by {column}")
+                    return {r["k"]: int(r["n"]) for r in cur.fetchall()}
+
+                by_status = grouped("status")
+                by_lifecycle = grouped("lifecycle_status")
+                by_mime = grouped("mime_type")
+                by_jurisdiction = grouped("jurisdiction")
+                by_purpose = grouped("artifact_purpose")
+                by_provider = grouped("storage_provider")
+                cur.execute(
+                    "select coalesce(source_id,'') as sid, count(*) as n"
+                    " from public.evidence_artifacts where lifecycle_status <> 'removed'"
+                    " group by source_id")
+                by_source: dict[str, int] = {}
+                unresolved_source_count = 0
+                for r in cur.fetchall():
+                    if r["sid"]:
+                        by_source[r["sid"]] = int(r["n"])
+                    else:
+                        unresolved_source_count = int(r["n"])
+                cur.execute(
+                    "select count(*) as total,"
+                    " coalesce(sum(file_size_bytes),0) as total_bytes,"
+                    " count(*) filter (where lifecycle_status <> 'removed') as active_count,"
+                    " coalesce(sum(file_size_bytes) filter"
+                    "   (where lifecycle_status <> 'removed'),0) as active_bytes,"
+                    " count(*) filter (where status = 'stored') as pending_verification,"
+                    " count(*) filter (where status in ('hash_mismatch','missing'))"
+                    "   as failed_verification,"
+                    " count(*) filter (where lifecycle_status = 'pending_removal')"
+                    "   as pending_removal,"
+                    " count(*) filter (where lifecycle_status = 'removal_failed')"
+                    "   as removal_failed,"
+                    " count(*) filter (where lifecycle_status = 'removed') as tombstones"
+                    " from public.evidence_artifacts")
+                totals = cur.fetchone()
+                cur.execute("select count(*) as n from public.evidence_artifact_links")
+                link_count = int(cur.fetchone()["n"])
+                cur.execute(
+                    "select count(distinct artifact_id) as n"
+                    " from public.evidence_artifact_links")
+                linked_artifacts = int(cur.fetchone()["n"])
+                cur.execute(
+                    "select event_type, count(*) as n from public.evidence_artifact_events"
+                    " where event_type in ('replaced','replaced_by') group by event_type")
+                replacement_events = {r["event_type"]: int(r["n"]) for r in cur.fetchall()}
+        return {
+            "storage_provider": self.store.name,
+            "access_model": "backend_mediated_private",
+            "bytes_basis": "database_recorded_file_size_bytes_not_provider_usage",
+            "total": int(totals["total"]),
+            "active_count": int(totals["active_count"]),
+            "total_bytes": int(totals["total_bytes"]),
+            "active_bytes": int(totals["active_bytes"]),
+            "by_status": by_status,
+            "by_lifecycle": by_lifecycle,
+            "by_mime_type": by_mime,
+            "by_jurisdiction": by_jurisdiction,
+            "by_purpose": by_purpose,
+            "by_source": by_source,
+            "unresolved_source_count": unresolved_source_count,
+            "pending_verification": int(totals["pending_verification"]),
+            "failed_verification": int(totals["failed_verification"]),
+            "pending_removal": int(totals["pending_removal"]),
+            "removal_failed": int(totals["removal_failed"]),
+            "tombstones": int(totals["tombstones"]),
+            "link_count": link_count,
+            "linked_artifact_count": linked_artifacts,
+            "replacements": {
+                "replaced_events": replacement_events.get("replaced", 0),
+                "replaced_by_events": replacement_events.get("replaced_by", 0),
+            },
+        }
+
+    def list_events(self, artifact_id: str, limit: int = 100) -> dict:
+        aid = self._parse_uuid(artifact_id)
+        if aid is None:
+            raise ArtifactNotFound("artifact not found")
+        if self._raw(str(aid)) is None:
+            raise ArtifactNotFound("artifact not found")
+        limit = max(1, min(int(limit), 500))
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "select id, artifact_id, actor_id, event_type, detail, created_at"
+                    " from public.evidence_artifact_events where artifact_id=%s"
+                    " order by created_at, id limit %s",
+                    (str(aid), limit),
+                )
+                events = []
+                for r in cur.fetchall():
+                    item = {**r, "id": str(r["id"]),
+                            "artifact_id": str(r["artifact_id"]) if r.get("artifact_id") else None,
+                            "actor_id": str(r["actor_id"]) if r.get("actor_id") else None}
+                    created = item.get("created_at")
+                    if created is not None and hasattr(created, "isoformat"):
+                        item["created_at"] = created.isoformat()
+                    events.append(item)
+        return {"artifact_id": str(aid), "events": events}
+
+    def versions(self, artifact_id: str) -> dict:
+        """Replacement lineage chain for one artifact (Phase 4.13).
+
+        predecessors: walked via replaces_artifact_id upward (nearest
+        first). successors: walked downward breadth/depth via rows whose
+        replaces_artifact_id points at the current artifact. Cycles
+        (impossible through the service, possible via direct SQL) are
+        cut with a visited set -- lineage reads never loop."""
+        aid = self._parse_uuid(artifact_id)
+        if aid is None:
+            raise ArtifactNotFound("artifact not found")
+        root_id = str(aid)
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "select * from public.evidence_artifacts where id=%s", (root_id,))
+                root = cur.fetchone()
+                if root is None:
+                    raise ArtifactNotFound("artifact not found")
+                cur.execute(
+                    "with recursive chain(id, depth) as ("
+                    "  select replaces_artifact_id, 1 from public.evidence_artifacts"
+                    "   where id=%s and replaces_artifact_id is not null"
+                    "  union all"
+                    "  select a.replaces_artifact_id, c.depth+1 from public.evidence_artifacts a"
+                    "   join chain c on a.id = c.id"
+                    "   where a.replaces_artifact_id is not null and c.depth < 100)"
+                    " select a.* from public.evidence_artifacts a"
+                    " join chain c on a.id = c.id order by c.depth",
+                    (root_id,),
+                )
+                predecessors = [_public_row(r) for r in cur.fetchall()]
+                cur.execute(
+                    "with recursive chain(id, depth) as ("
+                    "  select id, 1 from public.evidence_artifacts"
+                    "   where replaces_artifact_id=%s"
+                    "  union all"
+                    "  select a.id, c.depth+1 from public.evidence_artifacts a"
+                    "   join chain c on a.replaces_artifact_id = c.id"
+                    "   where c.depth < 100)"
+                    " select a.* from public.evidence_artifacts a"
+                    " join chain c on a.id = c.id order by c.depth, a.created_at",
+                    (root_id,),
+                )
+                successors = [_public_row(r) for r in cur.fetchall()]
+        root_public = _public_row(root)
+        chain = list(reversed(predecessors)) + [root_public] + successors
+        return {"artifact_id": root_id, "chain": chain,
+                "predecessors": predecessors, "successors": successors}
+
+    def replace(self, artifact_id: str, content: bytes, filename: str, actor_id,
+                *, reason: str, expected_sha256: str | None = None) -> dict:
+        """Phase 4.13: create a NEW immutable artifact replacing another.
+
+        The predecessor row, metadata, links, and event history are
+        preserved untouched; links are NEVER redirected (re-linking is a
+        separate explicit operator action). Source/provenance fields are
+        copied from the predecessor -- copying grants NO licence or
+        identity eligibility. Removal tombstones cannot be replaced,
+        identical bytes conflict, and a mandatory reason is required.
+        The new bytes are independently sniffed/hashed/read-back
+        verified exactly as a fresh upload."""
+        aid = self._parse_uuid(artifact_id)
+        if aid is None:
+            raise ArtifactNotFound("artifact not found")
+        reason_clean = (reason or "").strip()
+        if not reason_clean or len(reason_clean) > 1000:
+            raise ArtifactValidationFailed("a replacement reason is required")
+        if not content:
+            raise ArtifactValidationFailed("empty file")
+        if len(content) > self.max_bytes:
+            raise ArtifactValidationFailed(
+                f"file exceeds maximum size of {self.max_bytes} bytes")
+        safe_name = sanitize_filename(filename)
+        mime = sniff_mime(content, safe_name)
+        new_sha = hashlib.sha256(content).hexdigest()
+        expected = (expected_sha256 or "").strip().lower() or None
+        if expected is not None and not _SHA_RE.match(expected):
+            raise ArtifactValidationFailed("expected_sha256 must be 64 hex characters")
+        if expected is not None and expected != new_sha:
+            raise ArtifactValidationFailed("expected_sha256 does not match the uploaded bytes")
+        original = self._raw(str(aid))
+        if original is None:
+            raise ArtifactNotFound("artifact not found")
+        if original.get("lifecycle_status") == "removed":
+            raise ArtifactConflict("a removed artifact cannot be replaced")
+        if new_sha == original.get("sha256"):
+            raise ArtifactConflict(
+                "replacement bytes are identical to the artifact being replaced")
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "select id from public.evidence_artifacts where sha256=%s", (new_sha,))
+                duplicate = cur.fetchone()
+        if duplicate is not None:
+            raise ArtifactConflict(
+                f"replacement bytes already exist as artifact {duplicate['id']};"
+                " reference that artifact instead of creating duplicate lineage")
+        object_key = f"artifacts/{new_sha}/{uuid.uuid4()}"
+        self.store.put(object_key, content)
+        readback = self.store.get(object_key)
+        readback_ok = readback is not None and hashlib.sha256(readback).hexdigest() == new_sha
+        status = "verified" if readback_ok else "stored"
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "insert into public.evidence_artifacts"
+                    " (sha256, original_filename, storage_provider, object_key, mime_type,"
+                    "  file_size_bytes, source_url, source_organisation, document_title,"
+                    "  publication_date, retrieved_at, jurisdiction, status, expected_sha256,"
+                    "  uploaded_by, verified_at, artifact_purpose, source_id,"
+                    "  replaces_artifact_id)"
+                    " values (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,"
+                    "  case when %s='verified' then now() end, %s, %s, %s)"
+                    " returning *",
+                    (new_sha, safe_name, self.store.name, object_key, mime, len(content),
+                     original.get("source_url") or "",
+                     original.get("source_organisation") or "",
+                     original.get("document_title") or "",
+                     original.get("publication_date"),
+                     original.get("retrieved_at"),
+                     original.get("jurisdiction") or "IN",
+                     status, expected, actor_id, status,
+                     original.get("artifact_purpose") or "evidence",
+                     original.get("source_id"), str(aid)),
+                )
+                row = cur.fetchone()
+                self._event(cur, row["id"], actor_id, "uploaded",
+                            {"filename": safe_name, "size": len(content),
+                             "method": "artifact_replace"})
+                if status == "verified":
+                    self._event(cur, row["id"], actor_id, "verified", {"readback": True})
+                else:
+                    self._event(cur, row["id"], actor_id, "verification_failed",
+                                {"readback": False})
+                self._event(cur, row["id"], actor_id, "replaced", {
+                    "replaces_artifact_id": str(aid),
+                    "reason": reason_clean,
+                    "filename": safe_name,
+                    "size": len(content),
+                })
+                self._event(cur, original["id"], actor_id, "replaced_by", {
+                    "replacement_artifact_id": str(row["id"]),
+                    "replacement_sha256": new_sha,
+                    "reason": reason_clean,
+                })
+                conn.commit()
+        result = _public_row(row)
+        result["created"] = True
+        return result
 
     def verify(self, artifact_id: str, actor_id=None) -> dict:
         row = self._raw(artifact_id)

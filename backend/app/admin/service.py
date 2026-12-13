@@ -572,21 +572,352 @@ class AdminAuthService:
 
     # -- administration ---------------------------------------------------------
 
-    def list_users(self) -> list[dict]:
+    # -- Phase 4.13 user administration ----------------------------------------
+    # Enriched listing/detail, reactivation, session revocation, profile
+    # edits, and invitation revoke/resend. Actor identity always comes
+    # from the validated session; every mutation is audited. Invitation
+    # tokens are returned exactly once (create/resend) and only their
+    # hashes are ever stored -- list/detail responses never expose a
+    # token hash, and no email delivery is claimed (none exists).
+
+    @staticmethod
+    def _parse_user_uuid(value) -> str | None:
+        import uuid as _uuid
+
+        try:
+            return str(_uuid.UUID(str(value)))
+        except (ValueError, AttributeError, TypeError):
+            return None
+
+    @staticmethod
+    def _normalise_roles(raw) -> list:
+        if raw is None:
+            return []
+        if isinstance(raw, str):
+            try:
+                parsed = json.loads(raw)
+            except (ValueError, TypeError):
+                return [raw] if raw else []
+            return parsed if isinstance(parsed, list) else []
+        return list(raw)
+
+    @staticmethod
+    def _invitation_status(row: dict) -> str:
+        if row.get("consumed_at"):
+            return "consumed"
+        if row.get("revoked_at"):
+            return "revoked"
+        expires = row.get("expires_at")
+        if expires is not None and _now() >= expires:
+            return "expired"
+        return "pending"
+
+    def _user_page_query(self, *, search=None, role=None, status=None):
+        clauses: list[str] = []
+        params: list = []
+        term = (search or "").strip()
+        if term:
+            pattern = f"%{term}%"
+            clauses.append("(u.email ilike %s or coalesce(u.display_name,'') ilike %s)")
+            params.extend([pattern, pattern])
+        role_clean = (role or "").strip()
+        if role_clean:
+            clauses.append(
+                "exists (select 1 from public.admin_user_roles ur2"
+                " join public.admin_roles r2 on r2.id = ur2.role_id"
+                " where ur2.user_id = u.id and r2.name = %s)"
+            )
+            params.append(role_clean)
+        status_clean = (status or "").strip().lower()
+        if status_clean == "active":
+            clauses.append("u.is_active")
+        elif status_clean in ("inactive", "deactivated"):
+            clauses.append("not u.is_active")
+        elif status_clean not in ("", "all"):
+            raise ValidationFailed("status must be 'active', 'inactive' or 'all'")
+        where = f"where {' and '.join(clauses)}" if clauses else ""
+        return where, params
+
+    _USER_SELECT = (
+        "select u.id, u.email, u.display_name, u.is_active, u.deactivated_at,"
+        " u.last_login_at, u.password_changed_at, u.created_at, u.updated_at,"
+        " coalesce(array_agg(r.name order by r.name)"
+        " filter (where r.name is not null), '{}') as roles,"
+        " (select count(*) from public.admin_sessions s where s.user_id = u.id"
+        "   and s.revoked_at is null and s.absolute_expires_at > now()"
+        "   and s.idle_expires_at > now()) as active_session_count,"
+        " (select max(s2.last_seen_at) from public.admin_sessions s2"
+        "   where s2.user_id = u.id) as last_activity_at"
+        " from public.admin_users u"
+        " left join public.admin_user_roles ur on ur.user_id = u.id"
+        " left join public.admin_roles r on r.id = ur.role_id"
+    )
+
+    @staticmethod
+    def _public_user(row: dict) -> dict:
+        out = dict(row)
+        out["id"] = str(row["id"])
+        out["roles"] = list(row.get("roles") or [])
+        out["active_session_count"] = int(row.get("active_session_count") or 0)
+        return out
+
+    def list_users_page(self, *, search=None, role=None, status=None,
+                        limit: int = 100, offset: int = 0) -> dict:
+        limit = max(1, min(int(limit), 500))
+        offset = max(0, int(offset))
+        where, params = self._user_page_query(search=search, role=role, status=status)
         with self._connect() as conn:
             with conn.cursor() as cur:
                 cur.execute(
-                    "select u.id, u.email, u.display_name, u.is_active, u.last_login_at,"
-                    " u.created_at, coalesce(array_agg(r.name order by r.name)"
-                    " filter (where r.name is not null), '{}') as roles"
-                    " from public.admin_users u"
-                    " left join public.admin_user_roles ur on ur.user_id = u.id"
-                    " left join public.admin_roles r on r.id = ur.role_id"
-                    " group by u.id order by u.created_at"
+                    f"select count(distinct u.id) as n from public.admin_users u"
+                    f" left join public.admin_user_roles urx on urx.user_id = u.id"
+                    f" left join public.admin_roles rx on rx.id = urx.role_id {where}",
+                    params,
                 )
-                return [
-                    {**row, "id": str(row["id"])} for row in cur.fetchall()
+                total = int(cur.fetchone()["n"])
+                cur.execute(
+                    self._USER_SELECT + f" {where} group by u.id"
+                    " order by u.created_at, u.id limit %s offset %s",
+                    (*params, limit, offset),
+                )
+                users = [self._public_user(r) for r in cur.fetchall()]
+        return {"users": users, "total": total, "limit": limit, "offset": offset}
+
+    def get_user(self, target_user_id: str) -> dict:
+        uid = self._parse_user_uuid(target_user_id)
+        if uid is None:
+            raise NotFound("administrator not found")
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    self._USER_SELECT + " where u.id = %s group by u.id", (uid,)
+                )
+                row = cur.fetchone()
+                if row is None:
+                    raise NotFound("administrator not found")
+                user = self._public_user(row)
+                cur.execute(
+                    "select id, email, role_names, invited_by, created_at, expires_at,"
+                    " consumed_at, consumed_by, revoked_at from public.admin_invitations"
+                    " where lower(email) = lower(%s) order by created_at desc limit 20",
+                    (row["email"],),
+                )
+                invitations = []
+                for inv in cur.fetchall():
+                    item = {**inv, "id": str(inv["id"]),
+                            "invited_by": str(inv["invited_by"]) if inv.get("invited_by") else None,
+                            "consumed_by": str(inv["consumed_by"]) if inv.get("consumed_by") else None,
+                            "role_names": self._normalise_roles(inv.get("role_names"))}
+                    item["status"] = self._invitation_status(inv)
+                    invitations.append(item)
+                cur.execute(
+                    "select id, actor_id, event_type, outcome, target_type, target_id,"
+                    " reason, created_at from public.admin_audit_logs"
+                    " where actor_id = %s or target_id = %s order by created_at desc limit 20",
+                    (uid, uid),
+                )
+                recent_audit = [
+                    {**r, "id": str(r["id"]),
+                     "actor_id": str(r["actor_id"]) if r.get("actor_id") else None}
+                    for r in cur.fetchall()
                 ]
+        user["invitations"] = invitations
+        user["recent_audit"] = recent_audit
+        return user
+
+    def reactivate_user(self, actor: Actor, target_user_id: str, *,
+                        reason: str | None = None, correlation_id=None) -> None:
+        uid = self._parse_user_uuid(target_user_id)
+        if uid is None:
+            raise NotFound("administrator not found")
+        if actor.user_id == uid:
+            raise Forbidden("administrators cannot reactivate themselves")
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute("select id, is_active from public.admin_users where id = %s", (uid,))
+                target = cur.fetchone()
+                if target is None:
+                    raise NotFound("administrator not found")
+                if target["is_active"]:
+                    raise Conflict("administrator is already active")
+                cur.execute(
+                    "update public.admin_users set is_active = true,"
+                    " deactivated_at = null, updated_at = now() where id = %s",
+                    (uid,),
+                )
+                self._audit(
+                    cur, actor_id=actor.user_id, event_type="user_reactivated",
+                    outcome="success", target_type="admin_user", target_id=uid,
+                    reason=(reason or "").strip()[:500] or None,
+                    correlation_id=correlation_id,
+                )
+                conn.commit()
+
+    def revoke_user_sessions_admin(self, actor: Actor, target_user_id: str, *,
+                                   reason: str | None = None,
+                                   correlation_id=None) -> int:
+        uid = self._parse_user_uuid(target_user_id)
+        if uid is None:
+            raise NotFound("administrator not found")
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute("select id from public.admin_users where id = %s", (uid,))
+                if cur.fetchone() is None:
+                    raise NotFound("administrator not found")
+                # Self-revocation keeps the caller's current session alive;
+                # revoking someone else revokes all of their sessions.
+                except_session = actor.session_id if actor.user_id == uid else None
+                revoked = self._revoke_user_sessions(
+                    cur, uid, except_session_id=except_session,
+                    reason="revoked_by_admin",
+                )
+                reason_clean = (reason or "").strip()[:400]
+                audit_reason = (
+                    f"{reason_clean};sessions_revoked={revoked}" if reason_clean
+                    else f"sessions_revoked={revoked}"
+                )
+                self._audit(
+                    cur, actor_id=actor.user_id, event_type="sessions_revoked",
+                    outcome="success", target_type="admin_user", target_id=uid,
+                    reason=audit_reason,
+                    correlation_id=correlation_id,
+                )
+                conn.commit()
+                return revoked
+
+    def update_user_profile(self, actor: Actor, target_user_id: str,
+                            display_name: str | None, *, correlation_id=None) -> None:
+        uid = self._parse_user_uuid(target_user_id)
+        if uid is None:
+            raise NotFound("administrator not found")
+        if actor.user_id != uid and "admin.users.manage" not in actor.permissions:
+            raise Forbidden("not permitted to edit another administrator's profile")
+        clean = (display_name or "").strip()
+        if len(clean) > 120:
+            raise ValidationFailed("display_name must be at most 120 characters")
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute("select id from public.admin_users where id = %s", (uid,))
+                if cur.fetchone() is None:
+                    raise NotFound("administrator not found")
+                cur.execute(
+                    "update public.admin_users set display_name = %s, updated_at = now()"
+                    " where id = %s",
+                    (clean or None, uid),
+                )
+                self._audit(
+                    cur, actor_id=actor.user_id, event_type="profile_updated",
+                    outcome="success", target_type="admin_user", target_id=uid,
+                    reason="display_name_changed", correlation_id=correlation_id,
+                )
+                conn.commit()
+
+    def list_invitations(self, *, status: str | None = None,
+                         limit: int = 100, offset: int = 0) -> dict:
+        limit = max(1, min(int(limit), 500))
+        offset = max(0, int(offset))
+        status_clean = (status or "").strip().lower()
+        if status_clean not in ("", "all", "pending", "consumed", "revoked", "expired"):
+            raise ValidationFailed("unknown invitation status filter")
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "select id, email, role_names, invited_by, created_at, expires_at,"
+                    " consumed_at, consumed_by, revoked_at from public.admin_invitations"
+                    " order by created_at desc"
+                )
+                rows = cur.fetchall()
+        invitations = []
+        for inv in rows:
+            item = {**inv, "id": str(inv["id"]),
+                    "invited_by": str(inv["invited_by"]) if inv.get("invited_by") else None,
+                    "consumed_by": str(inv["consumed_by"]) if inv.get("consumed_by") else None,
+                    "role_names": self._normalise_roles(inv.get("role_names"))}
+            item["status"] = self._invitation_status(inv)
+            invitations.append(item)
+        if status_clean and status_clean != "all":
+            invitations = [i for i in invitations if i["status"] == status_clean]
+        total = len(invitations)
+        return {"invitations": invitations[offset:offset + limit],
+                "total": total, "limit": limit, "offset": offset}
+
+    def revoke_invitation(self, actor: Actor, invitation_id: str, *,
+                          correlation_id=None) -> None:
+        iid = self._parse_user_uuid(invitation_id)
+        if iid is None:
+            raise NotFound("invitation not found")
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "select id, email, consumed_at, revoked_at from public.admin_invitations"
+                    " where id = %s",
+                    (iid,),
+                )
+                inv = cur.fetchone()
+                if inv is None:
+                    raise NotFound("invitation not found")
+                if inv["consumed_at"]:
+                    raise Conflict("invitation has already been consumed")
+                if inv["revoked_at"]:
+                    raise Conflict("invitation has already been revoked")
+                cur.execute(
+                    "update public.admin_invitations set revoked_at = now() where id = %s",
+                    (iid,),
+                )
+                self._audit(
+                    cur, actor_id=actor.user_id, event_type="invitation_revoked",
+                    outcome="success", target_type="admin_invitation", target_id=iid,
+                    correlation_id=correlation_id, email_hash=hash_token(inv["email"]),
+                )
+                conn.commit()
+
+    def resend_invitation(self, actor: Actor, invitation_id: str, *,
+                          correlation_id=None) -> tuple[str, datetime, str, str]:
+        iid = self._parse_user_uuid(invitation_id)
+        if iid is None:
+            raise NotFound("invitation not found")
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "select id, email, role_names, consumed_at from public.admin_invitations"
+                    " where id = %s",
+                    (iid,),
+                )
+                inv = cur.fetchone()
+                if inv is None:
+                    raise NotFound("invitation not found")
+                if inv["consumed_at"]:
+                    raise Conflict("invitation has already been consumed")
+                role_names = self._normalise_roles(inv.get("role_names"))
+                # Re-validated: roles may have been removed since invite.
+                self._validate_roles_exist(cur, role_names)
+                cur.execute(
+                    "select id from public.admin_users where lower(email) = %s",
+                    (inv["email"].lower(),),
+                )
+                if cur.fetchone() is not None:
+                    raise Conflict("an administrator with this email already exists")
+                raw_token = generate_token()
+                expires = _now() + self._invitation_ttl
+                # Replacing the hash invalidates any previously issued token;
+                # a revoked invitation is explicitly re-issued by this action.
+                cur.execute(
+                    "update public.admin_invitations set token_hash = %s, expires_at = %s,"
+                    " revoked_at = null where id = %s",
+                    (hash_token(raw_token), expires, iid),
+                )
+                self._audit(
+                    cur, actor_id=actor.user_id, event_type="invitation_resent",
+                    outcome="success", target_type="admin_invitation", target_id=iid,
+                    reason=f"roles={','.join(role_names)}", correlation_id=correlation_id,
+                    email_hash=hash_token(inv["email"]),
+                )
+                conn.commit()
+                return raw_token, expires, str(iid), inv["email"]
+
+    def list_users(self) -> list[dict]:
+        # Backward-compatible plain listing (enriched rows, created order).
+        return self.list_users_page(limit=500)["users"]
 
     def list_roles(self) -> list[dict]:
         with self._connect() as conn:

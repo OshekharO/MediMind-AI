@@ -13,6 +13,8 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
+import uuid as _uuid
+
 from app import db
 from app.admin.artifact_router import artifacts_router, item_artifacts_router
 from app.admin.review_router import review_router, sources_router
@@ -36,6 +38,13 @@ settings.require_production_config()
 # slashes, extra segments, query tricks, and other methods never qualify.
 ARTIFACT_UPLOAD_PATH = "/api/admin/artifacts/upload"
 ARTIFACT_UPLOAD_METHOD = "POST"
+# Phase 4.13: the replacement upload route gets the same narrow exemption.
+# Match is exact-shaped: POST /api/admin/artifacts/{uuid}/replace where the
+# middle segment is a single parseable UUID -- prefixes, trailing slashes,
+# extra segments, non-UUID segments, and other methods never qualify.
+ARTIFACT_REPLACE_PREFIX = "/api/admin/artifacts/"
+ARTIFACT_REPLACE_SUFFIX = "/replace"
+ARTIFACT_REPLACE_METHOD = "POST"
 DEFAULT_BODY_MAX_BYTES = 65_536
 # Multipart overhead allowance for the upload route: boundary lines,
 # per-part headers (incl. the bounded filename), CRLFs, and the bounded
@@ -44,6 +53,22 @@ DEFAULT_BODY_MAX_BYTES = 65_536
 # overhead (body minus file bytes) only in combination with the file
 # near max: `upload_limit = artifact_max_bytes + overhead`.
 ARTIFACT_UPLOAD_OVERHEAD_BYTES = 65_536
+
+
+def is_artifact_replace_path(method, path) -> bool:
+    """Exact-shaped matcher for POST /api/admin/artifacts/{uuid}/replace."""
+    if method != ARTIFACT_REPLACE_METHOD or not isinstance(path, str):
+        return False
+    if not path.startswith(ARTIFACT_REPLACE_PREFIX) or not path.endswith(ARTIFACT_REPLACE_SUFFIX):
+        return False
+    middle = path[len(ARTIFACT_REPLACE_PREFIX):-len(ARTIFACT_REPLACE_SUFFIX)]
+    if not middle or "/" in middle:
+        return False
+    try:
+        _uuid.UUID(middle)
+    except (ValueError, AttributeError, TypeError):
+        return False
+    return True
 
 
 class MaxRequestBodyMiddleware:
@@ -86,6 +111,8 @@ class MaxRequestBodyMiddleware:
     def _limit_for(self, scope) -> int:
         if (scope.get("method") == ARTIFACT_UPLOAD_METHOD
                 and scope.get("path") == ARTIFACT_UPLOAD_PATH):
+            return self.upload_limit
+        if is_artifact_replace_path(scope.get("method"), scope.get("path")):
             return self.upload_limit
         return self.max_bytes
 

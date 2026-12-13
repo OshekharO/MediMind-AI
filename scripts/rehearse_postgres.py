@@ -41,6 +41,7 @@ MIGRATIONS = [
     "20261212250000_phase491_supabase_storage_provider.sql",
     "20261212260000_phase410_artifact_lifecycle.sql",
     "20261212270000_phase412_source_registry_provenance.sql",
+    "20261212280000_phase413_artifact_replacement.sql",
 ]
 DSN = os.environ.get(
     "MEDIMIND_REHEARSAL_DATABASE_URL",
@@ -512,7 +513,7 @@ def main():
         " join public.admin_roles r on r.id=rp.role_id where r.name='Super Admin')"
     )
     roles_count, super_perms = cur.fetchone()
-    check("admin-seed-roles-permissions", roles_count == 5 and super_perms == 12,
+    check("admin-seed-roles-permissions", roles_count == 5 and super_perms == 13,
           f"(roles={roles_count}, super_admin_permissions={super_perms})")
     cur.execute("set role anon")
     expect_error(cur, "rls-anon-no-access-admin-users", "select id from public.admin_users")
@@ -753,6 +754,49 @@ def main():
         "select id from public.source_licence_decisions",
     )
     cur.execute("reset role")
+
+    # --- Phase 4.13 artifact replacement lineage probes ---
+    cur.execute(
+        "select replaces_artifact_id from public.evidence_artifacts where id=%s",
+        (probe_artifact_id,),
+    )
+    check("phase413-replaces-column-null-default", cur.fetchone()[0] is None)
+    cur.execute(
+        "insert into public.evidence_artifacts"
+        " (sha256, original_filename, storage_provider, object_key, mime_type,"
+        " file_size_bytes, replaces_artifact_id)"
+        " values (%s,'probe6.pdf','local','artifacts/probe/key6','application/pdf',123,%s)"
+        " returning id",
+        ("e" * 64, probe_artifact_id),
+    )
+    probe_replacement_id = cur.fetchone()[0]
+    check("phase413-replacement-fk-accepts", probe_replacement_id is not None)
+    expect_error(
+        cur, "phase413-replacement-fk-rejects-bogus",
+        "insert into public.evidence_artifacts"
+        " (sha256, original_filename, storage_provider, object_key, mime_type,"
+        " file_size_bytes, replaces_artifact_id)"
+        " values (%s,'probe7.pdf','local','artifacts/probe/key7','application/pdf',123,"
+        " '00000000-0000-0000-0000-000000000000')",
+        ("f" * 64,),
+    )
+    for ev in ("replaced", "replaced_by"):
+        cur.execute(
+            "insert into public.evidence_artifact_events (artifact_id, actor_id, event_type)"
+            " values (%s,%s,%s) returning id",
+            (probe_artifact_id, probe_user_id, ev),
+        )
+        check(f"phase413-event-{ev}-accepted", cur.fetchone()[0] is not None)
+    cur.execute(
+        "select r.name from public.admin_role_permissions rp"
+        " join public.admin_roles r on r.id=rp.role_id"
+        " join public.admin_permissions p on p.id=rp.permission_id"
+        " where p.name='artifacts.replace'"
+    )
+    check(
+        "phase413-replace-permission-super-admin-only",
+        [r[0] for r in cur.fetchall()] == ["Super Admin"],
+    )
 
     failed = [name for name, ok in results if not ok]
     print(f"SUMMARY: {len(results) - len(failed)}/{len(results)} checks passed; failures={failed}")

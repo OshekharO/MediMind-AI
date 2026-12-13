@@ -217,6 +217,14 @@ class SetRolesRequest(BaseModel):
     roles: list[str] = Field(max_length=5)
 
 
+class ReasonRequest(BaseModel):
+    reason: str | None = Field(default=None, max_length=1000)
+
+
+class ProfileUpdateRequest(BaseModel):
+    display_name: str | None = Field(default=None, max_length=120)
+
+
 # --- auth endpoints ------------------------------------------------------------
 
 @router.post("/auth/login")
@@ -343,9 +351,118 @@ def accept_password_reset(payload: AcceptPasswordResetRequest, request: Request,
 # --- administration endpoints --------------------------------------------------
 
 @router.get("/users")
-def list_users(actor: Actor = Depends(require_permission("admin.users.manage")),
+def list_users(search: str | None = None, role: str | None = None,
+               status: str | None = None, limit: int = 100, offset: int = 0,
+               actor: Actor = Depends(require_permission("admin.users.manage")),
                service: AdminAuthService = Depends(get_admin_service)) -> dict:
-    return {"users": service.list_users()}
+    try:
+        return service.list_users_page(search=search, role=role, status=status,
+                                       limit=limit, offset=offset)
+    except ValidationFailed as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+
+@router.get("/users/{user_id}")
+def get_user(user_id: str,
+             actor: Actor = Depends(require_permission("admin.users.manage")),
+             service: AdminAuthService = Depends(get_admin_service)) -> dict:
+    try:
+        return service.get_user(user_id)
+    except NotFound:
+        raise HTTPException(status_code=404, detail="Administrator not found.")
+
+
+@router.post("/users/{user_id}/reactivate")
+def reactivate_user(user_id: str, payload: ReasonRequest, request: Request,
+                    actor: Actor = Depends(require_permission("admin.users.manage")),
+                    _: Actor = Depends(csrf_protect),
+                    service: AdminAuthService = Depends(get_admin_service)) -> dict:
+    try:
+        service.reactivate_user(actor, user_id, reason=payload.reason,
+                                correlation_id=_correlation_id(request))
+    except Forbidden as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except Conflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    except NotFound:
+        raise HTTPException(status_code=404, detail="Administrator not found.")
+    return {"status": "reactivated", "user_id": user_id}
+
+
+@router.post("/users/{user_id}/revoke-sessions")
+def revoke_user_sessions(user_id: str, payload: ReasonRequest, request: Request,
+                         actor: Actor = Depends(require_permission("admin.users.manage")),
+                         _: Actor = Depends(csrf_protect),
+                         service: AdminAuthService = Depends(get_admin_service)) -> dict:
+    try:
+        revoked = service.revoke_user_sessions_admin(
+            actor, user_id, reason=payload.reason,
+            correlation_id=_correlation_id(request))
+    except NotFound:
+        raise HTTPException(status_code=404, detail="Administrator not found.")
+    return {"status": "sessions_revoked", "user_id": user_id, "revoked_count": revoked}
+
+
+@router.patch("/users/{user_id}/profile")
+def update_user_profile(user_id: str, payload: ProfileUpdateRequest, request: Request,
+                        actor: Actor = Depends(get_current_actor),
+                        _: Actor = Depends(csrf_protect),
+                        service: AdminAuthService = Depends(get_admin_service)) -> dict:
+    try:
+        service.update_user_profile(actor, user_id, payload.display_name,
+                                    correlation_id=_correlation_id(request))
+    except Forbidden as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except NotFound:
+        raise HTTPException(status_code=404, detail="Administrator not found.")
+    except ValidationFailed as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    return {"status": "profile_updated", "user_id": user_id}
+
+
+@router.get("/invitations")
+def list_invitations(status: str | None = None, limit: int = 100, offset: int = 0,
+                     actor: Actor = Depends(require_permission("admin.users.manage")),
+                     service: AdminAuthService = Depends(get_admin_service)) -> dict:
+    try:
+        return service.list_invitations(status=status, limit=limit, offset=offset)
+    except ValidationFailed as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+
+@router.post("/invitations/{invitation_id}/revoke")
+def revoke_invitation(invitation_id: str, request: Request,
+                      actor: Actor = Depends(require_permission("admin.users.manage")),
+                      _: Actor = Depends(csrf_protect),
+                      service: AdminAuthService = Depends(get_admin_service)) -> dict:
+    try:
+        service.revoke_invitation(actor, invitation_id,
+                                  correlation_id=_correlation_id(request))
+    except Conflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    except NotFound:
+        raise HTTPException(status_code=404, detail="Invitation not found.")
+    return {"status": "invitation_revoked", "invitation_id": invitation_id}
+
+
+@router.post("/invitations/{invitation_id}/resend")
+def resend_invitation(invitation_id: str, request: Request,
+                      actor: Actor = Depends(require_permission("admin.users.manage")),
+                      _: Actor = Depends(csrf_protect),
+                      service: AdminAuthService = Depends(get_admin_service)) -> dict:
+    try:
+        raw_token, expires, iid, email = service.resend_invitation(
+            actor, invitation_id, correlation_id=_correlation_id(request))
+    except Conflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    except NotFound:
+        raise HTTPException(status_code=404, detail="Invitation not found.")
+    except ValidationFailed as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    # Raw token returned exactly once for operator-controlled delivery.
+    # No email is sent by this system; delivery is the operator's task.
+    return {"invitation_token": raw_token, "expires_at": expires.isoformat(),
+            "invitation_id": iid, "email": email}
 
 
 @router.get("/roles")

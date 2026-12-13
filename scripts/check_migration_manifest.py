@@ -42,6 +42,8 @@ EXPECTED = [
     "20261212260000_phase410_artifact_lifecycle.sql",
     # Phase 4.12 source registry/provenance: prepared locally, NOT applied.
     "20261212270000_phase412_source_registry_provenance.sql",
+    # Phase 4.13 artifact replacement lineage: prepared locally, NOT applied.
+    "20261212280000_phase413_artifact_replacement.sql",
 ]
 
 DESTRUCTIVE_MARKERS = ("drop table", "drop column", "truncate", "delete from")
@@ -112,6 +114,15 @@ def main() -> int:
     # source_id NULL by design.
     if "2dfe898f53119c2321d02facfe062fde259ab0a0739fd2d960a932752c384fdf" in registry:
         failures.append("phase412 migration must not match the B7 tombstone hash")
+
+    replacement = texts.get("20261212280000_phase413_artifact_replacement.sql", "")
+    for needle in ("replaces_artifact_id", "artifacts.replace",
+                   "'replaced'", "'replaced_by'", "evidence_artifacts_replaces_idx"):
+        if needle not in replacement:
+            failures.append(f"phase413 replacement migration missing {needle!r}")
+    # Replacement must stay Super Admin only in the seed grants.
+    if "where r.name = 'super admin'" not in replacement:
+        failures.append("phase413 migration must grant artifacts.replace to Super Admin only")
 
     if failures:
         print("\nMANIFEST CHECK: FAIL")
