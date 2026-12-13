@@ -1,10 +1,14 @@
 # Phase 4.16 — Independent Source Review & Medicine Identity Review
 
 **Date:** 2026-12-13
-**Verdict:** **LOCAL IMPLEMENTATION COMPLETE — production unchanged, awaiting
-operator approval** of the exact permission/schema change in §2. No
-production permission was changed, no licence or human review decision was
-recorded, no user was created, no artifact was modified, the queue was not
+**Verdict:** **DEPLOYED — Gates 1–4 PASS WITH LIMITATIONS (§8).**
+Migration 20 applied to production (20/20), commit `b970f51` deployed to
+backend + frontend, and focused verification passed without recording any
+real licence decision: production licence decisions remain **0**, and the
+independent Data Reviewer can now record them (permission-admission proven
+by validation `422`s; the positive recording path is proven by the local
+env-gated suite, §6). The original local-only verdict below is superseded
+by §8; no user was created, no artifact modified, the queue was not
 re-synced, and nothing was staged or published.
 
 **Final permission-scope audit (2026-12-13):** `sources.manage` proved
@@ -228,3 +232,84 @@ no production change has been made yet. Uncommitted local files:
 migration 20, backend (`source_service`, `review_router`,
 `review_service`), frontend (`api.ts`, `Dashboard.tsx`), tests,
 manifest/rehearsal scripts.
+
+## 8. Production Gates 1–4 execution evidence (2026-12-13)
+
+Operator approved Gates 1–4 (Gate 4: no real licence decisions; only safe
+validation requests or explicitly isolated synthetic test data).
+
+**Gate 1 — baseline (PASS).** Migration 20 SHA-256 re-verified
+(`ee608d06…`), Supabase CLI target `MediMind-AI (ycugnrkttvrhztidjtwv) ·
+production`, remote history exactly 19/19 (latest `20261212280000`),
+migration 20 absent. Baselines: sources 22, licence decisions 0, artifacts
+10 (9 active + B7 tombstone), review items 596, review decisions **1**
+(a pre-existing human decision recorded by the operator's reviewer after
+Phase 4.15; unchanged by every gate), medicines/claims 0, users 2,
+permissions SA 13 / Data Reviewer 3, `sources.manage` holders = [Super
+Admin], `sources.licence.review` absent, storage 9 objects.
+
+**Gate 2 — migration 20 (PASS).** Dry-run: exactly
+`20261212290000_phase416_independent_source_licence_review.sql`,
+`seeds: []`, `roles: []`, RC 0. Applied once (`db push --yes`, RC 0, no
+blind retry). Post-verification: history 20/20 with migration 20 present
+once; `sources.licence.review` holders exactly {Data Reviewer, Super
+Admin}; `sources.manage` holders still exactly {Super Admin}; permission
+counts SA 14 / Data Reviewer 4 / Auditor 2 / Clinical Reviewer 3 /
+Publisher 3; `restrictions` column and the four-decision CHECK with the
+restrictions rule present; all counts and the 9 storage objects unchanged.
+
+**Gate 3 — commit/deploy (PASS).** Committed exactly the 12 approved files
+as `b970f51` (`feat: add Phase 4.16 independent source licence review`),
+pushed `8d4af26..b970f51`. Deploy poll (single reused Super Admin session):
+by attempt 2 the backend served the new enriched sources payload
+(`licence_self_approval_blocked` present) and the frontend asset
+`/assets/index-6lLjN_wo.js` contained `sources.licence.review`.
+
+**Gate 4 — focused verification, no real decisions (PASS WITH
+LIMITATIONS).**
+
+- Super Admin `/me`: 14 permissions including both `sources.licence.review`
+  and `sources.manage`; enriched `/sources`: 22 rows with the new fields;
+  `pib_pmbjp` `licence_self_approval_blocked = true`; self-approval POST
+  returned **409** and wrote nothing (licence decisions stayed 0).
+- Data Reviewer access was verified through a short-lived **synthetic
+  session for the existing Data Reviewer account** (no reviewer password
+  is available to the agent and creating users was prohibited): `/me`
+  showed exactly 4 permissions including `sources.licence.review` and
+  excluding `sources.manage`; `/sources` 200 × 22 rows, all unblocked for
+  that reviewer; artifact upload, source assignment, and item linking
+  each **403**; three invalid licence payloads (restricted-without-text,
+  permitted-with-text, deferred-with-text) each **422** — proving the
+  licence gate admits the Data Reviewer and the new validation is live,
+  with zero writes.
+- SQL probes inside always-rolled-back transactions: DELETE on
+  `source_licence_decisions` blocked by the append-only trigger;
+  restricted-without-text and deferred-with-text inserts blocked by the
+  decision CHECK. No successful licence write was attempted in production
+  because append-only rows cannot be removed; the positive 201 recording
+  path remains proven by the local env-gated suite (§6).
+- Cleanup incident (contained): the probe script's synthetic-session
+  logout omitted the CSRF header, so the server correctly returned 403
+  and the synthetic session remained active briefly (replay check 200).
+  It was revoked immediately via a targeted DB update
+  (`revoked_reason='phase416_gate4_synthetic_cleanup'`, active 1 → 0
+  verified); the raw token was never printed or persisted outside process
+  memory and is now dead.
+- Final counts unchanged: licence decisions 0, sources 22, artifacts 10,
+  review items 596, review decisions 1, medicines/claims 0. Deltas are
+  limited to sessions 25 → 27 (one normal Super Admin login/logout + the
+  synthetic session, now revoked) and audit rows from those authenticated
+  events.
+
+Limitations: no live Auditor check was possible (no production Auditor
+account exists; covered locally, §6); Render deploy identity is
+triangulated via payload discriminators (no Render API/CLI access).
+
+**Production state after Phase 4.16:** the Data Reviewer can record
+independent source licence decisions; the Super Admin remains blocked
+from deciding sources whose artifacts they uploaded; all 22 source
+licences are still undecided (0 rows) until the human reviewer records
+them with real evidence. Identity staging remains blocked (licence gate +
+0/596 human decisions + no staging run) and clinical claims remain blocked
+by design. CI-equivalent redeploy of this documentation-only commit does
+not change code.
