@@ -814,6 +814,21 @@ class MedicineRepository:
                         "submitted_by": source.submitted_by,
                         "licence_status": source.licence_status,
                         "verification_status": "pending_review",
+                        # Phase 4.21 persisted provenance (NULL = legacy
+                        # unavailable; never fabricated here).
+                        "source_id": source.source_id,
+                        "artifact_id": source.artifact_id,
+                        "parser_name": source.parser_name,
+                        "parser_version": source.parser_version,
+                        "extraction_run_id": source.extraction_run_id,
+                        "ingestion_run_id": ingestion_run_id,
+                        "source_row_hash": source.source_row_hash,
+                        "original_text": source.original_text,
+                        "normalized_text": source.normalized_text,
+                        "extracted_at": source.extracted_at,
+                        "licence_decision_id": source.licence_decision_id,
+                        "provenance_schema_version": source.provenance_schema_version,
+                        "provenance_status": source.provenance_status,
                     }
                 )
                 .execute()
@@ -833,6 +848,14 @@ class MedicineRepository:
                     "verification_status": "pending_review",
                     "data_version": 1,
                     "jurisdiction": (claim.jurisdiction or source_jurisdictions[claim.source_index]).upper(),
+                    # Phase 4.21 evidence traceability (claim stays
+                    # pending/unverified regardless of these fields).
+                    "evidence_locator": claim.evidence_locator,
+                    "document_sha256": claim.document_sha256,
+                    "parser_name": claim.parser_name,
+                    "parser_version": claim.parser_version,
+                    "extraction_run_id": claim.extraction_run_id,
+                    "evidence_classification": claim.evidence_classification,
                 }
             ).execute()
 

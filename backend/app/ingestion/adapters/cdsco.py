@@ -130,6 +130,11 @@ class CDSCOAdapter:
                         "text": claim.get("text"),
                         "source_index": 0,
                         "jurisdiction": "IN",
+                        # Operator-transcribed verbatim text (Phase 4.21
+                        # classification); locator only if the operator
+                        # supplied one — never invented here.
+                        "evidence_classification": "manual_transcription",
+                        "evidence_locator": _optional_str(claim.get("evidence_locator")),
                     }
                 )
 

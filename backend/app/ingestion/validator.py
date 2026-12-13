@@ -10,8 +10,10 @@ claim types (including any dosage claim) are rejected.
 import re
 from datetime import date, datetime
 
+from app.ingestion.provenance import canonicalize_text
 from app.models import (
     CLAIM_TYPES,
+    EVIDENCE_CLASSIFICATIONS,
     JURISDICTIONS,
     LICENCE_STATUSES,
     REGULATORY_STATUSES,
@@ -40,6 +42,29 @@ def _optional_text(raw: dict, key: str, errors: list[str], label: str, max_len: 
         errors.append(f"{label} must be text of at most {max_len} characters")
         return None
     return value.strip() or None
+
+
+def _claim_document_sha256(item: dict, errors: list[str], index: int) -> str | None:
+    value = item.get("document_sha256")
+    if value is None:
+        return None
+    if isinstance(value, str) and _SHA256_RE.match(value.strip().lower()):
+        return value.strip().lower()
+    errors.append(f"claims[{index}].document_sha256 must be a 64-character hex SHA-256")
+    return None
+
+
+def _claim_evidence_classification(item: dict, errors: list[str], index: int) -> str | None:
+    value = item.get("evidence_classification")
+    if value is None:
+        return None
+    if value in EVIDENCE_CLASSIFICATIONS:
+        return value
+    errors.append(
+        f"claims[{index}].evidence_classification {value!r} is not supported "
+        f"(allowed: {', '.join(EVIDENCE_CLASSIFICATIONS)})"
+    )
+    return None
 
 
 def _jurisdiction(value, errors: list[str], label: str, default: str | None) -> str | None:
@@ -197,6 +222,45 @@ def validate_record(raw) -> tuple[StagedMedicine | None, list[str]]:
             if licence_status not in LICENCE_STATUSES:
                 errors.append(f"sources[{index}].licence_status must be one of {', '.join(LICENCE_STATUSES)}")
                 licence_status = "unknown"
+            # Phase 4.21: persisted extraction provenance. Adapters stamp
+            # an `extraction` block (provenance.py); explicit top-level
+            # item keys win when present. Absent stays absent (NULL/legacy).
+            extraction = item.get("extraction") if isinstance(item.get("extraction"), dict) else {}
+
+            def _prov(key, top_key=None):
+                return item.get(top_key or key, extraction.get(key))
+
+            prov_source_id = _prov("source_id")
+            prov_hash = _prov("source_row_hash")
+            if prov_hash is not None:
+                if isinstance(prov_hash, str) and _SHA256_RE.match(prov_hash.strip().lower()):
+                    prov_hash = prov_hash.strip().lower()
+                else:
+                    errors.append(f"sources[{index}].source_row_hash must be a 64-character hex SHA-256")
+                    prov_hash = None
+            prov_original = _prov("original_text")
+            if prov_original is not None and (not isinstance(prov_original, str) or len(prov_original) > _MAX_TEXT):
+                errors.append(f"sources[{index}].original_text must be text of at most {_MAX_TEXT} characters")
+                prov_original = None
+            elif isinstance(prov_original, str):
+                prov_original = prov_original.strip() or None
+            prov_extracted_at = _prov("extracted_at")
+            if prov_extracted_at is not None and not (
+                isinstance(prov_extracted_at, str) and _valid_accessed_at(prov_extracted_at.strip())
+            ):
+                errors.append(f"sources[{index}].extracted_at must be an ISO date or datetime")
+                prov_extracted_at = None
+            elif isinstance(prov_extracted_at, str):
+                prov_extracted_at = prov_extracted_at.strip()
+            prov_status = _prov("provenance_status") or (
+                "current" if extraction and extraction.get("source_row_hash") else "legacy_unavailable"
+            )
+            if prov_status not in ("current", "legacy_unavailable", "replayed_backfill"):
+                errors.append(f"sources[{index}].provenance_status is not supported")
+                prov_status = "legacy_unavailable"
+            prov_normalized = _prov("normalized_text")
+            if prov_normalized is None and prov_original:
+                prov_normalized = canonicalize_text(prov_original)
             sources.append(
                 SourceRecord(
                     title=title.strip() if isinstance(title, str) else "",
@@ -214,6 +278,19 @@ def validate_record(raw) -> tuple[StagedMedicine | None, list[str]]:
                     effective_at=effective_at,
                     submitted_by=_optional_text(item, "submitted_by", errors, f"sources[{index}].submitted_by"),
                     licence_status=licence_status,
+                    source_id=prov_source_id if isinstance(prov_source_id, str) and prov_source_id.strip() else None,
+                    artifact_id=_optional_text(item, "artifact_id", errors, f"sources[{index}].artifact_id", 36),
+                    parser_name=_prov("parser_name") if isinstance(_prov("parser_name"), str) else None,
+                    parser_version=_prov("parser_version") if isinstance(_prov("parser_version"), str) else None,
+                    extraction_run_id=_prov("extraction_run_id") if isinstance(_prov("extraction_run_id"), str) else None,
+                    ingestion_run_id=_optional_text(item, "ingestion_run_id", errors, f"sources[{index}].ingestion_run_id", 36),
+                    source_row_hash=prov_hash,
+                    original_text=prov_original,
+                    normalized_text=prov_normalized if isinstance(prov_normalized, str) else None,
+                    extracted_at=prov_extracted_at,
+                    licence_decision_id=_optional_text(item, "licence_decision_id", errors, f"sources[{index}].licence_decision_id", 36),
+                    provenance_schema_version=_prov("provenance_schema_version") if isinstance(_prov("provenance_schema_version"), str) else None,
+                    provenance_status=prov_status,
                 )
             )
 
@@ -252,6 +329,14 @@ def validate_record(raw) -> tuple[StagedMedicine | None, list[str]]:
                     source_index=source_index,
                     is_verified=False,
                     jurisdiction=claim_jurisdiction,
+                    evidence_locator=_optional_text(
+                        item, "evidence_locator", errors, f"claims[{index}].evidence_locator", 500
+                    ),
+                    document_sha256=_claim_document_sha256(item, errors, index),
+                    parser_name=_optional_text(item, "parser_name", errors, f"claims[{index}].parser_name", 120),
+                    parser_version=_optional_text(item, "parser_version", errors, f"claims[{index}].parser_version", 120),
+                    extraction_run_id=_optional_text(item, "extraction_run_id", errors, f"claims[{index}].extraction_run_id", 120),
+                    evidence_classification=_claim_evidence_classification(item, errors, index),
                 )
             )
 

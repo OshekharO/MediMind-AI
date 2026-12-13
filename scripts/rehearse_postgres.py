@@ -43,6 +43,7 @@ MIGRATIONS = [
     "20261212270000_phase412_source_registry_provenance.sql",
     "20261212280000_phase413_artifact_replacement.sql",
     "20261212290000_phase416_independent_source_licence_review.sql",
+    "20261212300000_phase421_provenance_hardening.sql",
 ]
 DSN = os.environ.get(
     "MEDIMIND_REHEARSAL_DATABASE_URL",

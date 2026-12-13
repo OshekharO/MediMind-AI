@@ -341,6 +341,9 @@ class DailyMedAdapter:
                     "text": text,
                     "source_index": 0,
                     "jurisdiction": "US",
+                    # Phase 4.21 traceability: exact SPL section locator.
+                    "evidence_locator": f"SPL section LOINC {code}",
+                    "evidence_classification": "direct_extraction",
                 }
             )
             found.add(claim_type)

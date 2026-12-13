@@ -30,6 +30,14 @@ SOURCE_TYPES = (
     "other_verified",
 )
 
+# Phase 4.21 evidence classification for claims. Model-generated text is
+# never a classification: there is deliberately no value for it.
+EVIDENCE_CLASSIFICATIONS = (
+    "direct_extraction",
+    "manual_transcription",
+    "corroborated_correction",
+)
+
 REGULATORY_STATUSES = ("approved", "unknown", "withdrawn", "restricted")
 
 # Regulatory jurisdictions a source/claim may originate from. A claim's
@@ -117,6 +125,22 @@ class SourceRecord:
     # Licence/reuse decision; `unknown` until a reviewer decides. Distinct
     # from authenticity verification and from the submitter's attestation.
     licence_status: str = "unknown"
+    # Phase 4.21 persisted extraction provenance (stamped by adapters via
+    # the `extraction` block; legacy rows stay NULL = unavailable, never
+    # fabricated). Immutable once set (enforced in the database).
+    source_id: str | None = None
+    artifact_id: str | None = None
+    parser_name: str | None = None
+    parser_version: str | None = None
+    extraction_run_id: str | None = None
+    ingestion_run_id: str | None = None
+    source_row_hash: str | None = None
+    original_text: str | None = None
+    normalized_text: str | None = None
+    extracted_at: str | None = None
+    licence_decision_id: str | None = None
+    provenance_schema_version: str | None = None
+    provenance_status: str = "legacy_unavailable"
 
 
 @dataclass(frozen=True)
@@ -129,6 +153,14 @@ class ClaimRecord:
     # Jurisdiction the claim was sourced from; resolved by the validator
     # (defaults to its source's jurisdiction) before persistence.
     jurisdiction: str | None = None
+    # Phase 4.21 evidence traceability: exact document locator, document
+    # hash, parser/extraction identity, and evidence classification.
+    evidence_locator: str | None = None
+    document_sha256: str | None = None
+    parser_name: str | None = None
+    parser_version: str | None = None
+    extraction_run_id: str | None = None
+    evidence_classification: str | None = None
 
 
 @dataclass(frozen=True)

@@ -47,6 +47,9 @@ EXPECTED = [
     # Phase 4.16 independent source licence review: prepared locally,
     # NOT applied to production (awaiting explicit operator approval).
     "20261212290000_phase416_independent_source_licence_review.sql",
+    # Phase 4.21 provenance hardening: prepared locally, NOT applied to
+    # production (awaiting the Phase 4.21 production gate).
+    "20261212300000_phase421_provenance_hardening.sql",
 ]
 
 DESTRUCTIVE_MARKERS = ("drop table", "drop column", "truncate", "delete from")
@@ -137,6 +140,17 @@ def main() -> int:
     # Super-Admin-only); only the dedicated licence-review permission is.
     if "p.name = 'sources.manage'" in independent:
         failures.append("phase416 migration must not grant sources.manage to any role")
+
+    hardening = texts.get("20261212300000_phase421_provenance_hardening.sql", "")
+    for needle in ("provenance_status", "source_row_hash", "original_text",
+                   "identity_quality_issues", "identity_quality_issue_events",
+                   "medicine_sources_provenance_immutable", "evidence_locator",
+                   "evidence_classification", "replayed_backfill"):
+        if needle not in hardening:
+            failures.append(f"phase421 hardening migration missing {needle!r}")
+    # Dosage must stay unrepresentable: no new claim type may appear.
+    if "'dosage'" in hardening:
+        failures.append("phase421 migration must not introduce a dosage claim type")
 
     if failures:
         print("\nMANIFEST CHECK: FAIL")
