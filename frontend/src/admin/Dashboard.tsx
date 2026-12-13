@@ -324,9 +324,56 @@ const DECISION_FILTER_OPTIONS = [
   "spelling_or_salt_variant", "insufficient_evidence", "exclude", "include",
 ];
 
-const LICENCE_SCOPES_LIST = [
-  "store", "extract", "reproduce", "display", "publish", "identity_only", "clinical_claims",
+// Phase 4.18 Part A: human-readable labels + precise operational definitions
+// for the seven stored licence scopes. Database keys and historical
+// decisions are unchanged; labels are presentation only. Scopes are
+// decided independently and are never merged.
+const LICENCE_SCOPES = [
+  {
+    key: "store",
+    label: "Evidence storage",
+    description:
+      "Storing the original source artifact privately as evidence. Storage alone grants no right to extract, display internal review, reproduce, or publish.",
+  },
+  {
+    key: "extract",
+    label: "General extraction",
+    description:
+      "Extracting structured data from the source into working records. Extraction alone does not permit publication; identity staging additionally requires identity_only = permitted.",
+  },
+  {
+    key: "reproduce",
+    label: "Reproduction",
+    description:
+      "Copying or redistributing the source content itself, in whole or in part, subject to any recorded restrictions (for example accuracy and acknowledgement conditions).",
+  },
+  {
+    key: "display",
+    label: "Internal review display",
+    description:
+      "Showing source content or derived records to authorized internal reviewers in this dashboard. This is not public display or publication.",
+  },
+  {
+    key: "publish",
+    label: "Publication / redistribution",
+    description:
+      "Publishing derived or source-based medicine information (for example in public responses) relying on this source.",
+  },
+  {
+    key: "identity_only",
+    label: "Identity extraction",
+    description:
+      "Extracting medicine identity fields only (generic name, strength, dosage form, combination) — no clinical claims. The identity-staging gate requires this scope to be exactly 'permitted'.",
+  },
+  {
+    key: "clinical_claims",
+    label: "Clinical claim extraction",
+    description:
+      "Extracting clinical claims (indications, contraindications, warnings, interactions, side effects, storage) from the source. This system has no dosage claim type. Identity approval never implies clinical-claim approval.",
+  },
 ];
+
+const LICENCE_SCOPES_LIST = LICENCE_SCOPES.map((s) => s.key);
 
 function ReviewListView({ itemType, title, onOpen }: {
   itemType: string; title: string; onOpen: (id: string, pageIds: string[]) => void;
@@ -1017,6 +1064,9 @@ function SourcesView({ me }: { me: AdminMe }) {
   function renderSourcePanel(s: SourceEntry) {
     const history = historyBySource[s.source_id];
     const officialUrl = s.canonical_url || s.homepage || "";
+    const decidedScopes = LICENCE_SCOPES_LIST.filter(
+      (scope) => s.licence_by_scope?.[scope]?.decision && s.licence_by_scope[scope].decision !== "pending",
+    ).length;
     return (
       <span className="mt-2 block space-y-3 rounded-lg border border-slate-200 bg-white p-3 text-xs text-slate-600 shadow-sm">
         <span className="block">
@@ -1053,14 +1103,16 @@ function SourcesView({ me }: { me: AdminMe }) {
           )}
         </span>
         <span className="block">
-          <strong className="text-slate-800">Licence status by scope (latest decision):</strong>
+          <strong className="text-slate-800">Licence status by scope (latest decision) — {decidedScopes} of 7 scopes decided:</strong>
+          <span className="block">Scopes are decided independently: identity approval never implies clinical-claim approval, and storage/display never imply extraction, reproduction, or publication rights.</span>
           <span className="mt-1 block space-y-1">
             {LICENCE_SCOPES_LIST.map((scope) => {
               const st = s.licence_by_scope?.[scope];
               const dec = st?.decision ?? "pending";
+              const scopeDef = LICENCE_SCOPES.find((x) => x.key === scope);
               return (
                 <span key={scope} className="flex flex-wrap items-center gap-1">
-                  <span className="font-mono">{scope}</span>
+                  <span>{scopeDef?.label ?? scope} <span className="font-mono text-slate-400">({scope})</span></span>
                   <span className={`rounded-full px-2 py-0.5 font-medium ${licenceBadgeClass(dec)}`}>{dec}</span>
                   {st?.reviewer_email ? <span>by {st.reviewer_email} · {st.decided_at ?? ""}</span> : null}
                   {st?.restrictions ? <span className="block w-full">Restrictions: {st.restrictions}</span> : null}
@@ -1163,10 +1215,11 @@ function SourcesView({ me }: { me: AdminMe }) {
                     <span className="mt-2 block space-y-2 rounded-lg border border-slate-200 bg-slate-50 p-3">
                       <label className="block text-xs text-slate-600">Scope
                         <select value={licScope} onChange={(e) => setLicScope(e.target.value)} className="mt-1 block w-full rounded border border-slate-300 px-2 py-1 text-sm">
-                          {LICENCE_SCOPES_LIST.map((sc) => (
-                            <option key={sc} value={sc}>{sc}</option>
+                          {LICENCE_SCOPES.map((sc) => (
+                            <option key={sc.key} value={sc.key}>{sc.label} ({sc.key})</option>
                           ))}
                         </select>
+                        <span className="mt-1 block text-slate-500">{LICENCE_SCOPES.find((x) => x.key === licScope)?.description}</span>
                       </label>
                       <label className="block text-xs text-slate-600">Decision
                         <select value={licDecision} onChange={(e) => setLicDecision(e.target.value)} className="mt-1 block w-full rounded border border-slate-300 px-2 py-1 text-sm">
