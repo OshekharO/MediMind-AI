@@ -12,6 +12,7 @@ import UsersView from "./UsersView";
 import {
   fetchArtifactBlob,
   fetchItemArtifacts,
+  fetchLicenceHistory,
   fetchReviewEvidence,
   fetchReviewHistory,
   fetchReviewItem,
@@ -27,6 +28,7 @@ import {
   verifyArtifact,
   type AdminMe,
   type ArtifactEntry,
+  type LicenceDecisionEntry,
   type ReviewEvidence,
   type ReviewItemDetail,
   type ReviewItemSummary,
@@ -108,6 +110,10 @@ export default function Dashboard({ me, onLogout, onRefreshSession, initialView 
     initialView && visibleNav.some((n) => n.id === initialView) ? initialView : "overview",
   );
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  // Phase 4.16: item ids of the list page the reviewer opened from, in
+  // display order, enabling previous/next navigation within that page.
+  // Navigation only changes which item is shown; it records nothing.
+  const [siblingIds, setSiblingIds] = useState<string[]>([]);
 
   // If the permitted nav changed (e.g. session refresh), an unreachable
   // view falls back to overview rather than rendering a hidden area.
@@ -116,6 +122,7 @@ export default function Dashboard({ me, onLogout, onRefreshSession, initialView 
   function go(next: ViewId) {
     setView(next);
     setSelectedId(null);
+    setSiblingIds([]);
   }
 
   return (
@@ -175,7 +182,7 @@ export default function Dashboard({ me, onLogout, onRefreshSession, initialView 
               key={effectiveView}
               itemType={TYPE_BY_VIEW[effectiveView] as string}
               title={NAV.find((n) => n.id === effectiveView)?.label ?? "Review"}
-              onOpen={setSelectedId}
+              onOpen={(id, ids) => { setSelectedId(id); setSiblingIds(ids); }}
             />
           )}
           {TYPE_BY_VIEW[effectiveView] && selectedId && (
@@ -184,6 +191,15 @@ export default function Dashboard({ me, onLogout, onRefreshSession, initialView 
               itemId={selectedId}
               me={me}
               onBack={() => setSelectedId(null)}
+              prevId={(() => {
+                const i = siblingIds.indexOf(selectedId);
+                return i > 0 ? siblingIds[i - 1] : null;
+              })()}
+              nextId={(() => {
+                const i = siblingIds.indexOf(selectedId);
+                return i >= 0 && i < siblingIds.length - 1 ? siblingIds[i + 1] : null;
+              })()}
+              onNavigate={setSelectedId}
             />
           )}
           {effectiveView === "sources" && <SourcesView me={me} />}
@@ -301,14 +317,29 @@ function itemHeadline(item: ReviewItemSummary): string {
   return item.item_type;
 }
 
+const DECISION_FILTER_OPTIONS = [
+  "approve", "reject", "defer", "acknowledge", "request_more_evidence",
+  "exact_duplicate", "same_ingredient_different_strength",
+  "different_formulation", "combination_mismatch",
+  "spelling_or_salt_variant", "insufficient_evidence", "exclude", "include",
+];
+
+const LICENCE_SCOPES_LIST = [
+  "store", "extract", "reproduce", "display", "publish", "identity_only", "clinical_claims",
+];
+
 function ReviewListView({ itemType, title, onOpen }: {
-  itemType: string; title: string; onOpen: (id: string) => void;
+  itemType: string; title: string; onOpen: (id: string, pageIds: string[]) => void;
 }) {
+  const PAGE_SIZE = 50;
   const [items, setItems] = useState<ReviewItemSummary[] | null>(null);
   const [total, setTotal] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [search, setSearch] = useState("");
   const [status, setStatus] = useState("");
+  const [decisionFilter, setDecisionFilter] = useState("");
+  const [sort, setSort] = useState("priority");
+  const [offset, setOffset] = useState(0);
 
   const load = useCallback(() => {
     setItems(null);
@@ -316,15 +347,18 @@ function ReviewListView({ itemType, title, onOpen }: {
     fetchReviewItems({
       item_type: itemType,
       ...(status ? { status } : {}),
+      ...(decisionFilter ? { decision: decisionFilter } : {}),
+      ...(sort !== "priority" ? { sort } : {}),
       ...(search.trim() ? { search: search.trim() } : {}),
-      limit: 50,
+      limit: PAGE_SIZE,
+      offset,
     })
       .then((res) => {
         setItems(res.items);
         setTotal(res.total);
       })
       .catch((e) => setError(e instanceof Error ? e.message : "Could not load items."));
-  }, [itemType, status, search]);
+  }, [itemType, status, decisionFilter, sort, search, offset, PAGE_SIZE]);
 
   useEffect(() => {
     load();
@@ -341,7 +375,7 @@ function ReviewListView({ itemType, title, onOpen }: {
         <input
           id="review-search"
           value={search}
-          onChange={(e) => setSearch(e.target.value)}
+          onChange={(e) => { setSearch(e.target.value); setOffset(0); }}
           placeholder="Search records…"
           className="min-w-48 flex-1 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:border-teal-600 focus:ring-2 focus:ring-teal-100 focus:outline-none"
         />
@@ -349,12 +383,35 @@ function ReviewListView({ itemType, title, onOpen }: {
         <select
           id="review-status"
           value={status}
-          onChange={(e) => setStatus(e.target.value)}
+          onChange={(e) => { setStatus(e.target.value); setOffset(0); }}
           className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
         >
           <option value="">All statuses</option>
           <option value="pending">Pending</option>
           <option value="decided">Decided</option>
+        </select>
+        <label className="sr-only" htmlFor="review-decision-filter">Latest decision</label>
+        <select
+          id="review-decision-filter"
+          value={decisionFilter}
+          onChange={(e) => { setDecisionFilter(e.target.value); setOffset(0); }}
+          className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
+        >
+          <option value="">All latest decisions</option>
+          {DECISION_FILTER_OPTIONS.map((d) => (
+            <option key={d} value={d}>{d}</option>
+          ))}
+        </select>
+        <label className="sr-only" htmlFor="review-sort">Sort by</label>
+        <select
+          id="review-sort"
+          value={sort}
+          onChange={(e) => { setSort(e.target.value); setOffset(0); }}
+          className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
+        >
+          <option value="priority">Review priority</option>
+          <option value="item_id">Item ID</option>
+          <option value="recent">Recently decided</option>
         </select>
         <button type="submit" className="rounded-lg bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-700">
           Search
@@ -369,13 +426,15 @@ function ReviewListView({ itemType, title, onOpen }: {
         )}
         {!error && items !== null && items.length > 0 && (
           <>
-            <p className="mb-2 text-xs text-slate-500">{total} item(s) · showing {items.length}</p>
+            <p className="mb-2 text-xs text-slate-500">
+              {total} item(s) · showing {total === 0 ? 0 : offset + 1}–{offset + items.length} of {total}
+            </p>
             <ul className="divide-y divide-slate-200 overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
               {items.map((item) => (
                 <li key={item.item_id}>
                   <button
                     type="button"
-                    onClick={() => onOpen(item.item_id)}
+                    onClick={() => onOpen(item.item_id, items.map((i) => i.item_id))}
                     className="flex w-full flex-wrap items-center gap-x-3 gap-y-1 px-4 py-3 text-left hover:bg-teal-50"
                   >
                     <span className="font-mono text-xs text-slate-500">{item.item_id}</span>
@@ -392,6 +451,26 @@ function ReviewListView({ itemType, title, onOpen }: {
                 </li>
               ))}
             </ul>
+            {total > PAGE_SIZE && (
+              <div className="mt-3 flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={offset <= 0}
+                  onClick={() => setOffset(Math.max(0, offset - PAGE_SIZE))}
+                  className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                >
+                  Previous page
+                </button>
+                <button
+                  type="button"
+                  disabled={offset + PAGE_SIZE >= total}
+                  onClick={() => setOffset(offset + PAGE_SIZE)}
+                  className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                >
+                  Next page
+                </button>
+              </div>
+            )}
           </>
         )}
       </div>
@@ -447,13 +526,21 @@ function EvidencePanel({ evidence }: { evidence: ReviewEvidence }) {
         <div className="mt-4">
           <h3 className="text-sm font-semibold text-slate-900">Conflicting evidence</h3>
           <ul className="mt-2 space-y-2 text-sm">
-            {conflicts.map((c, i) => (
-              <li key={i} className="rounded-lg bg-slate-50 px-3 py-2">
-                <span className="font-medium text-slate-800">{valueText(c.field)}:</span>{" "}
-                <span className="text-slate-600">{valueText(c.reason)}</span>{" "}
-                <span className="text-slate-800">candidates: {valueText(c.candidates ?? c.candidate_values)}</span>
-              </li>
-            ))}
+            {conflicts.map((c, i) => {
+              const candidates = c.candidates ?? c.candidate_values;
+              return (
+                <li key={i} className="rounded-lg bg-slate-50 px-3 py-2">
+                  <span className="font-medium text-slate-800">{valueText(c.field)}:</span>{" "}
+                  <span className="text-slate-600">{valueText(c.reason)}</span>
+                  <span className="mt-1 block text-slate-800">
+                    Candidates:{" "}
+                    {Array.isArray(candidates)
+                      ? candidates.map((v) => valueText(v)).join("  ·  ")
+                      : valueText(candidates)}
+                  </span>
+                </li>
+              );
+            })}
           </ul>
         </div>
       )}
@@ -580,8 +667,10 @@ function ArtifactsPanel({ itemId }: { itemId: string }) {
   );
 }
 
-function ReviewDetailView({ itemId, me, onBack }: {
+function ReviewDetailView({ itemId, me, onBack, prevId, nextId, onNavigate }: {
   itemId: string; me: AdminMe; onBack: () => void;
+  prevId?: string | null; nextId?: string | null;
+  onNavigate?: (id: string) => void;
 }) {
   const [detail, setDetail] = useState<ReviewItemDetail | null>(null);
   const [evidence, setEvidence] = useState<ReviewEvidence | null>(null);
@@ -659,13 +748,52 @@ function ReviewDetailView({ itemId, me, onBack }: {
 
   return (
     <div>
-      <button type="button" onClick={onBack} className="mb-4 text-sm font-medium text-teal-700 hover:underline">
-        ← Back to list
-      </button>
+      <div className="mb-4 flex flex-wrap items-center gap-2">
+        <button type="button" onClick={onBack} className="text-sm font-medium text-teal-700 hover:underline">
+          ← Back to list
+        </button>
+        {onNavigate && (
+          <>
+            <button
+              type="button"
+              disabled={!prevId}
+              onClick={() => prevId && onNavigate(prevId)}
+              className="ml-auto rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+            >
+              ← Previous item
+            </button>
+            <button
+              type="button"
+              disabled={!nextId}
+              onClick={() => nextId && onNavigate(nextId)}
+              className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+            >
+              Next item →
+            </button>
+          </>
+        )}
+      </div>
       <h1 className="font-mono text-lg font-bold text-slate-900">{itemId}</h1>
       <p className="text-sm text-slate-500">
         Version {detail.current_version} · {detail.allowed_decisions.length} decision(s) available
+        {" · "}{detail.item.item_type}
+        {typeof detail.item.tier_label === "string" && detail.item.tier_label
+          ? ` · ${detail.item.tier_label}` : ""}
+        {typeof detail.item.reference_identifier === "string" && detail.item.reference_identifier
+          ? ` · ${detail.item.reference_identifier}` : ""}
       </p>
+      <p className="mt-1 text-xs text-slate-400">
+        Decision text is never autosaved: navigating to another item discards an unsubmitted
+        decision/reason, so nothing is recorded accidentally.
+      </p>
+      {(detail.item.item_type === "duplicate_group" || detail.item.item_type === "unresolved_group") && (
+        <div className="mt-4">
+          <StateBox
+            kind="empty"
+            message="Group item: a decision here records the group outcome only. Member records are not individually approved, merged, or corrected by this decision; exceptional members keep their own queue items and need their own decisions."
+          />
+        </div>
+      )}
 
       {proposal && (
         <section className="mt-5 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
@@ -798,11 +926,17 @@ function SourcesView({ me }: { me: AdminMe }) {
   const [licDecision, setLicDecision] = useState("permitted");
   const [licEvidence, setLicEvidence] = useState("");
   const [licReason, setLicReason] = useState("");
+  const [licRestrictions, setLicRestrictions] = useState("");
   const [licBusy, setLicBusy] = useState(false);
   const [licError, setLicError] = useState<string | null>(null);
+  // Phase 4.16: expanded per-source review panel + append-only history.
+  const [expandedSource, setExpandedSource] = useState<string | null>(null);
+  const [historyBySource, setHistoryBySource] = useState<
+    Record<string, LicenceDecisionEntry[] | "loading" | string>
+  >({});
 
   const canSync = hasPermission(me, "review.queue.sync");
-  const canDecideLicence = hasPermission(me, "sources.manage");
+  const canDecideLicence = hasPermission(me, "sources.licence.review");
 
   const load = useCallback(() => {
     fetchSources()
@@ -839,16 +973,124 @@ function SourcesView({ me }: { me: AdminMe }) {
       await recordLicenceDecision(sourceId, {
         scope: licScope, decision: licDecision,
         evidence_reference: licEvidence.trim(), reason: licReason.trim(),
+        ...(licDecision === "permitted_with_restrictions"
+          ? { restrictions: licRestrictions.trim() } : {}),
       });
       setLicenceFor(null);
       setLicEvidence("");
       setLicReason("");
+      setLicRestrictions("");
       load();
     } catch (e) {
       setLicError(e instanceof Error ? e.message : "Licence decision could not be recorded.");
     } finally {
       setLicBusy(false);
     }
+  }
+
+  function licenceBadgeClass(decision: string | undefined): string {
+    switch (decision) {
+      case "permitted": return "bg-teal-100 text-teal-900";
+      case "permitted_with_restrictions": return "bg-sky-100 text-sky-900";
+      case "not_permitted": return "bg-red-100 text-red-900";
+      case "deferred": return "bg-slate-200 text-slate-700";
+      default: return "bg-amber-100 text-amber-900";
+    }
+  }
+
+  function toggleExpand(sourceId: string) {
+    const opening = expandedSource !== sourceId;
+    setExpandedSource(opening ? sourceId : null);
+    if (opening && !(sourceId in historyBySource)) {
+      setHistoryBySource((h) => ({ ...h, [sourceId]: "loading" }));
+      fetchLicenceHistory(sourceId)
+        .then((res) => setHistoryBySource((h) => ({ ...h, [sourceId]: res.decisions })))
+        .catch((e) => setHistoryBySource((h) => ({
+          ...h, [sourceId]: e instanceof Error ? e.message : "History could not be loaded.",
+        })));
+    }
+  }
+
+  // Phase 4.16 per-source review panel: official URL, registry notes /
+  // known restrictions, associated artifacts with provenance, latest
+  // licence status per scope, and the append-only decision history.
+  function renderSourcePanel(s: SourceEntry) {
+    const history = historyBySource[s.source_id];
+    const officialUrl = s.canonical_url || s.homepage || "";
+    return (
+      <span className="mt-2 block space-y-3 rounded-lg border border-slate-200 bg-white p-3 text-xs text-slate-600 shadow-sm">
+        <span className="block">
+          <strong className="text-slate-800">Official URL:</strong>{" "}
+          {officialUrl ? (
+            <a href={officialUrl} target="_blank" rel="noreferrer" className="break-all text-teal-700 underline">{officialUrl}</a>
+          ) : "not recorded"}
+          {s.publication_date ? <span className="block">Publication date: {s.publication_date}</span> : null}
+          <span className="block">Formats: {(s.formats ?? []).join(", ") || "—"} · Type: {s.source_type} · Jurisdiction: {s.jurisdiction}</span>
+        </span>
+        {s.notes && (
+          <span className="block">
+            <strong className="text-slate-800">Registry notes / known restrictions:</strong> {s.notes}
+          </span>
+        )}
+        <span className="block">
+          <strong className="text-slate-800">Associated evidence artifacts ({s.artifacts?.length ?? 0}):</strong>
+          {(s.artifacts ?? []).length === 0 ? (
+            <span className="block">No active artifact associated with this source.</span>
+          ) : (
+            <span className="mt-1 block space-y-1">
+              {(s.artifacts ?? []).map((a) => (
+                <span key={a.id} className="block rounded bg-slate-50 px-2 py-1 break-words">
+                  <span className="font-mono text-slate-800">{a.original_filename}</span>
+                  {` · ${a.mime_type} · ${(a.file_size_bytes / 1048576).toFixed(2)} MB · ${a.status}/${a.lifecycle_status}`}
+                  {a.publication_date ? ` · published ${a.publication_date}` : ""}
+                  <span className="block font-mono break-all" title={a.sha256}>
+                    SHA-256 {a.sha256.slice(0, 16)}…{a.sha256.slice(-8)}
+                  </span>
+                  {a.document_title ? <span className="block">{a.document_title}</span> : null}
+                </span>
+              ))}
+            </span>
+          )}
+        </span>
+        <span className="block">
+          <strong className="text-slate-800">Licence status by scope (latest decision):</strong>
+          <span className="mt-1 block space-y-1">
+            {LICENCE_SCOPES_LIST.map((scope) => {
+              const st = s.licence_by_scope?.[scope];
+              const dec = st?.decision ?? "pending";
+              return (
+                <span key={scope} className="flex flex-wrap items-center gap-1">
+                  <span className="font-mono">{scope}</span>
+                  <span className={`rounded-full px-2 py-0.5 font-medium ${licenceBadgeClass(dec)}`}>{dec}</span>
+                  {st?.reviewer_email ? <span>by {st.reviewer_email} · {st.decided_at ?? ""}</span> : null}
+                  {st?.restrictions ? <span className="block w-full">Restrictions: {st.restrictions}</span> : null}
+                </span>
+              );
+            })}
+          </span>
+        </span>
+        <span className="block">
+          <strong className="text-slate-800">Decision history (append-only):</strong>
+          {history === "loading" && <span className="block">Loading history…</span>}
+          {typeof history === "string" && history !== "loading" && (
+            <span className="block text-red-700">{history}</span>
+          )}
+          {Array.isArray(history) && history.length === 0 && (
+            <span className="block">No licence decisions recorded yet — every scope is pending.</span>
+          )}
+          {Array.isArray(history) && history.map((d) => (
+            <span key={d.id} className="mt-1 block rounded bg-slate-50 px-2 py-1">
+              <span className="font-mono">{d.scope}</span>{" "}
+              <span className={`rounded-full px-2 py-0.5 font-medium ${licenceBadgeClass(d.decision)}`}>{d.decision}</span>{" "}
+              by {d.reviewer_email ?? "—"} · {d.decided_at ?? ""}
+              <span className="block">Evidence: {d.evidence_reference}</span>
+              {d.restrictions ? <span className="block">Restrictions: {d.restrictions}</span> : null}
+              <span className="block">“{d.reason}”</span>
+            </span>
+          ))}
+        </span>
+      </span>
+    );
   }
 
   if (error) return <StateBox kind="error" message={error} />;
@@ -902,8 +1144,18 @@ function SourcesView({ me }: { me: AdminMe }) {
                     <a href={s.homepage} target="_blank" rel="noreferrer" className="text-teal-700 underline">{s.display_name}</a>
                   ) : s.display_name}
                   <span className="block font-mono text-xs font-normal text-slate-400">{s.source_id}</span>
-                  {canDecideLicence && (
-                    <button type="button" onClick={() => { setLicenceFor(licenceFor === s.source_id ? null : s.source_id); setLicError(null); }} className="mt-1 text-xs font-medium text-teal-700 underline">
+                  <button type="button" onClick={() => toggleExpand(s.source_id)} className="mt-1 text-xs font-medium text-teal-700 underline">
+                    {expandedSource === s.source_id ? "Hide source review" : "Review source"}
+                  </button>
+                  {s.licence_self_approval_blocked === true && (
+                    <span className="mt-1 block rounded border border-amber-200 bg-amber-50 px-2 py-1 text-xs text-amber-900">
+                      You registered this source or uploaded its artifacts, so your licence
+                      decisions for it are blocked server-side (self-approval). An independent
+                      reviewer must decide.
+                    </span>
+                  )}
+                  {canDecideLicence && s.licence_self_approval_blocked !== true && (
+                    <button type="button" onClick={() => { setLicenceFor(licenceFor === s.source_id ? null : s.source_id); setLicError(null); }} className="mt-1 block text-xs font-medium text-teal-700 underline">
                       {licenceFor === s.source_id ? "Close licence form" : "Record licence decision"}
                     </button>
                   )}
@@ -911,26 +1163,32 @@ function SourcesView({ me }: { me: AdminMe }) {
                     <span className="mt-2 block space-y-2 rounded-lg border border-slate-200 bg-slate-50 p-3">
                       <label className="block text-xs text-slate-600">Scope
                         <select value={licScope} onChange={(e) => setLicScope(e.target.value)} className="mt-1 block w-full rounded border border-slate-300 px-2 py-1 text-sm">
-                          {["store", "extract", "reproduce", "display", "publish", "identity_only", "clinical_claims"].map((sc) => (
+                          {LICENCE_SCOPES_LIST.map((sc) => (
                             <option key={sc} value={sc}>{sc}</option>
                           ))}
                         </select>
                       </label>
                       <label className="block text-xs text-slate-600">Decision
                         <select value={licDecision} onChange={(e) => setLicDecision(e.target.value)} className="mt-1 block w-full rounded border border-slate-300 px-2 py-1 text-sm">
-                          <option value="permitted">permitted</option>
-                          <option value="not_permitted">not_permitted</option>
+                          <option value="permitted">Approved — permitted (defined scope)</option>
+                          <option value="permitted_with_restrictions">Approved with restrictions</option>
+                          <option value="not_permitted">Rejected — not_permitted</option>
+                          <option value="deferred">Deferred pending further evidence</option>
                         </select>
                       </label>
+                      {licDecision === "permitted_with_restrictions" && (
+                        <input value={licRestrictions} onChange={(e) => setLicRestrictions(e.target.value)} placeholder="Restrictions (required for restricted approval)" className="block w-full rounded border border-slate-300 px-2 py-1 text-sm" />
+                      )}
                       <input value={licEvidence} onChange={(e) => setLicEvidence(e.target.value)} placeholder="Evidence reference (policy/letter id)" className="block w-full rounded border border-slate-300 px-2 py-1 text-sm" />
                       <input value={licReason} onChange={(e) => setLicReason(e.target.value)} placeholder="Reason (required)" className="block w-full rounded border border-slate-300 px-2 py-1 text-sm" />
-                      <button type="button" disabled={licBusy || !licEvidence.trim() || !licReason.trim()} onClick={() => submitLicence(s.source_id)} className="rounded-lg bg-teal-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-teal-800 disabled:opacity-50">
+                      <button type="button" disabled={licBusy || !licEvidence.trim() || !licReason.trim() || (licDecision === "permitted_with_restrictions" && !licRestrictions.trim())} onClick={() => submitLicence(s.source_id)} className="rounded-lg bg-teal-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-teal-800 disabled:opacity-50">
                         {licBusy ? "Recording…" : "Record decision"}
                       </button>
                       <span className="block text-xs text-slate-500">Recorded under your session identity. Uploaders of this source&apos;s artifacts cannot decide (self-approval is blocked server-side).</span>
                       {licError && <span className="block text-xs text-red-700">{licError}</span>}
                     </span>
                   )}
+                  {expandedSource === s.source_id && renderSourcePanel(s)}
                 </td>
                 <td className="px-4 py-3 text-slate-700">{s.publisher}</td>
                 <td className="px-4 py-3 text-slate-700">{s.jurisdiction}</td>
@@ -942,11 +1200,9 @@ function SourcesView({ me }: { me: AdminMe }) {
                   }>{s.usage}</span>
                 </td>
                 <td className="px-4 py-3">
-                  <span className={
-                    s.identity_licence_status === "permitted"
-                      ? "rounded-full bg-teal-100 px-2 py-0.5 text-xs font-medium text-teal-900"
-                      : "rounded-full bg-amber-100 px-2 py-0.5 text-xs font-medium text-amber-900"
-                  }>{s.identity_licence_status ?? "pending"}</span>
+                  <span className={`rounded-full px-2 py-0.5 text-xs font-medium ${licenceBadgeClass(s.identity_licence_status)}`}>
+                    {s.identity_licence_status ?? "pending"}
+                  </span>
                 </td>
                 <td className="px-4 py-3 text-slate-700">{s.artifact_count ?? 0}</td>
                 <td className="max-w-md px-4 py-3 text-slate-600">{s.licence_basis}</td>

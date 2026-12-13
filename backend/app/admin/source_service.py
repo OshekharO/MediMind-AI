@@ -12,9 +12,12 @@ Single source of truth for source classifications remains
   `source_licence_decisions`, actor taken from the Phase 4.7 session
   only. The uploader of a source's artifacts (or its registrar) can
   never approve it: self-approval fails closed with a conflict. In
-  the current single-Super-Admin production that means licence
-  decisions stay blocked until a second authorized `sources.manage`
-  holder exists -- by design, not by accident.
+  production the Super Admin uploaded the corpus artifacts, so licence
+  decisions for those sources require the independent second
+  `sources.licence.review` holder: the Data Reviewer (Phase 4.16
+  migration 20 grants that dedicated permission to the role, plus
+  Super Admin; the broader source-management permission stays
+  Super-Admin-only).
 - Identity-staging readiness (R7): loads the context for the pure
   evaluator in `app.ingestion.staging_gate` and reports blockers.
   Readiness is informational only; it stages nothing.
@@ -37,7 +40,7 @@ LICENCE_SCOPES = (
     "store", "extract", "reproduce", "display", "publish",
     "identity_only", "clinical_claims",
 )
-LICENCE_DECISIONS = ("permitted", "not_permitted")
+LICENCE_DECISIONS = ("permitted", "permitted_with_restrictions", "not_permitted", "deferred")
 
 
 class SourceNotFound(LookupError):
@@ -99,7 +102,7 @@ class SourceService:
             out.append(entry)
         return out or None
 
-    def list_sources_enriched(self) -> dict:
+    def list_sources_enriched(self, actor_id: str | None = None) -> dict:
         with self._connect() as conn:
             with conn.cursor() as cur:
                 db_rows = self._db_sources(conn, cur)
@@ -110,28 +113,38 @@ class SourceService:
                          "publication_date": None, "registry_origin": "code_fallback"}
                         for d in list_sources()
                     ]
-                # Latest licence decision per (source, scope).
+                # Latest licence decision per (source, scope). The
+                # `restrictions` column arrives with Phase 4.16
+                # migration 20; fall back to the pre-20 column list on
+                # databases where it is not applied yet.
                 latest: dict[tuple[str, str], dict] = {}
+                licence_query = (
+                    "select distinct on (d.source_id, d.scope)"
+                    " d.source_id, d.scope, d.decision, d.evidence_reference,"
+                    " d.reason, d.created_at, u.email as reviewer_email{restrictions}"
+                    " from public.source_licence_decisions d"
+                    " left join public.admin_users u on u.id = d.reviewer_id"
+                    " order by d.source_id, d.scope, d.created_at desc, d.id desc"
+                )
                 try:
-                    cur.execute(
-                        "select distinct on (d.source_id, d.scope)"
-                        " d.source_id, d.scope, d.decision, d.evidence_reference,"
-                        " d.reason, d.created_at, u.email as reviewer_email"
-                        " from public.source_licence_decisions d"
-                        " left join public.admin_users u on u.id = d.reviewer_id"
-                        " order by d.source_id, d.scope, d.created_at desc, d.id desc"
-                    )
-                    for r in cur.fetchall():
-                        latest[(r["source_id"], r["scope"])] = {
-                            "decision": r["decision"],
-                            "evidence_reference": r["evidence_reference"],
-                            "reason": r["reason"],
-                            "reviewer_email": r["reviewer_email"],
-                            "decided_at": _iso(r["created_at"]),
-                        }
+                    cur.execute(licence_query.format(restrictions=", d.restrictions"))
+                    latest_rows = cur.fetchall()
+                except psycopg.errors.UndefinedColumn:
+                    conn.rollback()
+                    cur.execute(licence_query.format(restrictions=""))
+                    latest_rows = cur.fetchall()
                 except psycopg.errors.UndefinedTable:
                     conn.rollback()
-                    latest = {}
+                    latest_rows = []
+                for r in latest_rows:
+                    latest[(r["source_id"], r["scope"])] = {
+                        "decision": r["decision"],
+                        "evidence_reference": r["evidence_reference"],
+                        "reason": r["reason"],
+                        "restrictions": r.get("restrictions"),
+                        "reviewer_email": r["reviewer_email"],
+                        "decided_at": _iso(r["created_at"]),
+                    }
                 counts: dict[str, int] = {}
                 unresolved = 0
                 try:
@@ -147,6 +160,67 @@ class SourceService:
                 except psycopg.errors.UndefinedTable:
                     conn.rollback()
                     pass
+                # Phase 4.16 source-review detail: the active artifacts
+                # behind each source (filename/MIME/SHA-256/publication
+                # date) so reviewers inspect provenance without leaving
+                # the page. Removed tombstones are excluded, matching
+                # the counts above.
+                artifacts_by_source: dict[str, list[dict]] = {}
+                try:
+                    cur.execute(
+                        "select source_id, id, original_filename, mime_type, sha256,"
+                        " file_size_bytes, publication_date, document_title,"
+                        " source_url, status, lifecycle_status"
+                        " from public.evidence_artifacts"
+                        " where source_id is not null and lifecycle_status <> 'removed'"
+                        " order by source_id, original_filename"
+                    )
+                    for r in cur.fetchall():
+                        artifacts_by_source.setdefault(r["source_id"], []).append({
+                            "id": str(r["id"]),
+                            "original_filename": r["original_filename"],
+                            "mime_type": r["mime_type"],
+                            "sha256": r["sha256"],
+                            "file_size_bytes": int(r["file_size_bytes"]),
+                            "publication_date": _iso(r["publication_date"]),
+                            "document_title": r["document_title"],
+                            "source_url": r["source_url"],
+                            "status": r["status"],
+                            "lifecycle_status": r["lifecycle_status"],
+                        })
+                except psycopg.errors.UndefinedTable:
+                    conn.rollback()
+                    artifacts_by_source = {}
+                # Phase 4.16 independence flag for the calling actor:
+                # True when the actor registered the source or uploaded
+                # any of its artifacts (exact-SHA corpus map included),
+                # i.e. the service will refuse their licence decisions.
+                blocked_sources: set[str] = set()
+                if actor_id:
+                    try:
+                        cur.execute(
+                            "select source_id from public.sources where registered_by = %s",
+                            (actor_id,),
+                        )
+                        blocked_sources.update(r["source_id"] for r in cur.fetchall())
+                        cur.execute(
+                            "select distinct source_id from public.evidence_artifacts"
+                            " where uploaded_by = %s and source_id is not null",
+                            (actor_id,),
+                        )
+                        blocked_sources.update(r["source_id"] for r in cur.fetchall())
+                        cur.execute(
+                            "select sha256 from public.evidence_artifacts"
+                            " where uploaded_by = %s",
+                            (actor_id,),
+                        )
+                        for r in cur.fetchall():
+                            sid = DOCUMENT_SHA256_TO_SOURCE.get((r["sha256"] or "").lower())
+                            if sid:
+                                blocked_sources.add(sid)
+                    except psycopg.errors.UndefinedTable:
+                        conn.rollback()
+                        blocked_sources = set()
         enriched = []
         for entry in entries:
             sid = entry["source_id"]
@@ -156,6 +230,9 @@ class SourceService:
             enriched.append({
                 **entry,
                 "artifact_count": counts.get(sid, 0),
+                "artifacts": artifacts_by_source.get(sid, []),
+                "licence_self_approval_blocked": (
+                    sid in blocked_sources if actor_id else None),
                 "licence_by_scope": by_scope,
                 "identity_licence_status": by_scope["identity_only"]["decision"],
             })
@@ -183,15 +260,21 @@ class SourceService:
         self._definition_or_raise(source_id)
         with self._connect() as conn:
             with conn.cursor() as cur:
+                # `restrictions` needs Phase 4.16 migration 20; fall back
+                # to the pre-20 column list where it is absent.
+                history_query = (
+                    "select d.id, d.scope, d.decision, d.evidence_reference,"
+                    " d.reason, d.created_at, u.email as reviewer_email{restrictions}"
+                    " from public.source_licence_decisions d"
+                    " left join public.admin_users u on u.id = d.reviewer_id"
+                    " where d.source_id = %s order by d.created_at desc, d.id desc"
+                )
                 try:
-                    cur.execute(
-                        "select d.id, d.scope, d.decision, d.evidence_reference,"
-                        " d.reason, d.created_at, u.email as reviewer_email"
-                        " from public.source_licence_decisions d"
-                        " left join public.admin_users u on u.id = d.reviewer_id"
-                        " where d.source_id = %s order by d.created_at desc, d.id desc",
-                        (source_id,),
-                    )
+                    cur.execute(history_query.format(restrictions=", d.restrictions"), (source_id,))
+                    rows = cur.fetchall()
+                except psycopg.errors.UndefinedColumn:
+                    conn.rollback()
+                    cur.execute(history_query.format(restrictions=""), (source_id,))
                     rows = cur.fetchall()
                 except psycopg.errors.UndefinedTable:
                     rows = []
@@ -200,6 +283,7 @@ class SourceService:
             "decisions": [
                 {"id": str(r["id"]), "scope": r["scope"], "decision": r["decision"],
                  "evidence_reference": r["evidence_reference"], "reason": r["reason"],
+                 "restrictions": r.get("restrictions"),
                  "reviewer_email": r["reviewer_email"], "decided_at": _iso(r["created_at"])}
                 for r in rows
             ],
@@ -207,12 +291,14 @@ class SourceService:
 
     def record_licence_decision(self, actor, source_id: str, scope: str,
                                 decision: str, evidence_reference: str,
-                                reason: str, correlation_id: str | None = None) -> dict:
+                                reason: str, correlation_id: str | None = None,
+                                restrictions: str | None = None) -> dict:
         self._definition_or_raise(source_id)
         scope = (scope or "").strip().lower()
         decision = (decision or "").strip().lower()
         evidence = (evidence_reference or "").strip()
         reason_clean = (reason or "").strip()
+        restrictions_clean = (restrictions or "").strip() or None
         if scope not in LICENCE_SCOPES:
             raise SourceValidationFailed(f"scope must be one of {', '.join(LICENCE_SCOPES)}")
         if decision not in LICENCE_DECISIONS:
@@ -222,6 +308,12 @@ class SourceService:
             raise SourceValidationFailed("evidence_reference is required")
         if not reason_clean:
             raise SourceValidationFailed("reason is required")
+        if decision == "permitted_with_restrictions" and not restrictions_clean:
+            raise SourceValidationFailed(
+                "restrictions are required for permitted_with_restrictions decisions")
+        if decision != "permitted_with_restrictions" and restrictions_clean:
+            raise SourceValidationFailed(
+                "restrictions may only be recorded with permitted_with_restrictions decisions")
         actor_id = str(actor.user_id)
         with self._connect() as conn:
             with conn.cursor() as cur:
@@ -251,13 +343,32 @@ class SourceService:
                     raise SourceConflict(
                         "the uploader of this source's artifacts cannot record "
                         "its licence decisions; a second authorized reviewer is required")
-                cur.execute(
-                    "insert into public.source_licence_decisions"
-                    " (source_id, scope, decision, evidence_reference, reason, reviewer_id)"
-                    " values (%s,%s,%s,%s,%s,%s) returning id, created_at",
-                    (source_id, scope, decision, evidence, reason_clean, actor_id),
-                )
-                inserted = cur.fetchone()
+                try:
+                    cur.execute(
+                        "insert into public.source_licence_decisions"
+                        " (source_id, scope, decision, evidence_reference, reason,"
+                        "  restrictions, reviewer_id)"
+                        " values (%s,%s,%s,%s,%s,%s,%s) returning id, created_at",
+                        (source_id, scope, decision, evidence, reason_clean,
+                         restrictions_clean, actor_id),
+                    )
+                    inserted = cur.fetchone()
+                except psycopg.errors.UndefinedColumn:
+                    # Pre-migration-20 database: restricted approvals are
+                    # impossible (fail closed); other decisions retry
+                    # with the legacy column list.
+                    conn.rollback()
+                    if decision == "permitted_with_restrictions":
+                        raise SourceConflict(
+                            "permitted_with_restrictions decisions require the "
+                            "Phase 4.16 schema (migration 20)") from None
+                    cur.execute(
+                        "insert into public.source_licence_decisions"
+                        " (source_id, scope, decision, evidence_reference, reason, reviewer_id)"
+                        " values (%s,%s,%s,%s,%s,%s) returning id, created_at",
+                        (source_id, scope, decision, evidence, reason_clean, actor_id),
+                    )
+                    inserted = cur.fetchone()
                 cur.execute(
                     "insert into public.admin_audit_logs"
                     " (actor_id, event_type, outcome, target_type, target_id, reason, correlation_id)"
@@ -269,7 +380,8 @@ class SourceService:
         return {
             "id": str(inserted["id"]), "source_id": source_id, "scope": scope,
             "decision": decision, "evidence_reference": evidence,
-            "reason": reason_clean, "reviewer_email": actor.email,
+            "reason": reason_clean, "restrictions": restrictions_clean,
+            "reviewer_email": actor.email,
             "decided_at": _iso(inserted["created_at"]),
         }
 

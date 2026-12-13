@@ -26,6 +26,7 @@ MIGRATIONS = [
     "20261212250000_phase491_supabase_storage_provider.sql",
     "20261212260000_phase410_artifact_lifecycle.sql",
     "20261212270000_phase412_source_registry_provenance.sql",
+    "20261212290000_phase416_independent_source_licence_review.sql",
 ]
 ORIGIN = {"Origin": "http://localhost:5173"}
 SUPER_PW = "SuperAdmin-Horse-9!"
@@ -261,6 +262,9 @@ def test_assign_source_rejections(app_client, service):
                           json={"source_id": "nlem", "reason": "x"}, headers=ORIGIN)
     assert no_csrf.status_code == 403
     reviewer, rme = actors["reviewer"]
+    # Permission-scope audit (Phase 4.16): the Data Reviewer holds the
+    # dedicated licence-review permission, NOT `sources.manage`, so
+    # artifact-to-source assignment stays denied (403).
     denied = reviewer.post(f"/api/admin/artifacts/{aid}/source",
                            json={"source_id": "nlem", "reason": "x"},
                            headers={**ORIGIN, "X-CSRF-Token": rme["csrf_token"]})
@@ -332,8 +336,14 @@ def test_licence_decision_validation_and_permissions(app_client, service):
     assert client.post("/api/admin/sources/bogus_source/licence-decisions",
                        json=base, headers=headers).status_code == 404
     reviewer, rme = actors["reviewer"]
-    assert reviewer.post("/api/admin/sources/nppa_prices/licence-decisions",
-                         json=base, headers={**ORIGIN, "X-CSRF-Token": rme["csrf_token"]}).status_code == 403
+    # Phase 4.16 (migration 20): the Data Reviewer holds the dedicated
+    # `sources.licence.review` permission (NOT `sources.manage`) and,
+    # having neither registered nor uploaded this source, decides
+    # independently (201).
+    decided = reviewer.post("/api/admin/sources/nppa_prices/licence-decisions",
+                            json=base, headers={**ORIGIN, "X-CSRF-Token": rme["csrf_token"]})
+    assert decided.status_code == 201, decided.text
+    assert decided.json()["reviewer_email"] == "data412@example.org"
     assert client.post("/api/admin/sources/nppa_prices/licence-decisions",
                        json=base, headers=ORIGIN).status_code == 403
 
@@ -388,3 +398,173 @@ def test_report_counts_by_source_and_unresolved(app_client, service):
     report = client.get("/api/admin/artifacts/report").json()
     assert report["unresolved_source_count"] == 0
     assert report["by_source"] == {"nlem": 1}
+
+
+# --- Phase 4.16: independent source licence review ---------------------------
+
+
+def test_phase416_data_reviewer_independent_root_uploader_blocked(app_client, service):
+    actors = _actors(app_client, service)
+    root, rme_root = actors["root"]
+    reviewer, rme = actors["reviewer"]
+    up = _upload(root, rme_root["csrf_token"], source_id="gujarat_edl")
+    assert up.status_code == 200, up.text
+
+    root_view = {s["source_id"]: s for s in root.get("/api/admin/sources").json()["sources"]}
+    assert root_view["gujarat_edl"]["licence_self_approval_blocked"] is True
+    assert root_view["gujarat_edl"]["artifacts"][0]["sha256"] == PDF_SHA
+
+    reviewer_view = {s["source_id"]: s for s in reviewer.get("/api/admin/sources").json()["sources"]}
+    assert reviewer_view["gujarat_edl"]["licence_self_approval_blocked"] is False
+
+    payload = {"scope": "identity_only", "decision": "permitted",
+               "evidence_reference": "GMSCL EDL reuse terms (test fixture)",
+               "reason": "Independent review: identity-only use permitted."}
+    blocked = root.post("/api/admin/sources/gujarat_edl/licence-decisions", json=payload,
+                        headers={**ORIGIN, "X-CSRF-Token": rme_root["csrf_token"]})
+    assert blocked.status_code == 409, blocked.text
+    decided = reviewer.post("/api/admin/sources/gujarat_edl/licence-decisions", json=payload,
+                            headers={**ORIGIN, "X-CSRF-Token": rme["csrf_token"]})
+    assert decided.status_code == 201, decided.text
+    assert decided.json()["reviewer_email"] == "data412@example.org"
+    after = {s["source_id"]: s for s in reviewer.get("/api/admin/sources").json()["sources"]}
+    assert after["gujarat_edl"]["identity_licence_status"] == "permitted"
+
+
+def test_phase416_restricted_deferred_scopes_and_append_only_history(app_client, service):
+    actors = _actors(app_client, service)
+    reviewer, rme = actors["reviewer"]
+    headers = {**ORIGIN, "X-CSRF-Token": rme["csrf_token"]}
+    base = {"evidence_reference": "NLEM host policy page (test fixture)", "reason": "Independent review."}
+
+    missing = reviewer.post("/api/admin/sources/nlem/licence-decisions",
+                            json={**base, "scope": "identity_only",
+                                  "decision": "permitted_with_restrictions"}, headers=headers)
+    assert missing.status_code == 422, missing.text
+    restricted = reviewer.post("/api/admin/sources/nlem/licence-decisions",
+                               json={**base, "scope": "identity_only",
+                                     "decision": "permitted_with_restrictions",
+                                     "restrictions": "internal review only; no redistribution"},
+                               headers=headers)
+    assert restricted.status_code == 201, restricted.text
+    stray = reviewer.post("/api/admin/sources/nlem/licence-decisions",
+                          json={**base, "scope": "store", "decision": "permitted",
+                                "restrictions": "stray"}, headers=headers)
+    assert stray.status_code == 422, stray.text
+    deferred = reviewer.post("/api/admin/sources/nlem/licence-decisions",
+                             json={**base, "scope": "clinical_claims", "decision": "deferred",
+                                   "reason": "Awaiting written MoHFW clarification."}, headers=headers)
+    assert deferred.status_code == 201, deferred.text
+    stored = reviewer.post("/api/admin/sources/nlem/licence-decisions",
+                           json={**base, "scope": "store", "decision": "permitted"}, headers=headers)
+    assert stored.status_code == 201, stored.text
+
+    nlem = {s["source_id"]: s
+            for s in reviewer.get("/api/admin/sources").json()["sources"]}["nlem"]
+    # Scope independence: each scope carries its own latest decision.
+    assert nlem["licence_by_scope"]["identity_only"]["decision"] == "permitted_with_restrictions"
+    assert nlem["licence_by_scope"]["identity_only"]["restrictions"] == "internal review only; no redistribution"
+    assert nlem["licence_by_scope"]["clinical_claims"]["decision"] == "deferred"
+    assert nlem["licence_by_scope"]["store"]["decision"] == "permitted"
+    assert nlem["identity_licence_status"] == "permitted_with_restrictions"
+
+    readiness = reviewer.get("/api/admin/sources/nlem/staging-readiness").json()
+    assert "identity_licence_not_permitted" in readiness["blockers"]
+
+    history = reviewer.get("/api/admin/sources/nlem/licence-decisions").json()["decisions"]
+    assert [d["scope"] for d in history] == ["store", "clinical_claims", "identity_only"]
+    assert history[0]["restrictions"] is None
+    assert history[-1]["restrictions"] == "internal review only; no redistribution"
+
+    # Append-only: UPDATE/DELETE are refused by trigger.
+    with pytest.raises(Exception):
+        _sql("update public.source_licence_decisions set decision='permitted'")
+    with pytest.raises(Exception):
+        _sql("delete from public.source_licence_decisions")
+    audits = _sql("select count(*) from public.admin_audit_logs"
+                  " where event_type='source_licence_decision'")
+    assert audits[0][0] == 3
+
+
+def test_phase416_enriched_artifact_provenance_fields(app_client, service):
+    actors = _actors(app_client, service)
+    root, rme = actors["root"]
+    up = _upload(root, rme["csrf_token"], source_id="gujarat_edl",
+                 document_title="GMSCL EDL 2025-26 (test)", publication_date="2025-04-01")
+    assert up.status_code == 200, up.text
+    gujarat = {s["source_id"]: s
+               for s in root.get("/api/admin/sources").json()["sources"]}["gujarat_edl"]
+    assert len(gujarat["artifacts"]) == 1
+    art = gujarat["artifacts"][0]
+    assert art["original_filename"] == "evidence.pdf"
+    assert art["mime_type"] == "application/pdf"
+    assert art["sha256"] == PDF_SHA
+    assert art["file_size_bytes"] == len(PDF_BYTES)
+    assert art["publication_date"] == "2025-04-01"
+    assert art["document_title"] == "GMSCL EDL 2025-26 (test)"
+
+
+def test_phase416_licence_review_permission_scope(app_client, service):
+    """Permission-scope audit: `sources.licence.review` (Data Reviewer +
+    Super Admin) authorizes ONLY licence recording. The broader
+    `sources.manage` (artifact upload / source assignment / linking)
+    stays Super-Admin-only; the Auditor can read history but not decide."""
+    actors = _actors(app_client, service)
+    root, rme_root = actors["root"]
+    reviewer, rme = actors["reviewer"]
+
+    # (/me calls rotate the session CSRF token; capture fresh tokens.)
+    rev_me_full = reviewer.get("/api/admin/auth/me").json()
+    rev_permissions = rev_me_full["permissions"]
+    assert "sources.licence.review" in rev_permissions
+    assert "sources.manage" not in rev_permissions
+    reviewer_headers = {**ORIGIN, "X-CSRF-Token": rev_me_full["csrf_token"]}
+    root_me_full = root.get("/api/admin/auth/me").json()
+    root_permissions = root_me_full["permissions"]
+    assert "sources.licence.review" in root_permissions
+    assert "sources.manage" in root_permissions
+
+    # Super Admin retains source-management operations (upload here).
+    # (/me calls rotate the session CSRF token; use the freshest one.)
+    up = _upload(root, root_me_full["csrf_token"], source_id="gujarat_edl")
+    assert up.status_code == 200, up.text
+    aid = up.json()["id"]
+
+    # Data Reviewer CAN record a licence decision (root is the uploader,
+    # so the reviewer is independent for this source).
+    decided = reviewer.post(
+        "/api/admin/sources/gujarat_edl/licence-decisions",
+        json={"scope": "identity_only", "decision": "permitted",
+              "evidence_reference": "GMSCL terms (scope test)",
+              "reason": "Independent licence review."},
+        headers=reviewer_headers)
+    assert decided.status_code == 201, decided.text
+
+    # ...but CANNOT perform unrelated source-management operations.
+    assert _upload(reviewer, rev_me_full["csrf_token"]).status_code == 403
+    assert reviewer.post(f"/api/admin/artifacts/{aid}/source",
+                         json={"source_id": "nlem", "reason": "probe"},
+                         headers=reviewer_headers).status_code == 403
+    assert reviewer.post(f"/api/admin/artifacts/{aid}/links",
+                         json={"item_id": "PROP-001", "locator": "p.1"},
+                         headers=reviewer_headers).status_code == 403
+
+    # Auditor: history is readable (records.view), deciding is not.
+    auditor_client, auditor_me = _invite(root, service, "auditor416@example.org", "Auditor")
+    assert auditor_client.get(
+        "/api/admin/sources/gujarat_edl/licence-decisions").status_code == 200
+    assert auditor_client.post(
+        "/api/admin/sources/gujarat_edl/licence-decisions",
+        json={"scope": "store", "decision": "permitted",
+              "evidence_reference": "probe", "reason": "auditor must not decide"},
+        headers={**ORIGIN, "X-CSRF-Token": auditor_me["csrf_token"]}).status_code == 403
+
+    # Super Admin retains licence review for a source they did not upload.
+    root_csrf = root.get("/api/admin/auth/me").json()["csrf_token"]
+    root_decided = root.post(
+        "/api/admin/sources/delhi_eml/licence-decisions",
+        json={"scope": "identity_only", "decision": "permitted",
+              "evidence_reference": "Delhi EML host policy (scope test)",
+              "reason": "Super Admin independent for this source."},
+        headers={**ORIGIN, "X-CSRF-Token": root_csrf})
+    assert root_decided.status_code == 201, root_decided.text

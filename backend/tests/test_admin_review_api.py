@@ -509,3 +509,67 @@ def test_review_responses_contain_no_secrets(app_client, service):
         text = client.get(path).text
         for secret in secrets:
             assert secret not in text
+
+
+# --- Phase 4.16: review efficiency / group consistency -----------------------
+
+
+def test_phase416_group_decision_records_group_only(app_client, service):
+    actors = _actors(app_client, service)
+    client, payload = actors["Data Reviewer"]
+    items_before = sql("select count(*) from public.admin_review_items")[0][0]
+    resp = _decide(client, {"decision": "exact_duplicate",
+                            "reason": "same identity key for every member",
+                            "expected_version": 0},
+                   item_id="DUP-01", csrf=payload["csrf_token"])
+    assert resp.status_code == 201, resp.text
+    # Exactly one decision, on the group item itself: member records are
+    # not individual items and receive no decisions of their own.
+    assert sql("select count(*) from public.admin_review_decisions")[0][0] == 1
+    assert sql("select item_id from public.admin_review_decisions") == [("DUP-01",)]
+    assert sql("select count(*) from public.admin_review_items")[0][0] == items_before
+    summary = client.get("/api/admin/review/summary").json()
+    assert summary["by_type"]["duplicate_group"]["decided"] == 1
+    assert summary["by_type"]["proposal"]["pending"] == 1
+
+
+def test_phase416_list_sort_decision_filter_and_pagination(app_client, service):
+    actors = _actors(app_client, service)
+    client, payload = actors["Data Reviewer"]
+
+    by_id = client.get("/api/admin/review/items?sort=item_id&limit=100").json()
+    ids = [i["item_id"] for i in by_id["items"]]
+    assert ids == sorted(ids)
+    assert client.get("/api/admin/review/items?sort=bogus").status_code == 422
+
+    first_page = client.get("/api/admin/review/items?sort=item_id&limit=2&offset=0").json()
+    second_page = client.get("/api/admin/review/items?sort=item_id&limit=2&offset=2").json()
+    assert first_page["total"] == second_page["total"]
+    assert not ({i["item_id"] for i in first_page["items"]}
+                & {i["item_id"] for i in second_page["items"]})
+
+    assert _decide(client, {"decision": "approve", "reason": "416 filter probe",
+                            "expected_version": 0},
+                   csrf=payload["csrf_token"]).status_code == 201
+    filtered = client.get("/api/admin/review/items?decision=approve").json()
+    assert [i["item_id"] for i in filtered["items"]] == ["PROP-001"]
+    recent = client.get("/api/admin/review/items?sort=recent&limit=1").json()
+    assert recent["items"][0]["item_id"] == "PROP-001"
+
+
+def test_phase416_concurrent_writer_and_idempotent_replay(app_client, service):
+    actors = _actors(app_client, service)
+    data, data_payload = actors["Data Reviewer"]
+    root, root_payload = actors["Super Admin"]
+    body = {"decision": "defer", "reason": "416 concurrency probe",
+            "expected_version": 0, "idempotency_key": "phase416-key-1"}
+    first = _decide(data, body, csrf=data_payload["csrf_token"])
+    assert first.status_code == 201, first.text
+    replay = _decide(data, body, csrf=data_payload["csrf_token"])
+    assert replay.status_code == 201
+    assert replay.json()["decision_id"] == first.json()["decision_id"]
+    assert sql("select count(*) from public.admin_review_decisions")[0][0] == 1
+    root_csrf = root.get("/api/admin/auth/me").json()["csrf_token"]
+    stale = _decide(root, {"decision": "approve", "reason": "stale writer probe",
+                           "expected_version": 0}, csrf=root_csrf)
+    assert stale.status_code == 409

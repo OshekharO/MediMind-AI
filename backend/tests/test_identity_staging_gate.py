@@ -55,6 +55,10 @@ def test_all_conditions_met_is_eligible():
     (lambda c: dataclasses.replace(c, source_jurisdiction="EU"), "jurisdiction_mismatch"),
     (lambda c: dataclasses.replace(c, identity_only_licence=None), "identity_licence_not_permitted"),
     (lambda c: dataclasses.replace(c, identity_only_licence="not_permitted"), "identity_licence_not_permitted"),
+    # Phase 4.16: restricted approval and deferral are recorded states,
+    # but only an exact `permitted` satisfies the staging gate.
+    (lambda c: dataclasses.replace(c, identity_only_licence="permitted_with_restrictions"), "identity_licence_not_permitted"),
+    (lambda c: dataclasses.replace(c, identity_only_licence="deferred"), "identity_licence_not_permitted"),
     (lambda c: dataclasses.replace(c, parser_supported=False), "parser_format_unsupported"),
     (lambda c: dataclasses.replace(c, provenance_complete=False), "provenance_incomplete"),
     (lambda c: dataclasses.replace(c, blocking_issues=["licence_unresolved"]), "blocking_issues_open"),

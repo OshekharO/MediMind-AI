@@ -44,6 +44,9 @@ EXPECTED = [
     "20261212270000_phase412_source_registry_provenance.sql",
     # Phase 4.13 artifact replacement lineage: prepared locally, NOT applied.
     "20261212280000_phase413_artifact_replacement.sql",
+    # Phase 4.16 independent source licence review: prepared locally,
+    # NOT applied to production (awaiting explicit operator approval).
+    "20261212290000_phase416_independent_source_licence_review.sql",
 ]
 
 DESTRUCTIVE_MARKERS = ("drop table", "drop column", "truncate", "delete from")
@@ -123,6 +126,17 @@ def main() -> int:
     # Replacement must stay Super Admin only in the seed grants.
     if "where r.name = 'super admin'" not in replacement:
         failures.append("phase413 migration must grant artifacts.replace to Super Admin only")
+
+    independent = texts.get("20261212290000_phase416_independent_source_licence_review.sql", "")
+    for needle in ("sources.licence.review", "where r.name in ('data reviewer', 'super admin')",
+                   "permitted_with_restrictions", "'deferred'", "restrictions"):
+        if needle not in independent:
+            failures.append(f"phase416 migration missing {needle!r}")
+    # The Phase 4.16 permission-scope audit: the broader source-management
+    # permission must NOT be granted by this migration (it stays
+    # Super-Admin-only); only the dedicated licence-review permission is.
+    if "p.name = 'sources.manage'" in independent:
+        failures.append("phase416 migration must not grant sources.manage to any role")
 
     if failures:
         print("\nMANIFEST CHECK: FAIL")

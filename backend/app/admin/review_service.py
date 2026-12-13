@@ -352,7 +352,15 @@ class ReviewService:
         }
 
     def list_items(self, *, item_type=None, status=None, decision=None, search=None,
-                   priority=None, limit=50, offset=0) -> dict:
+                   priority=None, limit=50, offset=0, sort="priority") -> dict:
+        # Phase 4.16: reviewer-controlled ordering from a fixed whitelist
+        # (values are never interpolated from request input directly).
+        orders = {
+            "priority": "i.priority, i.item_id",
+            "item_id": "i.item_id",
+            "recent": "latest.created_at desc nulls last, i.priority, i.item_id",
+        }
+        order_by = orders.get(sort or "priority", orders["priority"])
         clauses: list[str] = []
         params: list = []
         if item_type:
@@ -381,7 +389,7 @@ class ReviewService:
                     f" i.reference_identifier, i.payload, latest.decision, latest.version,"
                     f" latest.created_at as decided_at, latest.actor_id"
                     f" from public.admin_review_items i {self._LATEST_JOIN}{where}"
-                    " order by i.priority, i.item_id limit %s offset %s",
+                    f" order by {order_by} limit %s offset %s",
                     [*params, limit, offset],
                 )
                 rows = cur.fetchall()

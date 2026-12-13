@@ -98,14 +98,18 @@ def summary(actor: Actor = Depends(require_permission("records.view")),
 def list_items(item_type: str | None = None, status: str | None = None,
                decision: str | None = None, search: str | None = None,
                priority: int | None = None, limit: int = 50, offset: int = 0,
+               sort: str = "priority",
                actor: Actor = Depends(require_permission("records.view")),
                service: ReviewService = Depends(get_review_service)) -> dict:
     if search is not None and len(search) > 200:
         raise HTTPException(status_code=422, detail="Search term too long.")
     if status not in (None, "pending", "decided"):
         raise HTTPException(status_code=422, detail="status must be pending or decided.")
+    if sort not in ("priority", "item_id", "recent"):
+        raise HTTPException(status_code=422, detail="sort must be priority, item_id or recent.")
     return service.list_items(item_type=item_type, status=status, decision=decision,
-                              search=search, priority=priority, limit=limit, offset=offset)
+                              search=search, priority=priority, limit=limit, offset=offset,
+                              sort=sort)
 
 
 @review_router.get("/items/{item_id}")
@@ -202,7 +206,7 @@ def sources(actor: Actor = Depends(require_permission("records.view")),
     """Enriched registry view (Phase 4.12): classifications plus, per
     source, the latest human licence decision per scope (pending when
     none recorded) and active artifact counts. Read-only."""
-    return service.list_sources_enriched()
+    return service.list_sources_enriched(actor_id=str(actor.user_id))
 
 
 class LicenceDecisionRequest(BaseModel):
@@ -210,6 +214,8 @@ class LicenceDecisionRequest(BaseModel):
     decision: str = Field(max_length=32)
     evidence_reference: str = Field(max_length=1000)
     reason: str = Field(max_length=2000)
+    # Phase 4.16: required iff decision == permitted_with_restrictions.
+    restrictions: str | None = Field(default=None, max_length=1000)
 
 
 def _source_not_found() -> HTTPException:
@@ -229,7 +235,7 @@ def licence_history(source_id: str,
 @sources_router.post("/sources/{source_id}/licence-decisions", status_code=201)
 def record_licence_decision(source_id: str, payload: LicenceDecisionRequest,
                             request: Request,
-                            actor: Actor = Depends(require_permission("sources.manage")),
+                            actor: Actor = Depends(require_permission("sources.licence.review")),
                             _: Actor = Depends(csrf_protect),
                             service: SourceService = Depends(get_source_service)) -> dict:
     """Append-only human licence decision. Reviewer identity comes from
@@ -240,6 +246,7 @@ def record_licence_decision(source_id: str, payload: LicenceDecisionRequest,
             actor, source_id, payload.scope, payload.decision,
             payload.evidence_reference, payload.reason,
             correlation_id=_correlation_id(request),
+            restrictions=payload.restrictions,
         )
     except SourceNotFound:
         raise _source_not_found()

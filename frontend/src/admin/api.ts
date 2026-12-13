@@ -184,11 +184,20 @@ export interface ReviewEvidence {
 }
 
 export interface LicenceScopeStatus {
-  decision: string; // permitted | not_permitted | pending
+  decision: string; // permitted | permitted_with_restrictions | not_permitted | deferred | pending
   evidence_reference?: string;
   reason?: string;
+  restrictions?: string | null;
   reviewer_email?: string | null;
   decided_at?: string | null;
+}
+
+// Phase 4.16: one active artifact behind a source, for source review.
+export interface SourceArtifactEntry {
+  id: string; original_filename: string; mime_type: string; sha256: string;
+  file_size_bytes: number; publication_date?: string | null;
+  document_title?: string | null; source_url?: string | null;
+  status: string; lifecycle_status: string;
 }
 
 export interface SourceEntry {
@@ -199,6 +208,11 @@ export interface SourceEntry {
   canonical_url?: string;
   publication_date?: string | null;
   artifact_count?: number;
+  artifacts?: SourceArtifactEntry[];
+  // Phase 4.16: true when the calling admin registered this source or
+  // uploaded its artifacts, so licence decisions are self-approval
+  // blocked server-side. null when unknown (backend not yet exposing it).
+  licence_self_approval_blocked?: boolean | null;
   identity_licence_status?: string;
   licence_by_scope?: Record<string, LicenceScopeStatus>;
 }
@@ -245,7 +259,8 @@ export function fetchReviewSummary(): Promise<ReviewSummary> {
 }
 
 export function fetchReviewItems(params: {
-  item_type?: string; status?: string; search?: string; limit?: number; offset?: number;
+  item_type?: string; status?: string; decision?: string; sort?: string;
+  search?: string; limit?: number; offset?: number;
 }): Promise<{ total: number; items: ReviewItemSummary[] }> {
   const query = new URLSearchParams();
   for (const [key, value] of Object.entries(params)) {
@@ -299,9 +314,21 @@ export function syncReviewQueue(payload: { dry_run: boolean; expected_count?: nu
 // the payload -- the backend derives it from the session.
 export function recordLicenceDecision(
   sourceId: string,
-  payload: { scope: string; decision: string; evidence_reference: string; reason: string },
+  payload: { scope: string; decision: string; evidence_reference: string; reason: string; restrictions?: string },
 ): Promise<Record<string, unknown>> {
   return jpost(`/api/admin/sources/${encodeURIComponent(sourceId)}/licence-decisions`, payload);
+}
+
+// Phase 4.16: append-only licence decision history for one source
+// (newest first; reviewer email + timestamp come from the server rows).
+export interface LicenceDecisionEntry {
+  id: string; scope: string; decision: string;
+  evidence_reference: string; reason: string; restrictions?: string | null;
+  reviewer_email?: string | null; decided_at?: string | null;
+}
+
+export function fetchLicenceHistory(sourceId: string): Promise<{ source_id: string; decisions: LicenceDecisionEntry[] }> {
+  return jget(`/api/admin/sources/${encodeURIComponent(sourceId)}/licence-decisions`);
 }
 
 // Phase 4.12 R7: read-only staging-gate report (blockers listed).

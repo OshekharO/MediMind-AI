@@ -42,6 +42,7 @@ MIGRATIONS = [
     "20261212260000_phase410_artifact_lifecycle.sql",
     "20261212270000_phase412_source_registry_provenance.sql",
     "20261212280000_phase413_artifact_replacement.sql",
+    "20261212290000_phase416_independent_source_licence_review.sql",
 ]
 DSN = os.environ.get(
     "MEDIMIND_REHEARSAL_DATABASE_URL",
@@ -513,7 +514,8 @@ def main():
         " join public.admin_roles r on r.id=rp.role_id where r.name='Super Admin')"
     )
     roles_count, super_perms = cur.fetchone()
-    check("admin-seed-roles-permissions", roles_count == 5 and super_perms == 13,
+    # 13 pre-4.16 permissions + sources.licence.review (migration 20).
+    check("admin-seed-roles-permissions", roles_count == 5 and super_perms == 14,
           f"(roles={roles_count}, super_admin_permissions={super_perms})")
     cur.execute("set role anon")
     expect_error(cur, "rls-anon-no-access-admin-users", "select id from public.admin_users")
@@ -797,6 +799,62 @@ def main():
         "phase413-replace-permission-super-admin-only",
         [r[0] for r in cur.fetchall()] == ["Super Admin"],
     )
+
+    # --- Phase 4.16: independent source licence review ---
+    # Permission-scope audit: the broad source-management permission stays
+    # Super-Admin-only; the dedicated licence-review permission is held by
+    # Data Reviewer + Super Admin.
+    cur.execute(
+        "select r.name from public.admin_role_permissions rp"
+        " join public.admin_roles r on r.id=rp.role_id"
+        " join public.admin_permissions p on p.id=rp.permission_id"
+        " where p.name='sources.manage' order by r.name"
+    )
+    check(
+        "phase416-sources-manage-super-admin-only",
+        [r[0] for r in cur.fetchall()] == ["Super Admin"],
+    )
+    cur.execute(
+        "select r.name from public.admin_role_permissions rp"
+        " join public.admin_roles r on r.id=rp.role_id"
+        " join public.admin_permissions p on p.id=rp.permission_id"
+        " where p.name='sources.licence.review' order by r.name"
+    )
+    check(
+        "phase416-licence-review-data-reviewer-and-super-admin",
+        [r[0] for r in cur.fetchall()] == ["Data Reviewer", "Super Admin"],
+    )
+    cur.execute(
+        "select count(*) from public.admin_role_permissions rp"
+        " join public.admin_roles r on r.id=rp.role_id where r.name='Data Reviewer'"
+    )
+    check("phase416-data-reviewer-permissions-4", cur.fetchone()[0] == 4)
+    expect_error(
+        cur, "phase416-restricted-without-restrictions-rejected",
+        "insert into public.source_licence_decisions"
+        " (source_id, scope, decision, evidence_reference, reason)"
+        " values ('gujarat_edl','identity_only','permitted_with_restrictions','ev','why')",
+    )
+    cur.execute(
+        "insert into public.source_licence_decisions"
+        " (source_id, scope, decision, evidence_reference, reason, restrictions)"
+        " values ('gujarat_edl','identity_only','permitted_with_restrictions','ev','why','internal review only')"
+        " returning id"
+    )
+    check("phase416-restricted-with-restrictions-accepted", cur.fetchone()[0] is not None)
+    expect_error(
+        cur, "phase416-plain-permitted-with-restrictions-rejected",
+        "insert into public.source_licence_decisions"
+        " (source_id, scope, decision, evidence_reference, reason, restrictions)"
+        " values ('gujarat_edl','store','permitted','ev','why','stray restrictions')",
+    )
+    cur.execute(
+        "insert into public.source_licence_decisions"
+        " (source_id, scope, decision, evidence_reference, reason)"
+        " values ('gujarat_edl','extract','deferred','ev','awaiting GMSCL reply')"
+        " returning id"
+    )
+    check("phase416-deferred-accepted", cur.fetchone()[0] is not None)
 
     failed = [name for name, ok in results if not ok]
     print(f"SUMMARY: {len(results) - len(failed)}/{len(results)} checks passed; failures={failed}")
