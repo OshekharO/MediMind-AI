@@ -26,10 +26,12 @@ documents, honestly distinguishing verified / mismatch / unavailable.
 import hashlib
 import json
 import os
+import uuid
 from pathlib import Path
 
 import psycopg
 from psycopg.rows import dict_row
+from psycopg.types.json import Json
 
 from app.admin.service import Actor
 from app.ingestion.review_queue import (
@@ -71,6 +73,10 @@ SHA_FILES = {
 
 
 class ReviewNotFound(Exception):
+    pass
+
+
+class IdentityVerificationConflict(Exception):
     pass
 
 
@@ -542,6 +548,97 @@ class ReviewService:
                     " from public.admin_review_decisions order by item_id, version desc"
                 )
                 return {r["item_id"]: {"decision": r["decision"]} for r in cur.fetchall()}
+
+    # -- medicine identity verification (Phase 4.30) ---------------------------
+
+    def verify_medicine_identity(self, actor: Actor, medicine_id: str, rationale: str,
+                                 evidence_reference: str | None = None,
+                                 correlation_id: str | None = None) -> dict:
+        """Record an explicit human identity-verification decision.
+
+        Sets medicines.verification_status pending_review -> verified with
+        session-derived verified_by/at and dual audit in one transaction.
+        Identity only: this never publishes, never verifies claims or
+        sources, and never implies regulatory approval in any jurisdiction;
+        the ten publication gates remain authoritative at publication time.
+        The repository ``verify_medicine`` is deliberately not reused: it
+        asserts publication-grade evidence (verified claims/sources), which
+        identity-only records legitimately do not have.
+        """
+        clean = (rationale or "").strip()
+        if len(clean) < 3:
+            raise ReviewValidationFailed("a rationale is required to verify a medicine identity")
+        if len(clean) > 2000:
+            raise ReviewValidationFailed("rationale is too long (max 2000 characters)")
+        evidence_ref = (evidence_reference or "").strip() or None
+        if evidence_ref is not None and len(evidence_ref) > 100:
+            raise ReviewValidationFailed("evidence_reference is too long (max 100 characters)")
+        try:
+            medicine_uuid = uuid.UUID(str(medicine_id))
+        except (ValueError, TypeError):
+            raise ReviewNotFound(medicine_id) from None
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "select id, generic_name, verification_status, country_code"
+                    " from public.medicines where id = %s for update",
+                    (medicine_uuid,),
+                )
+                row = cur.fetchone()
+                if row is None:
+                    raise ReviewNotFound(medicine_id)
+                status = row["verification_status"]
+                if status != "pending_review":
+                    raise IdentityVerificationConflict(
+                        f"medicine identity is {status!r}; "
+                        "only pending_review medicines can be identity-verified"
+                    )
+                cur.execute(
+                    "update public.medicines"
+                    " set verification_status = 'verified', verified_by = %s,"
+                    " verified_at = now(), updated_at = now()"
+                    " where id = %s and verification_status = 'pending_review'"
+                    " returning id",
+                    (actor.email, medicine_uuid),
+                )
+                if cur.fetchone() is None:
+                    raise IdentityVerificationConflict(
+                        "medicine state changed concurrently; identity verification aborted"
+                    )
+                audit_reason = (
+                    f"evidence_reference={evidence_ref}; rationale={clean[:400]}"
+                    if evidence_ref else f"rationale={clean[:400]}"
+                )
+                cur.execute(
+                    "insert into public.admin_audit_logs"
+                    " (actor_id, event_type, outcome, target_type, target_id, reason, correlation_id)"
+                    " values (%s, 'medicine_identity_verified', 'success', 'medicine', %s, %s, %s)",
+                    (actor.user_id, str(medicine_uuid), audit_reason, correlation_id),
+                )
+                cur.execute(
+                    "insert into public.medicine_audit_log"
+                    " (medicine_id, action, actor, details)"
+                    " values (%s, 'verified', %s, %s)",
+                    (
+                        medicine_uuid,
+                        actor.email,
+                        Json({
+                            "reviewer": actor.email,
+                            "evidence_reference": evidence_ref,
+                            "rationale": clean[:500],
+                            "via": "hosted_identity_verification",
+                            "previous_status": status,
+                        }),
+                    ),
+                )
+            conn.commit()
+        return {
+            "medicine_id": str(medicine_uuid),
+            "verification_status": "verified",
+            "verified_by": actor.email,
+            "jurisdiction": row["country_code"],
+            "evidence_reference": evidence_ref,
+        }
 
     # -- evidence ------------------------------------------------------------------
 

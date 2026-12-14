@@ -536,6 +536,7 @@ class PublicationService:
                        jurisdiction: str | None = None,
                        verification_status: str | None = None,
                        published: bool | None = None,
+                       source_id: str | None = None,
                        search: str | None = None,
                        limit: int = 50, offset: int = 0) -> dict:
         limit = max(1, min(int(limit or 50), 200))
@@ -551,6 +552,12 @@ class PublicationService:
         if published is not None:
             clauses.append("is_published = %s")
             params.append(published)
+        if source_id:
+            clauses.append(
+                "exists (select 1 from public.medicine_sources msf"
+                " where msf.medicine_id = medicines.id and msf.source_id = %s)"
+            )
+            params.append(source_id.strip())
         if search:
             clauses.append("generic_name ilike %s")
             params.append(f"%{search.strip()}%")

@@ -24,6 +24,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from app.admin.review_service import (
+    IdentityVerificationConflict,
     IdempotencyConflict,
     ReviewNotFound,
     ReviewService,
@@ -174,6 +175,38 @@ def apply_preview(actor: Actor = Depends(require_permission("review.identity.dec
                   _: Actor = Depends(csrf_protect),
                   service: ReviewService = Depends(get_review_service)) -> dict:
     return service.apply_preview()
+
+
+class IdentityVerificationRequest(BaseModel):
+    # Deliberately no actor/reviewer/status fields: the verifying actor is
+    # always the authenticated session, and only pending_review -> verified
+    # transitions are lawful (enforced transactionally in the service).
+    rationale: str = Field(min_length=3, max_length=2000)
+    evidence_reference: str | None = Field(default=None, max_length=100)
+
+
+@review_router.post("/medicines/{medicine_id}/identity-verification")
+def verify_medicine_identity(medicine_id: str, payload: IdentityVerificationRequest,
+                             request: Request,
+                             actor: Actor = Depends(require_permission("review.identity.decide")),
+                             _: Actor = Depends(csrf_protect),
+                             service: ReviewService = Depends(get_review_service)) -> dict:
+    """Phase 4.30: explicit medicine identity verification (identity only).
+
+    Distinct from publication: verifying identity never publishes, never
+    verifies claims/sources, and never upgrades regulatory status.
+    """
+    try:
+        return service.verify_medicine_identity(
+            actor, medicine_id, payload.rationale,
+            payload.evidence_reference, correlation_id=_correlation_id(request),
+        )
+    except ReviewNotFound:
+        raise HTTPException(status_code=404, detail="Medicine not found.")
+    except IdentityVerificationConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    except ReviewValidationFailed as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
 
 
 class SyncRequest(BaseModel):

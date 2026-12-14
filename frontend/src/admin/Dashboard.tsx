@@ -1359,14 +1359,55 @@ function QaView({ me }: { me: AdminMe }) {
           <p className="mt-3 text-sm text-slate-600">QA unavailable on this server: {String(qa.reason ?? "")}</p>
         )}
         {qa && qa.available === true && qaReport && (
-          <dl className="mt-3 grid gap-2 text-sm sm:grid-cols-3">
-            <div><dt className="text-slate-500">Checks</dt><dd className="text-slate-900">{valueText(qaReport.total)}</dd></div>
-            <div><dt className="text-slate-500">Passed</dt><dd className="text-slate-900">{valueText(qaReport.passed)}</dd></div>
-            <div><dt className="text-slate-500">Failed</dt><dd className="text-slate-900">{valueText(qaReport.failed)}</dd></div>
-            <p className="text-xs text-slate-500 sm:col-span-3">
-              Automated QA verifies hashes, jurisdiction and locators. It is not human approval.
-            </p>
-          </dl>
+          <>
+            <dl className="mt-3 grid gap-2 text-sm sm:grid-cols-4">
+              <div><dt className="text-slate-500">Checks</dt><dd className="text-slate-900">{valueText(qaReport.total)}</dd></div>
+              <div><dt className="text-slate-500">Passed</dt><dd className="text-slate-900">{valueText(qaReport.passed)}</dd></div>
+              <div><dt className="text-slate-500">Failed</dt><dd className="text-slate-900">{valueText(qaReport.failed)}</dd></div>
+              <div><dt className="text-slate-500">Already applied</dt><dd className="text-slate-900">{valueText(qaReport.already_applied ?? 0)}</dd></div>
+              <p className="text-xs text-slate-500 sm:col-span-4">
+                Automated QA verifies hashes, jurisdiction and locators. It is not human approval.
+                “Already applied” means the record already carries the proposal’s corrected value —
+                classified separately, never counted as a failure, and never a verification.
+              </p>
+            </dl>
+            {Array.isArray(qaReport.failures) && (qaReport.failures as Array<Record<string, unknown>>).length > 0 && (
+              <div className="mt-4">
+                <h3 className="text-sm font-semibold text-red-900">
+                  Failed checks ({String(qaReport.failed)})
+                </h3>
+                <ul className="mt-2 space-y-2">
+                  {(qaReport.failures as Array<Record<string, unknown>>).map((f, i) => (
+                    <li key={i} className="rounded-lg bg-red-50 px-3 py-2 text-sm">
+                      <span className="font-mono text-xs text-red-800">{String(f.check ?? "")}</span>{" "}
+                      <span className="font-medium text-slate-900">{String(f.reference ?? "")}</span>
+                      <span className="text-slate-700"> — {String(f.detail ?? "")}</span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+            {Array.isArray(qaReport.already_applied_items) && (qaReport.already_applied_items as Array<Record<string, unknown>>).length > 0 && (
+              <div className="mt-4">
+                <h3 className="text-sm font-semibold text-slate-900">
+                  Already applied — correction reflected in record ({String(qaReport.already_applied ?? 0)})
+                </h3>
+                <p className="mt-1 text-xs text-slate-500">
+                  These proposals still await their human decision record; the QA classification only
+                  says the current record value already matches the proposed correction.
+                </p>
+                <ul className="mt-2 space-y-2">
+                  {(qaReport.already_applied_items as Array<Record<string, unknown>>).map((f, i) => (
+                    <li key={i} className="rounded-lg bg-slate-50 px-3 py-2 text-sm">
+                      <span className="font-mono text-xs text-slate-600">{String(f.check ?? "")}</span>{" "}
+                      <span className="font-medium text-slate-900">{String(f.reference ?? "")}</span>
+                      <span className="text-slate-700"> — {String(f.detail ?? "")}</span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+          </>
         )}
       </section>
 

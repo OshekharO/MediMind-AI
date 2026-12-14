@@ -17,9 +17,11 @@ import { useCallback, useEffect, useState } from "react";
 import {
   fetchPublicationEligibility,
   fetchPublicationMedicines,
+  fetchSources,
   formatDateTime,
   hasPermission,
   publishMedicine,
+  verifyMedicineIdentity,
   type AdminMe,
   type PublicationEligibility,
   type PublicationGate,
@@ -84,9 +86,12 @@ function verificationBadge(status: string | null | undefined) {
 
 export function PublicationView({ me }: { me: AdminMe }) {
   const canPublish = hasPermission(me, "review.publish");
+  const canVerifyIdentity = hasPermission(me, "review.identity.decide");
   const [jurisdiction, setJurisdiction] = useState("");
   const [verificationStatus, setVerificationStatus] = useState("");
   const [publishedFilter, setPublishedFilter] = useState("");
+  const [sourceId, setSourceId] = useState("");
+  const [sourceOptions, setSourceOptions] = useState<Array<{ source_id: string; display_name: string }>>([]);
   const [search, setSearch] = useState("");
   const [offset, setOffset] = useState(0);
   const [items, setItems] = useState<PublicationMedicineRow[] | null>(null);
@@ -97,6 +102,8 @@ export function PublicationView({ me }: { me: AdminMe }) {
   const [detailError, setDetailError] = useState<string | null>(null);
   const [rationale, setRationale] = useState("");
   const [confirmed, setConfirmed] = useState(false);
+  const [identityRationale, setIdentityRationale] = useState("");
+  const [identityEvidence, setIdentityEvidence] = useState("");
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -106,15 +113,22 @@ export function PublicationView({ me }: { me: AdminMe }) {
       ...(jurisdiction ? { jurisdiction } : {}),
       ...(verificationStatus ? { verification_status: verificationStatus } : {}),
       ...(publishedFilter ? { published: publishedFilter } : {}),
+      ...(sourceId ? { source_id: sourceId } : {}),
       ...(search.trim() ? { search: search.trim() } : {}),
       limit: PAGE_SIZE,
       offset,
     })
       .then((res) => { setItems(res.items); setTotal(res.total); })
       .catch((e) => setError(e instanceof Error ? e.message : "Could not load medicines."));
-  }, [jurisdiction, verificationStatus, publishedFilter, search, offset]);
+  }, [jurisdiction, verificationStatus, publishedFilter, sourceId, search, offset]);
 
   useEffect(() => { loadList(); }, [loadList]);
+
+  useEffect(() => {
+    fetchSources()
+      .then((res) => setSourceOptions(res.sources ?? []))
+      .catch(() => setSourceOptions([]));
+  }, []);
 
   const loadDetail = useCallback((id: string) => {
     setDetail(null);
@@ -122,6 +136,8 @@ export function PublicationView({ me }: { me: AdminMe }) {
     setNotice(null);
     setRationale("");
     setConfirmed(false);
+    setIdentityRationale("");
+    setIdentityEvidence("");
     fetchPublicationEligibility(id)
       .then(setDetail)
       .catch((e) => setDetailError(e instanceof Error ? e.message : "Could not load eligibility."));
@@ -130,6 +146,29 @@ export function PublicationView({ me }: { me: AdminMe }) {
   function openMedicine(id: string) {
     setSelectedId(id);
     loadDetail(id);
+  }
+
+  async function onVerifyIdentity(event: React.FormEvent) {
+    event.preventDefault();
+    if (!selectedId) return;
+    setNotice(null);
+    setBusy(true);
+    try {
+      await verifyMedicineIdentity(
+        selectedId,
+        identityRationale.trim(),
+        identityEvidence.trim() || undefined,
+      );
+      setNotice("Medicine identity verified and recorded against your administrator account. This verifies identity only — it does not publish the medicine, verify claims or sources, or imply regulatory approval.");
+      setIdentityRationale("");
+      setIdentityEvidence("");
+      loadDetail(selectedId);
+      loadList();
+    } catch (e) {
+      setNotice(e instanceof Error ? e.message : "Identity verification could not be recorded.");
+    } finally {
+      setBusy(false);
+    }
   }
 
   async function onPublish(event: React.FormEvent) {
@@ -205,6 +244,18 @@ export function PublicationView({ me }: { me: AdminMe }) {
           <option value="">Published and unpublished</option>
           <option value="false">Unpublished</option>
           <option value="true">Published</option>
+        </select>
+        <label className="sr-only" htmlFor="pub-source">Source</label>
+        <select
+          id="pub-source"
+          value={sourceId}
+          onChange={(e) => { setSourceId(e.target.value); setOffset(0); }}
+          className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
+        >
+          <option value="">All sources</option>
+          {sourceOptions.map((s) => (
+            <option key={s.source_id} value={s.source_id}>{s.display_name} ({s.source_id})</option>
+          ))}
         </select>
         <label className="sr-only" htmlFor="pub-search">Search</label>
         <input
@@ -388,6 +439,55 @@ export function PublicationView({ me }: { me: AdminMe }) {
 
           {notice && (
             <p role="status" className="rounded-lg border border-teal-200 bg-teal-50 px-3 py-2 text-sm text-teal-900">{notice}</p>
+          )}
+
+          {String(detail.medicine.verification_status ?? "") === "pending_review" && !detail.already_published && (
+            canVerifyIdentity ? (
+              <form onSubmit={onVerifyIdentity} className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+                <h2 className="text-sm font-semibold text-slate-900">Verify medicine identity</h2>
+                <p className="mt-1 text-xs text-slate-500">
+                  Records an explicit identity decision for this {jurisdictionLabel(detail.jurisdiction)} record
+                  only, as {me.user.email} from your server-side session. Identity verification is distinct from
+                  source verification, clinical verification, regulatory approval, and publication — every
+                  publication gate is still evaluated separately below.
+                </p>
+                <label className="mt-3 block">
+                  <span className="text-sm font-medium text-slate-800">Rationale (required)</span>
+                  <textarea
+                    required
+                    minLength={3}
+                    maxLength={2000}
+                    value={identityRationale}
+                    onChange={(e) => setIdentityRationale(e.target.value)}
+                    rows={3}
+                    className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-teal-600 focus:ring-2 focus:ring-teal-100 focus:outline-none"
+                  />
+                </label>
+                <label className="mt-3 block">
+                  <span className="text-sm font-medium text-slate-800">Evidence reference (optional)</span>
+                  <input
+                    type="text"
+                    maxLength={100}
+                    value={identityEvidence}
+                    onChange={(e) => setIdentityEvidence(e.target.value)}
+                    placeholder="e.g. CONF-0437"
+                    className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-teal-600 focus:ring-2 focus:ring-teal-100 focus:outline-none"
+                  />
+                </label>
+                <button
+                  type="submit"
+                  disabled={identityRationale.trim().length < 3 || busy}
+                  className="mt-3 rounded-lg bg-teal-700 px-4 py-2 text-sm font-semibold text-white hover:bg-teal-800 disabled:opacity-60"
+                >
+                  {busy ? "Recording…" : "Verify medicine identity"}
+                </button>
+              </form>
+            ) : (
+              <p role="status" className="rounded-lg border border-slate-200 bg-white px-4 py-3 text-sm text-slate-600">
+                Identity verification requires review.identity.decide. The medicine_identity gate above
+                stays blocked until an authorized reviewer records a decision.
+              </p>
+            )
           )}
 
           {canPublish ? (

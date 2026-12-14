@@ -331,6 +331,18 @@ export function runApplyPreview(): Promise<Record<string, unknown>> {
   return jpost<Record<string, unknown>>("/api/admin/review/apply-preview");
 }
 
+// Phase 4.30: explicit medicine identity verification (identity only).
+export function verifyMedicineIdentity(
+  medicineId: string,
+  rationale: string,
+  evidenceReference?: string,
+): Promise<Record<string, unknown>> {
+  return jpost<Record<string, unknown>>(
+    `/api/admin/review/medicines/${encodeURIComponent(medicineId)}/identity-verification`,
+    { rationale, ...(evidenceReference ? { evidence_reference: evidenceReference } : {}) },
+  );
+}
+
 export function fetchSources(): Promise<SourcesResponse> {
   return jget("/api/admin/sources");
 }
@@ -837,7 +849,7 @@ export interface PublicationEligibility {
 
 export function fetchPublicationMedicines(params: {
   jurisdiction?: string; verification_status?: string; published?: string;
-  search?: string; limit?: number; offset?: number;
+  source_id?: string; search?: string; limit?: number; offset?: number;
 }): Promise<{ total: number; limit: number; offset: number; items: PublicationMedicineRow[] }> {
   const query = new URLSearchParams();
   for (const [key, value] of Object.entries(params)) {

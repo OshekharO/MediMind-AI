@@ -337,9 +337,39 @@ def apply_approved(records: list[dict], items: list[dict], decisions: dict[str, 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
+def _qa_same_value(left, right) -> bool:
+    """Phase 4.30: comparison for the proposal/record agreement check.
+
+    Case-insensitive and whitespace-insensitive (all whitespace removed):
+    ingestion normalizes spacing/case (e.g. proposed ``2.5gm`` stored as
+    ``2.5 gm``), so formatting-only differences must not read as drift.
+    Numeric/unit differences (``75 mg`` vs ``150 mg``, ``0.15g`` vs
+    ``150mg``) still differ under this comparison and remain failures.
+    """
+
+    def norm(value):
+        if value is None:
+            return ""
+        return re.sub(r"\s+", "", str(value)).casefold()
+
+    return norm(left) == norm(right)
+
+
 def automated_evidence_qa(queue: dict, records_by_ref: dict, expected_sha_by_source: dict) -> dict:
-    """Automated evidence-integrity checks. NOT human approval."""
-    checks = {"total": 0, "passed": 0, "failed": 0, "failures": []}
+    """Automated evidence-integrity checks. NOT human approval.
+
+    Phase 4.30: the proposal/record agreement check is three-way. A record
+    still carrying the proposal's original (raw extraction) value passes
+    (basis intact, decision pending). A record already carrying the
+    proposal's proposed (cleaned) value also passes but is reported
+    separately under ``already_applied`` -- the correction is reflected in
+    the record, no defect exists, and QA must not report it as a failure.
+    Only a record matching NEITHER value is a genuine failure (drift).
+    ``already_applied`` is visibility, not suppression: items are listed
+    (capped like failures) and nothing is verified by this check.
+    """
+    checks = {"total": 0, "passed": 0, "failed": 0, "failures": [],
+              "already_applied": 0, "already_applied_items": []}
 
     def check(condition: bool, label: str, reference, detail: str):
         checks["total"] += 1
@@ -349,6 +379,24 @@ def automated_evidence_qa(queue: dict, records_by_ref: dict, expected_sha_by_sou
             checks["failed"] += 1
             if len(checks["failures"]) < 20:
                 checks["failures"].append({"check": label, "reference": reference, "detail": detail})
+
+    def check_field(record_value, original, proposed, reference, fail_detail):
+        if _qa_same_value(record_value, original):
+            check(True, "proposal_original_matches_record", reference, fail_detail)
+        elif _qa_same_value(record_value, proposed):
+            checks["total"] += 1
+            checks["passed"] += 1
+            checks["already_applied"] += 1
+            if len(checks["already_applied_items"]) < 20:
+                checks["already_applied_items"].append({
+                    "check": "proposal_original_matches_record",
+                    "reference": reference,
+                    "detail": (f"record={record_value!r} "
+                               f"proposal_proposed={proposed!r} "
+                               "(correction already reflected in record)"),
+                })
+        else:
+            check(False, "proposal_original_matches_record", reference, fail_detail)
 
     for result in queue.get("results", []):
         reference = result.get("reference_identifier")
@@ -370,12 +418,13 @@ def automated_evidence_qa(queue: dict, records_by_ref: dict, expected_sha_by_sou
                 check(False, "proposal_record_found", reference, "reference not in current records")
                 continue
             if field in ("generic_name", "strength", "dosage_form"):
-                check(record.get(field) == proposal.get("original_value"),
-                      "proposal_original_matches_record", reference,
-                      f"record={record.get(field)!r} proposal_original={proposal.get('original_value')!r}")
+                check_field(record.get(field), proposal.get("original_value"),
+                            proposal.get("proposed_value"), reference,
+                            f"record={record.get(field)!r} proposal_original={proposal.get('original_value')!r}")
             elif field == "combination_components":
-                check(record.get("generic_name") == proposal.get("original_value"),
-                      "proposal_original_matches_record", reference, "combination original mismatch")
+                check_field(record.get("generic_name"), proposal.get("original_value"),
+                            proposal.get("proposed_value"), reference,
+                            "combination original mismatch")
             elif field.startswith("ingredient_strength:"):
                 check(proposal.get("original_value") is None, "ingredient_strength_original_null",
                       reference, field)

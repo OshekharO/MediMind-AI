@@ -56,6 +56,7 @@ def _not_found() -> HTTPException:
 def list_medicines(jurisdiction: str | None = None,
                    verification_status: str | None = None,
                    published: str | None = None,
+                   source_id: str | None = None,
                    search: str | None = None,
                    limit: int = 50, offset: int = 0,
                    actor: Actor = Depends(require_permission("records.view")),
@@ -76,11 +77,14 @@ def list_medicines(jurisdiction: str | None = None,
             raise HTTPException(status_code=422, detail="published must be true or false.")
     if search is not None and len(search) > 200:
         raise HTTPException(status_code=422, detail="Search term too long.")
+    if source_id is not None and len(source_id) > 100:
+        raise HTTPException(status_code=422, detail="source_id is too long.")
     return service.list_medicines(
         actor_permissions=actor.permissions,
         jurisdiction=jurisdiction,
         verification_status=verification_status,
         published=published_flag,
+        source_id=source_id,
         search=search,
         limit=limit, offset=offset,
     )
