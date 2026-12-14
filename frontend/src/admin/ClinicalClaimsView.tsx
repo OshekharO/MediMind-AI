@@ -13,6 +13,7 @@ import {
   fetchClinicalClaims,
   hasPermission,
   submitClinicalDecision,
+  verifyClinicalSource,
   type AdminMe,
   type ClinicalClaimDetail,
   type ClinicalClaimRow,
@@ -34,12 +35,59 @@ function Field({ label, value }: { label: string; value: unknown }) {
   );
 }
 
-const DECISIONS = [
-  { id: "verify", label: "Verify claim" },
-  { id: "reject", label: "Reject claim" },
-  { id: "defer", label: "Defer (keep pending)" },
-  { id: "request_correction", label: "Request correction" },
+// Phase 4.26 explicit adjudication outcomes. Each maps to one backend
+// clinical decision; the reviewer rationale is mandatory in this UI for
+// every outcome. "Confirm existing" records a rejection of the *candidate*
+// (the existing verified claim is never touched or replaced); "correct"
+// records a correction request — the corrected claim itself is created by
+// the correction workflow, superseding and preserving history.
+const ADJUDICATION_OUTCOMES = [
+  {
+    id: "verify_new",
+    label: "Verify new claim",
+    decision: "verify",
+    help: "Independent clinical assessment of this passage. Extraction correctness is not clinical correctness.",
+  },
+  {
+    id: "confirm_existing",
+    label: "Confirm existing verified claim (reject candidate)",
+    decision: "reject",
+    help: "Keeps the existing verified claim untouched and rejects this candidate, with your rationale recorded.",
+  },
+  {
+    id: "reject_candidate",
+    label: "Reject candidate",
+    decision: "reject",
+    help: "Rejects this candidate claim only; no other claim is changed.",
+  },
+  {
+    id: "defer",
+    label: "Defer for additional evidence",
+    decision: "defer",
+    help: "Keeps the candidate pending_review and records why more evidence is needed.",
+  },
+  {
+    id: "correct",
+    label: "Request correction",
+    decision: "request_correction",
+    help: "Records a correction request. Corrections supersede via the correction workflow; history is never rewritten.",
+  },
 ] as const;
+
+type AdjudicationOutcomeId = (typeof ADJUDICATION_OUTCOMES)[number]["id"];
+
+// Phase 4.26 review queue buckets (backend `queue_bucket`).
+const QUEUE_OPTIONS = [
+  { id: "", label: "All claims" },
+  { id: "conflicting_with_verified", label: "Conflicting with verified claim" },
+  { id: "new_claim_type", label: "New claim types" },
+] as const;
+
+function queueBucketLabel(bucket: unknown): string {
+  if (bucket === "conflicting_with_verified") return "Conflicting with verified claim";
+  if (bucket === "new_claim_type") return "New claim type";
+  return "";
+}
 
 // Phase 4.24: every licence scope is shown; a scope with no recorded
 // decision is "pending (not assessed)", never silently permitted.
@@ -66,15 +114,19 @@ function shortHash(value: unknown): string {
 
 export function ClinicalClaimsView({ me }: { me: AdminMe }) {
   const canDecide = hasPermission(me, "review.claims.verify");
+  const canVerifySource = hasPermission(me, "sources.licence.review");
   const [items, setItems] = useState<ClinicalClaimRow[]>([]);
   const [total, setTotal] = useState(0);
   const [status, setStatus] = useState("pending_review");
+  const [queue, setQueue] = useState("");
   const [jurisdiction, setJurisdiction] = useState("");
   const [search, setSearch] = useState("");
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [detail, setDetail] = useState<ClinicalClaimDetail | null>(null);
-  const [decision, setDecision] = useState<string>("defer");
+  const [outcome, setOutcome] = useState<AdjudicationOutcomeId>("defer");
   const [reason, setReason] = useState("");
+  const [sourceRationale, setSourceRationale] = useState("");
+  const [sourceBusyId, setSourceBusyId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -86,6 +138,7 @@ export function ClinicalClaimsView({ me }: { me: AdminMe }) {
         status: status || undefined,
         jurisdiction: jurisdiction || undefined,
         search: search.trim() || undefined,
+        queue: queue || undefined,
         limit: 50,
       });
       setItems(res.items);
@@ -93,7 +146,7 @@ export function ClinicalClaimsView({ me }: { me: AdminMe }) {
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to load claims.");
     }
-  }, [status, jurisdiction, search]);
+  }, [status, jurisdiction, search, queue]);
 
   useEffect(() => {
     void loadList();
@@ -104,7 +157,8 @@ export function ClinicalClaimsView({ me }: { me: AdminMe }) {
     setNotice(null);
     setSelectedId(id);
     setReason("");
-    setDecision("defer");
+    setSourceRationale("");
+    setOutcome("defer");
     try {
       setDetail(await fetchClinicalClaim(id));
     } catch (err) {
@@ -115,12 +169,21 @@ export function ClinicalClaimsView({ me }: { me: AdminMe }) {
 
   async function submitDecision() {
     if (!detail) return;
+    const selected = ADJUDICATION_OUTCOMES.find((o) => o.id === outcome) ?? ADJUDICATION_OUTCOMES[3];
+    const rationale = reason.trim();
+    if (!rationale) return;
     setBusy(true);
     setError(null);
     try {
       const result = await submitClinicalDecision(detail.claim.id, {
-        decision,
-        reason: reason.trim() || undefined,
+        decision: selected.decision,
+        // "Confirm existing" is recorded as a candidate rejection whose
+        // rationale states the existing verified claim is confirmed and
+        // left untouched. The backend decision stays reject-on-candidate.
+        reason:
+          selected.id === "confirm_existing"
+            ? `Confirmed existing verified claim; candidate rejected. ${rationale}`
+            : rationale,
       });
       setNotice(
         `Decision recorded: ${text(result.decision)} -> ${text(result.status)} by ${text(result.reviewer)}.`,
@@ -134,8 +197,71 @@ export function ClinicalClaimsView({ me }: { me: AdminMe }) {
     }
   }
 
+  async function submitSourceVerification(sourceRowId: string) {
+    if (!detail) return;
+    const rationale = sourceRationale.trim();
+    if (!rationale) return;
+    setSourceBusyId(sourceRowId);
+    setError(null);
+    try {
+      const result = await verifyClinicalSource(sourceRowId, rationale);
+      setNotice(
+        `Source verification recorded: ${text(result.previous_status)} -> ${text(result.status)} by ${text(result.reviewer)}. No claim was verified and nothing was published.`,
+      );
+      setSourceRationale("");
+      setDetail(await fetchClinicalClaim(detail.claim.id));
+      await loadList();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Source verification failed.");
+    } finally {
+      setSourceBusyId(null);
+    }
+  }
+
   const claim = detail?.claim;
-  const reasonRequired = decision !== "verify";
+  const selectedOutcome =
+    ADJUDICATION_OUTCOMES.find((o) => o.id === outcome) ?? ADJUDICATION_OUTCOMES[3];
+  const verifiedCounterparts = detail && claim
+    ? detail.related_claims.filter(
+        (r) => r.claim_type === claim.claim_type && r.verification_status === "verified",
+      )
+    : [];
+  const otherRelated = detail && claim
+    ? detail.related_claims.filter(
+        (r) => !(r.claim_type === claim.claim_type && r.verification_status === "verified"),
+      )
+    : [];
+  const hasVerifiedCounterpart = verifiedCounterparts.length > 0;
+
+  function relatedItem(rel: Record<string, unknown>, key: string) {
+    return (
+      <li key={key} className="rounded bg-slate-50 px-3 py-2 text-sm text-slate-700">
+        <span className="font-medium">
+          {text(rel.claim_type)} · {text(rel.jurisdiction)} · {text(rel.verification_status)}
+        </span>
+        {rel.relation_to_selected ? (
+          <span
+            className={`ml-2 rounded px-1.5 py-0.5 text-xs font-medium ${
+              RELATION_STYLES[String(rel.relation_to_selected)] ?? RELATION_STYLES.other_claim_type
+            }`}
+          >
+            {String(rel.relation_to_selected)}
+          </span>
+        ) : rel.claim_type === claim?.claim_type ? (
+          " · same type"
+        ) : (
+          ""
+        )}
+        <span className="block whitespace-pre-wrap">{text(rel.claim_text)}</span>
+        <span className="block text-xs text-slate-500">
+          locator: {text(rel.evidence_locator)} · doc SHA-256: {shortHash(rel.document_sha256)}
+          {typeof rel.claim_text_length === "number" ? ` · ${rel.claim_text_length} chars` : ""}
+          {rel.possibly_truncated ? " · possibly truncated (cap length)" : ""}
+          {rel.reviewer ? ` · reviewer: ${text(rel.reviewer)}` : ""}
+        </span>
+      </li>
+    );
+  }
 
   return (
     <div className="space-y-4">
@@ -188,6 +314,31 @@ export function ClinicalClaimsView({ me }: { me: AdminMe }) {
           </label>
           <span className="text-sm text-slate-500">{total} claim(s)</span>
         </div>
+        <div className="mt-3 flex flex-wrap items-center gap-2" role="group" aria-label="Review queue">
+          <span className="text-sm font-medium text-slate-700">Review queue:</span>
+          {QUEUE_OPTIONS.map((option) => (
+            <button
+              key={option.id || "all"}
+              type="button"
+              onClick={() => {
+                setQueue(option.id);
+                if (option.id) setStatus("pending_review");
+              }}
+              className={`rounded px-2.5 py-1 text-sm font-medium ${
+                queue === option.id
+                  ? "bg-slate-900 text-white"
+                  : "bg-slate-100 text-slate-700 hover:bg-slate-200"
+              }`}
+            >
+              {option.label}
+            </button>
+          ))}
+          <span className="text-xs text-slate-500">
+            Conflicting candidates face an already-verified claim of the same type (nothing is
+            auto-replaced); new claim types have no verified counterpart and need independent
+            clinical assessment.
+          </span>
+        </div>
         {error && (
           <p role="alert" className="mt-3 rounded bg-red-50 px-3 py-2 text-sm text-red-800">
             {error}
@@ -223,6 +374,17 @@ export function ClinicalClaimsView({ me }: { me: AdminMe }) {
                       ? ` · ${item.claim_text_length} chars`
                       : ""}
                   </span>
+                  {queueBucketLabel(item.queue_bucket) ? (
+                    <span
+                      className={`mt-0.5 inline-block rounded px-1.5 py-0.5 text-xs font-medium ${
+                        item.queue_bucket === "conflicting_with_verified"
+                          ? "bg-red-100 text-red-900"
+                          : "bg-teal-100 text-teal-900"
+                      }`}
+                    >
+                      {queueBucketLabel(item.queue_bucket)}
+                    </span>
+                  ) : null}
                   {item.possibly_truncated ? (
                     <span className="mt-0.5 block text-xs font-medium text-amber-800">
                       Possibly truncated: text length equals an extraction cap.
@@ -261,6 +423,7 @@ export function ClinicalClaimsView({ me }: { me: AdminMe }) {
                   <Field label="Claim type" value={claim.claim_type} />
                   <Field label="Text length" value={claim.claim_text_length} />
                   <Field label="Status" value={claim.verification_status} />
+                  <Field label="Review queue" value={queueBucketLabel(claim.queue_bucket) || claim.queue_bucket} />
                   <Field label="Verified" value={claim.is_verified} />
                   <Field label="Medicine verification status" value={claim.medicine_verification_status} />
                   <Field label="Medicine published" value={claim.medicine_is_published} />
@@ -313,6 +476,27 @@ export function ClinicalClaimsView({ me }: { me: AdminMe }) {
                 {detail.medicine_sources.length === 0 && (
                   <p className="mt-1 text-sm text-slate-500">No source documents recorded.</p>
                 )}
+                {canVerifySource && (
+                  <div className="mt-2">
+                    <label className="block text-sm text-slate-700">
+                      Source-verification rationale (required)
+                      <textarea
+                        className="mt-1 block w-full rounded border border-slate-300 px-2 py-1"
+                        rows={2}
+                        maxLength={2000}
+                        value={sourceRationale}
+                        onChange={(e) => setSourceRationale(e.target.value)}
+                        placeholder="Assessed identity/provenance, authenticity and version, jurisdiction, licence, and suitability for clinical use..."
+                      />
+                    </label>
+                    <p className="mt-1 text-xs text-slate-500">
+                      Assess identity and ownership, official provenance, authenticity and version,
+                      jurisdiction, acquisition provenance, and licence before verifying. A permitted
+                      licence or a matching hash alone never verifies a source. Source verification is
+                      separate from claim verification and publisher approval.
+                    </p>
+                  </div>
+                )}
                 <ul className="mt-1 space-y-2">
                   {detail.medicine_sources.map((src, idx) => (
                     <li
@@ -332,6 +516,20 @@ export function ClinicalClaimsView({ me }: { me: AdminMe }) {
                       <span className="block text-xs text-slate-500">
                         registered source: {text(src.source_id)} · publisher: {text(src.publisher)}
                       </span>
+                      <span className="block text-xs text-slate-500">
+                        submitted by: {text(src.submitted_by)}
+                        {src.source_reviewer ? ` · verified by: ${text(src.source_reviewer)}` : ""}
+                        {src.verified_at ? ` · verified at: ${text(src.verified_at)}` : ""}
+                      </span>
+                      {src.verification_status === "verified" ? (
+                        <span className="mt-0.5 block text-xs font-medium text-teal-900">
+                          Source verified (does not by itself verify any claim or publish anything).
+                        </span>
+                      ) : src.verification_status === "rejected" ? (
+                        <span className="mt-0.5 block text-xs font-medium text-red-800">
+                          Source rejected; it cannot serve as verified evidence.
+                        </span>
+                      ) : null}
                       {src.version_metadata_complete === false && (
                         <span className="mt-0.5 block text-xs font-medium text-red-800">
                           Incomplete version metadata (hash/reference/version): registered-source
@@ -340,6 +538,24 @@ export function ClinicalClaimsView({ me }: { me: AdminMe }) {
                       )}
                       {text(src.id) === text(claim.source_id) && (
                         <span className="mt-0.5 block text-xs text-sky-800">This claim&rsquo;s source.</span>
+                      )}
+                      {canVerifySource && src.verification_status !== "verified" && (
+                        <span className="mt-1 block">
+                          {text(src.submitted_by) === text(me.user.email) ? (
+                            <span className="text-xs font-medium text-amber-800">
+                              You submitted this source; self-verification is blocked.
+                            </span>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={sourceBusyId === text(src.id) || !sourceRationale.trim()}
+                              onClick={() => void submitSourceVerification(text(src.id))}
+                              className="rounded bg-slate-900 px-2.5 py-1 text-xs font-medium text-white disabled:opacity-50"
+                            >
+                              {sourceBusyId === text(src.id) ? "Recording..." : "Verify this source"}
+                            </button>
+                          )}
+                        </span>
                       )}
                     </li>
                   ))}
@@ -385,34 +601,28 @@ export function ClinicalClaimsView({ me }: { me: AdminMe }) {
                 {detail.related_claims.length === 0 && (
                   <p className="mt-1 text-sm text-slate-500">No other claims on this medicine.</p>
                 )}
-                <ul className="mt-1 space-y-2">
-                  {detail.related_claims.map((rel, idx) => (
-                    <li key={text(rel.id) || idx} className="rounded bg-slate-50 px-3 py-2 text-sm text-slate-700">
-                      <span className="font-medium">
-                        {text(rel.claim_type)} · {text(rel.jurisdiction)} · {text(rel.verification_status)}
-                      </span>
-                      {rel.relation_to_selected ? (
-                        <span
-                          className={`ml-2 rounded px-1.5 py-0.5 text-xs font-medium ${
-                            RELATION_STYLES[String(rel.relation_to_selected)] ?? RELATION_STYLES.other_claim_type
-                          }`}
-                        >
-                          {String(rel.relation_to_selected)}
-                        </span>
-                      ) : rel.claim_type === claim.claim_type ? (
-                        " · same type"
-                      ) : (
-                        ""
+                {verifiedCounterparts.length > 0 && (
+                  <div className="mt-2">
+                    <h4 className="text-xs font-semibold uppercase tracking-wide text-slate-500">
+                      Existing verified claim(s) of the same type — preserved, never auto-replaced
+                    </h4>
+                    <ul className="mt-1 space-y-2">
+                      {verifiedCounterparts.map((rel, idx) =>
+                        relatedItem(rel, `verified-${text(rel.id) || idx}`),
                       )}
-                      <span className="block">{text(rel.claim_text)}</span>
-                      <span className="block text-xs text-slate-500">
-                        locator: {text(rel.evidence_locator)} · doc SHA-256: {shortHash(rel.document_sha256)}
-                        {typeof rel.claim_text_length === "number" ? ` · ${rel.claim_text_length} chars` : ""}
-                        {rel.possibly_truncated ? " · possibly truncated (cap length)" : ""}
-                      </span>
-                    </li>
-                  ))}
-                </ul>
+                    </ul>
+                  </div>
+                )}
+                {otherRelated.length > 0 && (
+                  <div className="mt-2">
+                    <h4 className="text-xs font-semibold uppercase tracking-wide text-slate-500">
+                      Other claims on this medicine
+                    </h4>
+                    <ul className="mt-1 space-y-2">
+                      {otherRelated.map((rel, idx) => relatedItem(rel, `other-${text(rel.id) || idx}`))}
+                    </ul>
+                  </div>
+                )}
               </div>
 
               <div>
@@ -431,41 +641,51 @@ export function ClinicalClaimsView({ me }: { me: AdminMe }) {
 
               {canDecide ? (
                 <div className="rounded border border-slate-200 p-3">
-                  <h3 className="text-sm font-semibold text-slate-900">Record decision</h3>
+                  <h3 className="text-sm font-semibold text-slate-900">Adjudicate this claim</h3>
+                  <p className="mt-1 text-xs text-slate-500">
+                    {hasVerifiedCounterpart
+                      ? "This candidate conflicts with an existing verified claim. Both passages and their document versions are preserved; only your explicit decision resolves the queue item — the verified claim is never auto-replaced and this candidate is never auto-rejected."
+                      : "No verified claim of this type exists yet. This needs independent clinical assessment: extraction correctness is not clinical correctness."}
+                  </p>
                   <label className="mt-2 block text-sm text-slate-700">
-                    Decision{" "}
+                    Outcome{" "}
                     <select
                       className="ml-1 rounded border border-slate-300 px-2 py-1"
-                      value={decision}
-                      onChange={(e) => setDecision(e.target.value)}
+                      value={outcome}
+                      onChange={(e) => setOutcome(e.target.value as AdjudicationOutcomeId)}
                     >
-                      {DECISIONS.map((d) => (
-                        <option key={d.id} value={d.id}>
-                          {d.label}
+                      {ADJUDICATION_OUTCOMES.filter(
+                        (o) => o.id !== "confirm_existing" || hasVerifiedCounterpart,
+                      ).map((o) => (
+                        <option key={o.id} value={o.id}>
+                          {o.label}
                         </option>
                       ))}
                     </select>
                   </label>
+                  <p className="mt-1 text-xs text-slate-500">{selectedOutcome.help}</p>
                   <label className="mt-2 block text-sm text-slate-700">
-                    Reason{reasonRequired ? " (required)" : " (optional)"}
+                    Rationale (required)
                     <textarea
                       className="mt-1 block w-full rounded border border-slate-300 px-2 py-1"
                       rows={3}
                       maxLength={2000}
                       value={reason}
                       onChange={(e) => setReason(e.target.value)}
+                      placeholder="Which evidence supports this decision, and why..."
                     />
                   </label>
                   <button
                     type="button"
-                    disabled={busy || (reasonRequired && !reason.trim())}
+                    disabled={busy || !reason.trim()}
                     onClick={() => void submitDecision()}
                     className="mt-2 rounded bg-slate-900 px-3 py-1.5 text-sm font-medium text-white disabled:opacity-50"
                   >
-                    {busy ? "Recording..." : "Record decision"}
+                    {busy ? "Recording..." : "Record adjudication"}
                   </button>
                   <p className="mt-2 text-xs text-slate-500">
-                    Recorded under your signed-in account. Verification never publishes.
+                    Recorded under your signed-in account with previous/new state in the audit log.
+                    Verification never publishes.
                   </p>
                 </div>
               ) : (

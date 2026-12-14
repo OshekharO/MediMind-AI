@@ -700,6 +700,9 @@ export interface ClinicalClaimRow {
   // Phase 4.24: exact-cap truncation warning flags from the backend.
   claim_text_length?: number;
   possibly_truncated?: boolean;
+  // Phase 4.26 review queue: conflicting_with_verified | new_claim_type.
+  queue_bucket?: string;
+  has_verified_same_type?: boolean;
   medicine_generic_name?: string | null;
   medicine_country_code?: string | null;
 }
@@ -716,7 +719,7 @@ export interface ClinicalClaimDetail {
 }
 
 export function fetchClinicalClaims(params: {
-  status?: string; jurisdiction?: string; search?: string; limit?: number; offset?: number;
+  status?: string; jurisdiction?: string; search?: string; queue?: string; limit?: number; offset?: number;
 }): Promise<{ total: number; limit: number; offset: number; items: ClinicalClaimRow[] }> {
   const query = new URLSearchParams();
   for (const [key, value] of Object.entries(params)) {
@@ -736,4 +739,15 @@ export function submitClinicalDecision(
   payload: { decision: string; reason?: string },
 ): Promise<Record<string, unknown>> {
   return jpost(`/api/admin/clinical/claims/${encodeURIComponent(claimId)}/decision`, payload);
+}
+
+// Phase 4.26: hosted medicine-source verification. Separate from claim
+// decisions and publisher approval; requires `sources.licence.review` +
+// CSRF on the backend, and a mandatory rationale. Verifying a source
+// verifies no claim and publishes nothing.
+export function verifyClinicalSource(
+  sourceRowId: string,
+  rationale: string,
+): Promise<Record<string, unknown>> {
+  return jpost(`/api/admin/clinical/sources/${encodeURIComponent(sourceRowId)}/verify`, { rationale });
 }

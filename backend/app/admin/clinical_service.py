@@ -116,6 +116,50 @@ def _version_metadata_complete(source_row: dict) -> bool | None:
     )
 
 
+# Phase 4.26 review queue buckets. A pending candidate belongs to exactly
+# one bucket: it either faces an already-verified claim of the same type on
+# the same medicine ("conflicting_with_verified" — the reviewer adjudicates
+# between preserved passages; nothing is auto-replaced or auto-rejected), or
+# its claim type has no verified counterpart yet ("new_claim_type" — needs
+# independent clinical assessment; extraction correctness is not clinical
+# correctness).
+QUEUE_BUCKETS = ("conflicting_with_verified", "new_claim_type")
+
+
+def _queue_bucket(has_verified_same_type: bool) -> str:
+    return "conflicting_with_verified" if has_verified_same_type else "new_claim_type"
+
+
+def _source_verification_blockers(source_row: dict, actor_email: str) -> list[str]:
+    """Fail-closed blockers for hosted source verification (Phase 4.26).
+
+    Pure row-level checks, separate from state checks (already verified /
+    rejected are conflicts handled by the caller):
+    - a restricted-licence source can never serve as verified evidence;
+    - a registered source with incomplete version metadata (hash /
+      reference / data version) cannot be tied to an exact document, so
+      suitability cannot be assessed — fail closed;
+    - the reviewer who submitted the source cannot verify it
+      (separation of duties / no self-approval).
+
+    Licence permission alone never verifies a source: these checks say
+    nothing about authenticity, which remains the reviewer's assessed
+    rationale recorded with the decision.
+    """
+    blockers: list[str] = []
+    if source_row.get("licence_status") == "restricted":
+        blockers.append("source licence is restricted; it cannot be verified as evidence")
+    if _version_metadata_complete(source_row) is False:
+        blockers.append(
+            "registered source has incomplete document version metadata "
+            "(hash/reference/version); suitability cannot be assessed"
+        )
+    submitted_by = source_row.get("submitted_by")
+    if submitted_by and actor_email and str(submitted_by) == actor_email:
+        blockers.append("the reviewer who submitted this source cannot verify it (self-approval blocked)")
+    return blockers
+
+
 class ClinicalReviewService:
     def __init__(self, database_url: str) -> None:
         self._url = database_url
@@ -132,6 +176,13 @@ class ClinicalReviewService:
         " c.superseded_by_claim_id, c.evidence_locator, c.document_sha256,"
         " c.parser_name, c.parser_version, c.extraction_run_id,"
         " c.evidence_classification, c.created_at, c.updated_at,"
+        # Phase 4.26: review-queue classification input — an already-verified
+        # claim of the same type on the same medicine (pending candidates
+        # facing one are the conflicting bucket; the rest are new claim types).
+        " exists (select 1 from public.medicine_claims v"
+        " where v.medicine_id = c.medicine_id and v.claim_type = c.claim_type"
+        " and v.id <> c.id and v.verification_status = 'verified' and v.is_verified)"
+        " as has_verified_same_type,"
         " m.generic_name as medicine_generic_name, m.country_code as medicine_country_code,"
         " m.verification_status as medicine_verification_status,"
         " m.is_published as medicine_is_published,"
@@ -161,6 +212,7 @@ class ClinicalReviewService:
     def list_claims(
         self, *, status: str | None = None, jurisdiction: str | None = None,
         medicine_id: str | None = None, search: str | None = None,
+        queue: str | None = None,
         limit: int = 50, offset: int = 0,
     ) -> dict:
         limit = max(1, min(int(limit or 50), 200))
@@ -170,6 +222,15 @@ class ClinicalReviewService:
         if status:
             clauses.append("c.verification_status = %s")
             params.append(status)
+        if queue:
+            # Phase 4.26 review queue separation (see _queue_bucket). The
+            # EXISTS/NOT EXISTS mirrors the annotated has_verified_same_type.
+            exists_sql = (
+                "exists (select 1 from public.medicine_claims v"
+                " where v.medicine_id = c.medicine_id and v.claim_type = c.claim_type"
+                " and v.id <> c.id and v.verification_status = 'verified' and v.is_verified)"
+            )
+            clauses.append(exists_sql if queue == "conflicting_with_verified" else f"not {exists_sql}")
         if jurisdiction:
             clauses.append("c.jurisdiction = %s")
             params.append(jurisdiction.strip().upper())
@@ -201,6 +262,7 @@ class ClinicalReviewService:
                 text = item.get("claim_text") or ""
                 item["claim_text_preview"] = text[:240]
                 item.update(_truncation_flags(text))
+                item["queue_bucket"] = _queue_bucket(bool(item.get("has_verified_same_type")))
                 item.pop("claim_text", None)
         return {"total": total, "limit": limit, "offset": offset, "items": items}
 
@@ -212,6 +274,7 @@ class ClinicalReviewService:
                 raise ClinicalNotFound(claim_id)
             claim = _clean_row(dict(claim))
             claim.update(_truncation_flags(claim.get("claim_text")))
+            claim["queue_bucket"] = _queue_bucket(bool(claim.get("has_verified_same_type")))
             medicine_id = claim["medicine_id"]
 
             cur.execute(
@@ -237,7 +300,8 @@ class ClinicalReviewService:
                 " jurisdiction, licence_status, source_id, artifact_id,"
                 " parser_name, parser_version, extraction_run_id, ingestion_run_id,"
                 " source_row_hash, licence_decision_id, provenance_schema_version,"
-                " provenance_status, verification_status, is_verified"
+                " provenance_status, verification_status, is_verified,"
+                " submitted_by, reviewer as source_reviewer, verified_at"
                 " from public.medicine_sources where medicine_id = %s"
                 " order by created_at, id",
                 (medicine_id,),
@@ -410,5 +474,101 @@ class ClinicalReviewService:
             "is_verified": bool(updated["is_verified"]),
             "reviewer": updated["reviewer"],
             "reviewed_at": updated["reviewed_at"],
+            "review_notes": updated["review_notes"],
+        }
+
+    # -- source verification (Phase 4.26) ------------------------------------
+    #
+    # Hosted medicine-source verification, deliberately separate from claim
+    # verification and from publisher approval: verifying a source attests
+    # the reviewer's assessed suitability of that document (identity,
+    # provenance, authenticity/version, jurisdiction, licence) for clinical
+    # use. It verifies no claim and publishes nothing. A permitted licence
+    # or a matching document hash alone never verifies a source — a
+    # meaningful rationale is mandatory and every decision is dual-audited
+    # with previous/new state.
+
+    def verify_source(
+        self, actor: Actor, source_row_id: str, *, rationale: str | None,
+        correlation_id: str | None,
+    ) -> dict:
+        rationale_clean = (rationale or "").strip()
+        if not rationale_clean:
+            raise ClinicalValidationFailed("source verification requires a rationale")
+        if len(rationale_clean) > 2000:
+            raise ClinicalValidationFailed("rationale is too long")
+
+        with self._connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                "select id, medicine_id, source_id, licence_status, source_hash,"
+                " reference_identifier, data_version, verification_status, is_verified,"
+                " submitted_by from public.medicine_sources where id = %s for update",
+                (source_row_id,),
+            )
+            source = cur.fetchone()
+            if source is None:
+                raise ClinicalNotFound(source_row_id)
+            current = source.get("verification_status") or "pending_review"
+            if current == "verified" or source.get("is_verified"):
+                raise ClinicalConflict(
+                    "source is already verified; verification is not re-recorded"
+                )
+            if current == "rejected":
+                raise ClinicalConflict(
+                    "rejected sources cannot be verified in this workflow"
+                )
+            blockers = _source_verification_blockers(source, actor.email)
+            if blockers:
+                raise ClinicalValidationFailed("; ".join(blockers))
+
+            cur.execute(
+                "update public.medicine_sources"
+                " set is_verified = true, verification_status = 'verified',"
+                " verified_at = now(), reviewer = %s, review_notes = %s, updated_at = now()"
+                " where id = %s"
+                " returning id, verification_status, is_verified, reviewer,"
+                " verified_at, review_notes",
+                (actor.email, f"Verified: {rationale_clean}", source_row_id),
+            )
+            updated = _clean_row(dict(cur.fetchone()))
+
+            cur.execute(
+                "insert into public.medicine_audit_log"
+                " (medicine_id, action, actor, details)"
+                " values (%s, %s, %s, %s)",
+                (
+                    source["medicine_id"],
+                    "source_verified",
+                    actor.email,
+                    Json({
+                        "source_row_id": source_row_id,
+                        "registered_source_id": source.get("source_id"),
+                        "decision": "verify",
+                        "reason": rationale_clean,
+                        "previous_status": current,
+                        "reviewer": actor.email,
+                    }),
+                ),
+            )
+            cur.execute(
+                "insert into public.admin_audit_logs"
+                " (actor_id, event_type, outcome, target_type, target_id, reason, correlation_id)"
+                " values (%s, 'clinical_source_verification', 'success', 'medicine_source', %s, %s, %s)",
+                (
+                    actor.user_id, source_row_id,
+                    f"decision=verify;{rationale_clean}"[:1000],
+                    correlation_id,
+                ),
+            )
+            conn.commit()
+        return {
+            "source_row_id": source_row_id,
+            "registered_source_id": source.get("source_id"),
+            "decision": "verify",
+            "previous_status": current,
+            "status": updated["verification_status"],
+            "is_verified": bool(updated["is_verified"]),
+            "reviewer": updated["reviewer"],
+            "verified_at": updated["verified_at"],
             "review_notes": updated["review_notes"],
         }

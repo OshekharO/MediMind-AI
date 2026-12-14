@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 
 from app.admin.clinical_service import (
     CLAIM_STATUSES,
+    QUEUE_BUCKETS,
     ClinicalConflict,
     ClinicalNotFound,
     ClinicalReviewService,
@@ -51,6 +52,7 @@ def _not_found() -> HTTPException:
 @clinical_router.get("/claims")
 def list_claims(status: str | None = None, jurisdiction: str | None = None,
                 medicine_id: str | None = None, search: str | None = None,
+                queue: str | None = None,
                 limit: int = 50, offset: int = 0,
                 actor: Actor = Depends(require_permission("records.view")),
                 service: ClinicalReviewService = Depends(get_clinical_service)) -> dict:
@@ -59,11 +61,16 @@ def list_claims(status: str | None = None, jurisdiction: str | None = None,
             status_code=422,
             detail=f"status must be one of {', '.join(CLAIM_STATUSES)}.",
         )
+    if queue is not None and queue not in QUEUE_BUCKETS:
+        raise HTTPException(
+            status_code=422,
+            detail=f"queue must be one of {', '.join(QUEUE_BUCKETS)}.",
+        )
     if search is not None and len(search) > 200:
         raise HTTPException(status_code=422, detail="Search term too long.")
     return service.list_claims(
         status=status, jurisdiction=jurisdiction, medicine_id=medicine_id,
-        search=search, limit=limit, offset=offset,
+        search=search, queue=queue, limit=limit, offset=offset,
     )
 
 
@@ -96,6 +103,35 @@ def submit_clinical_decision(claim_id: str, payload: ClinicalDecisionRequest,
         )
     except ClinicalNotFound:
         raise _not_found()
+    except ClinicalValidationFailed as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    except ClinicalConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+
+
+# Phase 4.26: hosted medicine-source verification. Separate from claim
+# decisions (`sources.licence.review`, held by Data Reviewer / Super Admin)
+# and from publisher approval. The request schema physically carries no
+# reviewer/actor fields; identity is session-derived, and a rationale is
+# mandatory (enforced again in the service).
+
+class SourceVerificationRequest(BaseModel):
+    rationale: str = Field(max_length=2000)
+
+
+@clinical_router.post("/sources/{source_row_id}/verify")
+def verify_source(source_row_id: str, payload: SourceVerificationRequest,
+                  request: Request,
+                  actor: Actor = Depends(require_permission("sources.licence.review")),
+                  _: Actor = Depends(csrf_protect),
+                  service: ClinicalReviewService = Depends(get_clinical_service)) -> dict:
+    try:
+        return service.verify_source(
+            actor, source_row_id, rationale=payload.rationale,
+            correlation_id=_correlation_id(request),
+        )
+    except ClinicalNotFound:
+        raise HTTPException(status_code=404, detail="Source not found.")
     except ClinicalValidationFailed as exc:
         raise HTTPException(status_code=422, detail=str(exc))
     except ClinicalConflict as exc:
