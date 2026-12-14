@@ -649,7 +649,8 @@ class ReviewService:
     # -- identity candidates (Phase 4.32) ---------------------------------------
 
     _CANDIDATE_MEDICINE_COLS = (
-        "id, generic_name, normalized_name, strength_text, dosage_form,"
+        "id, generic_name, normalized_name, strength_text, strength_normalized,"
+        " dosage_form, dosage_form_normalized,"
         " route_of_admin, country_code, regulatory_status, verification_status"
     )
     _CANDIDATE_SOURCE_COLS = (
@@ -789,12 +790,55 @@ class ReviewService:
                     linked = self._linked_items_for(srcs, items_by_ref, latest)
                 else:
                     linked = []
+                # Phase 4.33 §2: ingredient comparison + audit history.
+                cur.execute(
+                    "select i.name, mi.strength_text from public.medicine_ingredients mi"
+                    " join public.ingredients i on i.id = mi.ingredient_id"
+                    " where mi.medicine_id = %s order by i.name",
+                    (medicine_uuid,),
+                )
+                ingredient_rows = cur.fetchall()
+                cur.execute(
+                    "select action, actor, created_at from public.medicine_audit_log"
+                    " where medicine_id = %s order by created_at desc limit 20",
+                    (medicine_uuid,),
+                )
+                medicine_audit = cur.fetchall()
+                cur.execute(
+                    "select event_type, outcome, created_at, reason from public.admin_audit_logs"
+                    " where target_type = 'medicine' and target_id = %s"
+                    " order by created_at desc limit 20",
+                    (str(medicine_uuid),),
+                )
+                admin_audit = cur.fetchall()
         result = classify_medicine(med, srcs, linked)
+        ingredients = [{
+            "name": r["name"], "strength_text": r["strength_text"],
+            "name_in_generic": all(
+                t in (med.get("generic_name") or "").casefold()
+                for t in (r["name"] or "").casefold().split()),
+        } for r in ingredient_rows]
         return {
             **result,
+            "proposed_normalized_identity": {
+                "generic_name": med.get("normalized_name"),
+                "strength_text": med.get("strength_normalized"),
+                "dosage_form": med.get("dosage_form_normalized"),
+            },
+            "ingredients": ingredients,
+            "audit_history": {
+                "medicine_audit_log": [
+                    {"action": r["action"], "actor": r["actor"],
+                     "created_at": _iso(r["created_at"])} for r in medicine_audit],
+                "admin_audit_logs": [
+                    {"event_type": r["event_type"], "outcome": r["outcome"],
+                     "created_at": _iso(r["created_at"]),
+                     "reason": (r["reason"] or "")[:300]} for r in admin_audit],
+            },
             "medicine": {k: med.get(k) for k in (
                 "id", "generic_name", "normalized_name", "strength_text",
-                "dosage_form", "route_of_admin", "country_code",
+                "strength_normalized", "dosage_form", "dosage_form_normalized",
+                "route_of_admin", "country_code",
                 "regulatory_status", "verification_status")},
             "sources": [{
                 "source_id": s.get("source_id"), "title": s.get("title"),

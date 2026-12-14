@@ -377,6 +377,14 @@ export interface IdentityCandidateDetail {
   dosage_form: string | null;
   classification: string;
   ready_for_batch: boolean;
+  evidence_basis?: string;
+  evidence_basis_note?: string;
+  proposed_normalized_identity?: Record<string, unknown>;
+  ingredients?: Array<{ name: string; strength_text: string | null; name_in_generic: boolean }>;
+  audit_history?: {
+    medicine_audit_log: Array<Record<string, unknown>>;
+    admin_audit_logs: Array<Record<string, unknown>>;
+  };
   reasons: string[];
   comparison: Record<string, unknown>;
   evidence: Record<string, unknown>;

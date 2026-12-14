@@ -98,6 +98,15 @@ def test_candidates_list_classifies_and_filters(candidates_client, clinical_serv
     d = detail.json()
     assert d["ready_for_batch"] is True
     assert d["algorithm"] == "identity_match 1.0.0"
+    # Phase 4.33 §2 presentation: source correspondence label (not
+    # independent corroboration), proposed normalized identity,
+    # ingredients, and audit history are all exposed.
+    assert d["evidence_basis"] == "source_correspondence"
+    assert "not independent corroboration" in d["evidence_basis_note"]
+    assert "generic_name" in d["proposed_normalized_identity"]
+    assert isinstance(d["ingredients"], list)
+    assert isinstance(d["audit_history"]["medicine_audit_log"], list)
+    assert isinstance(d["audit_history"]["admin_audit_logs"], list)
     assert d["sources"][0]["original_text"].startswith("Syntheticready")
     assert "strength" in d["comparison"]
 

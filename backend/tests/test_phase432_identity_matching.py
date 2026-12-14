@@ -64,6 +64,9 @@ def test_exact_corroboration_verbatim():
     assert res["ready_for_batch"] is True
     assert res["algorithm"] == ALGORITHM_VERSION
     assert res["evidence"]["reference_identifier"].startswith("PIB annexure")
+    # Phase 4.33 §2: own-row matching is source correspondence.
+    assert res["evidence_basis"] == "source_correspondence"
+    assert "not independent corroboration" in res["evidence_basis_note"]
 
 
 def test_normalization_equivalent_hyphen_plural_case():

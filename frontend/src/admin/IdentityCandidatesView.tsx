@@ -3,6 +3,7 @@ import {
   fetchIdentityCandidateDetail,
   fetchIdentityCandidates,
   fetchReviewItem,
+  formatDateTime,
   hasPermission,
   submitReviewDecision,
   verifyIdentityBatch,
@@ -31,6 +32,17 @@ const CLASSIFICATIONS = [
   "already_verified",
 ];
 
+function classificationLabel(classification: string): string {
+  // Phase 4.33 §2: correspondence with the record's own PIB source row is
+  // labelled as such — it is not independent corroboration.
+  const labels: Record<string, string> = {
+    exact_corroboration: "exact source correspondence",
+    normalization_equivalent: "normalized source correspondence",
+    unit_equivalent: "unit-equivalent source correspondence",
+  };
+  return labels[classification] ?? classification.replaceAll("_", " ");
+}
+
 function classificationBadge(classification: string) {
   const ready =
     classification === "exact_corroboration" ||
@@ -41,7 +53,7 @@ function classificationBadge(classification: string) {
     : classification === "already_verified"
       ? "bg-slate-200 px-2 py-0.5 text-xs font-medium text-slate-700"
       : "bg-amber-100 px-2 py-0.5 text-xs font-medium text-amber-900";
-  return <span className={`rounded-full ${cls}`}>{classification.replaceAll("_", " ")}</span>;
+  return <span className={`rounded-full ${cls}`}>{classificationLabel(classification)}</span>;
 }
 
 function textVal(value: unknown): string {
@@ -336,6 +348,10 @@ export function IdentityCandidatesView({ me }: { me: AdminMe }) {
                 {textVal(detail.generic_name)}{" "}
                 {classificationBadge(detail.classification)}
               </h2>
+              <p className="mt-1 text-xs text-slate-500">
+                {detail.evidence_basis_note ??
+                  "Matched against the record's own authorized PIB source row; this is source correspondence, not independent corroboration."}
+              </p>
               <div className="mt-3 overflow-x-auto">
                 <table className="w-full text-left text-sm">
                   <thead>
@@ -362,6 +378,14 @@ export function IdentityCandidatesView({ me }: { me: AdminMe }) {
                       <td className="py-1.5">{textVal(source0?.original_text)}</td>
                     </tr>
                     <tr>
+                      <td className="py-1.5 pr-3 text-slate-500">Proposed normalized identity</td>
+                      <td className="py-1.5 pr-3" colSpan={2}>
+                        {textVal(detail.proposed_normalized_identity?.generic_name)} ·{" "}
+                        {textVal(detail.proposed_normalized_identity?.strength_text)} ·{" "}
+                        {textVal(detail.proposed_normalized_identity?.dosage_form)}
+                      </td>
+                    </tr>
+                    <tr>
                       <td className="py-1.5 pr-3 text-slate-500">Provenance</td>
                       <td className="py-1.5 pr-3">
                         {textVal(detail.evidence.reference_identifier)} · algorithm{" "}
@@ -385,6 +409,39 @@ export function IdentityCandidatesView({ me }: { me: AdminMe }) {
               <pre className="mt-3 overflow-x-auto rounded-lg bg-slate-50 p-3 text-xs text-slate-600">
                 {JSON.stringify(detail.comparison, null, 1)}
               </pre>
+              <h3 className="mt-4 text-sm font-semibold text-slate-900">Ingredients</h3>
+              {detail.ingredients && detail.ingredients.length > 0 ? (
+                <ul className="mt-1 list-disc pl-5 text-sm text-slate-700">
+                  {detail.ingredients.map((ing, i) => (
+                    <li key={i}>
+                      {ing.name} · {textVal(ing.strength_text)} · in generic name:{" "}
+                      {ing.name_in_generic ? "yes" : "no"}
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <p className="mt-1 text-sm text-slate-500">No structured ingredient rows linked.</p>
+              )}
+              <h3 className="mt-4 text-sm font-semibold text-slate-900">Audit history</h3>
+              <ul className="mt-1 space-y-0.5 text-xs text-slate-600">
+                {(detail.audit_history?.medicine_audit_log ?? []).map((row, i) => (
+                  <li key={`m-${i}`}>
+                    medicine_audit_log · {textVal(row.action)} · {textVal(row.actor)} ·{" "}
+                    {formatDateTime(row.created_at)}
+                  </li>
+                ))}
+                {(detail.audit_history?.admin_audit_logs ?? []).map((row, i) => (
+                  <li key={`a-${i}`}>
+                    admin_audit_logs · {textVal(row.event_type)} ({textVal(row.outcome)}) ·{" "}
+                    {formatDateTime(row.created_at)}
+                    {row.reason ? ` · ${String(row.reason).slice(0, 160)}` : ""}
+                  </li>
+                ))}
+                {!detail.audit_history?.medicine_audit_log?.length &&
+                  !detail.audit_history?.admin_audit_logs?.length && (
+                    <li>No audit rows recorded for this medicine.</li>
+                  )}
+              </ul>
               {detail.linked_items.length > 0 && (
                 <>
                   <h3 className="mt-4 text-sm font-semibold text-slate-900">Linked review items</h3>

@@ -372,6 +372,14 @@ def _result(classification, ready, medicine, reasons, comparison, evidence) -> d
         "verification_status": medicine.get("verification_status"),
         "classification": classification,
         "ready_for_batch": bool(ready and classification in READY_CLASSES),
+        # Phase 4.33 §2: matching is against the record's OWN authorized
+        # PIB source row. That is source correspondence (extraction
+        # fidelity), not independent corroboration by a second source.
+        "evidence_basis": "source_correspondence",
+        "evidence_basis_note": (
+            "Matched against the record's own authorized PIB source row; "
+            "this is source correspondence, not independent corroboration."
+        ),
         "reasons": reasons,
         "comparison": comparison,
         "evidence": evidence,
