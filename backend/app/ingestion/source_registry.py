@@ -351,6 +351,25 @@ SOURCES: dict[str, SourceDefinition] = {
             ),
             jurisdiction="US",
         ),
+    SourceDefinition(
+        source_id="openfda_drugsfda",
+        display_name="openFDA Drugs@FDA (US)",
+        publisher="US Food and Drug Administration",
+        source_type="regulator",
+        usage=USAGE_PERMISSION_REQUIRED,
+        licence_basis=(
+            "openFDA is a public US government API (FDA). Data is in the "
+            "public domain (US government work). No clinical-claims permission "
+            "is implied by identity/terminology use; clinical content requires "
+            "separate review."
+        ),
+        formats=("json",),
+        homepage="https://open.fda.gov/apis/drug/drugsfda/",
+        notes="US regulatory application database: sponsor, brand, active "
+              "ingredients, strength, dosage form, route, marketing status. "
+              "Identity/terminology source only; not a medicine catalogue.",
+        jurisdiction="US",
+    ),
     )
 }
 
