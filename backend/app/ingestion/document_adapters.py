@@ -70,6 +70,7 @@ _HEADER_PREFIXES = (
     "page ", "government of india", "press information bureau", "annexure",
     "list of", "ministry", "national pharmaceutical pricing authority",
     "drug code", "generic name", "s.no", "sr. no", "sl. no",
+    "section of", "(1) (2)", "medicines dosage form",
 )
 
 
@@ -589,14 +590,117 @@ class PibAnnexureAdapter(_LineAdapter):
 _PRICE_TAIL_RE = re.compile(r"\s*(?:₹|Rs\.?|INR)\s*\d+(?:\.\d{1,2})?\s*$", re.IGNORECASE)
 _BARE_PRICE_TAIL_RE = re.compile(r"\s+\d+\.\d{2}\s*$")
 
+# NPPA compendium table columns (merged by PDF text extraction):
+#   Section | Medicines | Dosage form and strength | Unit/Pack | Ceiling Price | S.O. No. | Date
+# A complete data line looks like:
+#   1.1.1 Halothane Inhalation 1 ml 6.5 1499(E) 30.03.2022
+# The tail (price + SO + date) must be stripped before identity parsing;
+# otherwise the bare price number triggers the ambiguous-strength guard.
+_NPPA_DATE_TAIL_RE = re.compile(r"\s+\d{2}\.\d{2}\.\d{4}\s*$")
+_NPPA_SO_TAIL_RE = re.compile(r"\s+\d+\([A-Z]\)\s*$")
+_NPPA_PRICE_TAIL_RE = re.compile(r"\s+\d+(?:\.\d+)?\s*$")
+_NPPA_SECTION_PREFIX_RE = re.compile(r"^\d+(?:\.\d+)*\s+")
+_NPPA_UNIT_TAIL_RE = re.compile(r"\s+(?:\d+\s*(?:ml|g|mg|mcg|IU|units?|tablets?|capsules?|each\s*pack))\s*$", re.IGNORECASE)
+
+
+def _strip_nppa_tail(line: str) -> str:
+    """Strip NPPA table tail columns (date, SO no., price, unit) from a line.
+
+    Returns the identity portion: ``Medicine DosageForm Strength``.
+    The unit/pack column is only stripped when it duplicates a strength
+    already present or when a distinct strength token precedes it;
+    otherwise it is kept (it may BE the strength, e.g. ``1 ml``).
+    """
+    prev = None
+    cur = line
+    # Strip date, then SO number, then price — in that order.
+    cur = _NPPA_DATE_TAIL_RE.sub("", cur)
+    cur = _NPPA_SO_TAIL_RE.sub("", cur)
+    cur = _NPPA_PRICE_TAIL_RE.sub("", cur)
+    # Strip a trailing unit/pack ONLY if a strength-like token remains.
+    m = _NPPA_UNIT_TAIL_RE.search(cur)
+    if m:
+        head = cur[: m.start()]
+        if _STRENGTH_RE.search(head):
+            cur = head
+    # Strip leading section number (e.g. "1.1.1 ").
+    cur = _NPPA_SECTION_PREFIX_RE.sub("", cur)
+    # Normalize strength ranges ("2-5%") so both bounds match the
+    # strength regex; the dash would otherwise leave a bare number.
+    cur = re.sub(r"(\d+(?:\.\d+)?)\s*-\s*(\d+(?:\.\d+)?)(\s*(?:%|mg|mcg|gm|g|ml|iu))", r"\1\3 - \2\3", cur, flags=re.IGNORECASE)
+    return cur.strip()
+
+
+def _is_nppa_continuation(line: str) -> bool:
+    """True if a line is a wrapped continuation of the previous row.
+
+    A continuation line does not start with a section number and does
+    not end with the full NPPA tail (date). Data rows always carry the
+    date; fragments do not.
+    """
+    if _NPPA_SECTION_PREFIX_RE.match(line):
+        return False
+    if _NPPA_DATE_TAIL_RE.search(line.strip()):
+        return False
+    return True
+
 
 class NppaListAdapter(_LineAdapter):
     source_id = "nppa_prices"
 
+    def _rows(self, ctx):
+        suffix = ctx.path.suffix.lower()
+        if suffix in (".csv", ".xlsx", ".json"):
+            # Structured input: no line joining needed.
+            return super()._rows(ctx)
+        raw_rows = super()._rows(ctx)
+        # Skip NPPA header fragments that survive generic cleaning:
+        # column-header lines have no section number and no date, and
+        # consist solely of header vocabulary.
+        _header_vocab = {"nlem", "medicines", "dosage", "form", "strength",
+                         "unit/pack", "size", "ceiling", "price", "s.o.", "no.",
+                         "date", "of", "notification", "rs.", "section", "s.o"}
+        filtered = []
+        for row in raw_rows:
+            line = row.get("_line", "")
+            tokens = set(re.findall(r"[a-z.]+", line.lower()))
+            if tokens and tokens <= _header_vocab and not _NPPA_SECTION_PREFIX_RE.match(line):
+                continue
+            if line.strip() in ("(Rs.)", "S.O. No.", "Date of notification"):
+                continue
+            filtered.append(row)
+        # Join wrapped lines using row-completion state: accumulate
+        # fragments until the accumulated row carries the trailing date
+        # (complete row), then start a new row. This prevents a complete
+        # row from absorbing the next medicine's name fragment.
+        joined: list[dict] = []
+        current: str | None = None
+        for row in filtered:
+            line = row.get("_line", "")
+            if current is None:
+                current = line
+            elif _NPPA_DATE_TAIL_RE.search(current):
+                # Previous row is complete; this line starts a new row.
+                joined.append({"_line": current})
+                current = line
+            elif _NPPA_SECTION_PREFIX_RE.match(line):
+                # A new section-numbered row begins; flush any pending
+                # fragment accumulation (e.g. cover/disclaimer text or a
+                # name-only row without price) as its own row.
+                joined.append({"_line": current})
+                current = line
+            else:
+                current = (current + " " + line).strip()
+        if current is not None:
+            joined.append({"_line": current})
+        return joined
+
     def _record(self, row, ctx):
         if "_line" in row:
             # Prices are stripped and discarded; only identity text is kept.
-            line = _BARE_PRICE_TAIL_RE.sub("", _PRICE_TAIL_RE.sub("", row["_line"])).strip()
+            line = _strip_nppa_tail(row["_line"])
+            if not line:
+                return "missing formulation name (empty after NPPA tail strip)"
             parsed = parse_generic_string(line)
             if "error" in parsed:
                 return parsed["error"]

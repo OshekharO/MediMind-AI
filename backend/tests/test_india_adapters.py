@@ -288,3 +288,69 @@ def test_assemble_pib_table_pages():
     )
     assert per_rows[0]["_table_generic"] == "Examplecin Injection IP 6 mg per 2ml 2 ml"
     assert rows[2]["drug_code"] == "3"
+
+
+# -- Phase 4.44 NPPA parser recovery regression tests ----------------------
+
+def test_nppa_strips_full_table_tail(tmp_path):
+    """Full NPPA line: section + medicine + form + strength + unit + price + SO + date."""
+    path = _write(tmp_path, "nppa.txt",
+                  "1.1.1 Halothane Inhalation 1 ml 6.5 1499(E) 30.03.2022\n")
+    result = build_adapter("nppa_prices").build(path, operator="Tester")
+    assert len(result.records) == 1
+    assert result.records[0]["generic_name"].startswith("Halothane")
+    assert result.records[0]["strength"] == "1 ml"
+
+
+def test_nppa_bare_price_not_treated_as_strength(tmp_path):
+    """Ceiling price (bare decimal) must not trigger ambiguous-strength quarantine."""
+    path = _write(tmp_path, "nppa.txt",
+                  "1.1.3 Ketamine Injection 10 mg/ml 1 ml 11.76 1499(E) 30.03.2022\n")
+    result = build_adapter("nppa_prices").build(path, operator="Tester")
+    assert len(result.records) == 1
+    assert result.records[0]["generic_name"].startswith("Ketamine")
+
+
+def test_nppa_strength_range(tmp_path):
+    """Range strength '2-5%' must not leave a bare number behind."""
+    path = _write(tmp_path, "nppa.txt",
+                  "2.2 Lignocaine Topical forms 2-5% 1 gm 1.20 1499(E) 30.03.2022\n")
+    result = build_adapter("nppa_prices").build(path, operator="Tester")
+    assert len(result.records) == 1
+    assert "Lignocaine" in result.records[0]["generic_name"]
+
+
+def test_nppa_wrapped_name_joined(tmp_path):
+    """Medicine name wrapped across lines is reassembled before parsing."""
+    text = (
+        "1.1.8 Thiopentone Powder for\n"
+        "Injection 0.5 g Each Pack 45.23 1499(E) 30.03.2022\n"
+    )
+    path = _write(tmp_path, "nppa.txt", text)
+    result = build_adapter("nppa_prices").build(path, operator="Tester")
+    assert len(result.records) == 1
+    assert result.records[0]["generic_name"].startswith("Thiopentone")
+
+
+def test_nppa_missing_name_quarantined(tmp_path):
+    """Row with dosage form + strength but no medicine name must quarantine."""
+    path = _write(tmp_path, "nppa.txt",
+                  "Tablet 100 mg 1 Tablet 0.19 1499(E) 30.03.2022\n")
+    result = build_adapter("nppa_prices").build(path, operator="Tester")
+    assert len(result.records) == 0
+    assert len(result.errors) == 1
+    assert "too short" in result.errors[0]["error"]
+
+
+def test_nppa_header_fragments_skipped(tmp_path):
+    """Column-header lines must not join with the first data row."""
+    text = (
+        "Section of NLEM\n"
+        "Medicines Dosage form and strength Unit/Pack size Ceiling Price\n"
+        "(Rs.) S.O. No. Date of notification\n"
+        "1.1.1 Halothane Inhalation 1 ml 6.5 1499(E) 30.03.2022\n"
+    )
+    path = _write(tmp_path, "nppa.txt", text)
+    result = build_adapter("nppa_prices").build(path, operator="Tester")
+    assert len(result.records) == 1
+    assert result.records[0]["generic_name"].startswith("Halothane")
