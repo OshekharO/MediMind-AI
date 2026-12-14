@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ComponentType, type FormEvent } from "react";
-import { API_CONFIG_ERROR, apiConfigured, fetchHealth, fetchPublicMedicines, sendChatMessage } from "./api";
+import { API_CONFIG_ERROR, apiConfigured, fetchHealth, fetchPublicMedicine, fetchPublicMedicines, sendChatMessage } from "./api";
 import MedicineDirectory from "./MedicineDirectory";
 import type { ChatMessage } from "./types";
 
@@ -275,6 +275,27 @@ export default function App() {
     const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     endOfMessagesRef.current?.scrollIntoView({ behavior: reduced ? "auto" : "smooth" });
   }, [messages, loading]);
+
+  async function handleFollowUp(medicineId: string, claimType: string) {
+    if (loading) return;
+    setLoading(true);
+    try {
+      const detail = await fetchPublicMedicine(medicineId);
+      const claims = detail.claims.filter((c) => c.claim_type === claimType);
+      let reply: string;
+      if (claims.length === 0) {
+        reply = `${detail.generic_name}: no published ${claimType.replace("_", " ")} information is available yet. MediMind only shows clinical information that has been independently verified and published.`;
+      } else {
+        reply = `${detail.generic_name} — ${claimType.replace("_", " ")}:\n\n` +
+          claims.map((c) => `• ${c.claim_text}${c.source_reference ? ` (source: ${c.source_reference})` : ""}`).join("\n");
+      }
+      setMessages((prev) => [...prev, { id: newId(), role: "assistant", content: reply, time: nowTime() }]);
+    } catch {
+      setMessages((prev) => [...prev, { id: newId(), role: "assistant", content: "That medicine record could not be opened. Please try again.", time: nowTime() }]);
+    } finally {
+      setLoading(false);
+    }
+  }
 
   async function requestReply(text: string, appendUserMessage: boolean) {
     if (appendUserMessage) {
@@ -672,6 +693,38 @@ export default function App() {
                                   {med.ingredients.map((i) => i.name).join(", ")}
                                 </p>
                               ) : null}
+                              <div className="mt-2 flex flex-wrap gap-1.5">
+                                {[
+                                  { type: "indication", label: "Indications" },
+                                  { type: "side_effect", label: "Side effects" },
+                                  { type: "warning", label: "Warnings" },
+                                  { type: "interaction", label: "Interactions" },
+                                  { type: "contraindication", label: "Contraindications" },
+                                  { type: "storage", label: "Storage" },
+                                ].map((a) => (
+                                  <button
+                                    key={a.type}
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      void handleFollowUp(med.id, a.type);
+                                    }}
+                                    className="min-h-9 rounded-full border border-brand-200 bg-white px-3 py-1 text-xs font-semibold text-brand-800 transition hover:bg-brand-50 dark:border-brand-800 dark:bg-brand-950/40 dark:text-brand-200"
+                                  >
+                                    {a.label}
+                                  </button>
+                                ))}
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setView("directory");
+                                  }}
+                                  className="min-h-9 rounded-full border border-slate-200 bg-white px-3 py-1 text-xs font-semibold text-slate-700 transition hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                                >
+                                  Open details
+                                </button>
+                              </div>
                             </button>
                           ))}
                           <p className="text-xs text-slate-500 dark:text-slate-400">

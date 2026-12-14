@@ -129,7 +129,10 @@ export default function MedicineDirectory() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(() => {
+    if (typeof window === "undefined") return null;
+    return new URLSearchParams(window.location.search).get("medicine");
+  });
   const [detail, setDetail] = useState<PublicMedicineDetail | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
@@ -172,12 +175,26 @@ export default function MedicineDirectory() {
     void loadList("", "", 0);
   }, [loadList]);
 
+  useEffect(() => {
+    if (selectedId && !detail && !detailLoading && !detailError) {
+      void selectMedicine(selectedId);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedId]);
+
   const selectMedicine = useCallback(async (medicineId: string) => {
     const requestId = ++detailRequestRef.current;
     setSelectedId(medicineId);
     setDetail(null);
     setDetailError(null);
     setDetailLoading(true);
+    // Deep link: keep the selected medicine in the URL so the detail view
+    // survives refresh, direct links, and browser back/forward navigation.
+    if (typeof window !== "undefined" && window.history?.pushState) {
+      const url = new URL(window.location.href);
+      url.searchParams.set("medicine", medicineId);
+      window.history.pushState({ medicine: medicineId }, "", url.toString());
+    }
     try {
       const record = await fetchPublicMedicine(medicineId);
       if (detailRequestRef.current !== requestId) return;
@@ -225,6 +242,11 @@ export default function MedicineDirectory() {
     setDetail(null);
     setDetailError(null);
     setDetailLoading(false);
+    if (typeof window !== "undefined" && window.history?.pushState) {
+      const url = new URL(window.location.href);
+      url.searchParams.delete("medicine");
+      window.history.pushState({}, "", url.toString());
+    }
   }
 
   const hasFilter = appliedQuery.trim() !== "" || appliedJurisdiction !== "";
