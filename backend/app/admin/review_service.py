@@ -606,21 +606,158 @@ class ReviewService:
     # -- QA & apply preview (read-only) --------------------------------------------
 
     def _load_records(self):
-        if not PIB_PDF.exists():
+        if PIB_PDF.exists():
+            from app.ingestion.document_adapters import build_adapter
+            return build_adapter("pib_pmbjp").build(
+                str(PIB_PDF), operator="Phase48 Review API", source_url=PIB_URL,
+                effective_at="2025-12-31",
+            ).records
+        # Hosted deploys do not ship the gitignored var/ preserved files.
+        # Fall back to the same PIB records reconstructed read-only from
+        # hosted rows (medicines + their pib_pmbjp sources/ingredients);
+        # None keeps the honest unavailable response when no such rows exist.
+        return self._load_records_from_db()
+
+    @staticmethod
+    def _db_date(value):
+        return value.isoformat() if hasattr(value, "isoformat") else value
+
+    def _load_records_from_db(self):
+        try:
+            with self._connect() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "select m.id, m.generic_name, m.manufacturer, m.strength_text,"
+                        " m.dosage_form, m.route_of_admin, m.country_code,"
+                        " m.regulatory_status, m.requires_prescription,"
+                        " ms.title, ms.url, ms.source_type, ms.publisher,"
+                        " ms.reference_identifier, ms.data_version, ms.accessed_at,"
+                        " ms.effective_at, ms.jurisdiction, ms.source_hash,"
+                        " ms.licence_status, ms.submitted_by"
+                        " from public.medicines m"
+                        " join public.medicine_sources ms"
+                        "   on ms.medicine_id = m.id and ms.source_id = 'pib_pmbjp'"
+                        " order by m.id, ms.created_at, ms.id"
+                    )
+                    rows = cur.fetchall()
+                    if not rows:
+                        return None
+                    medicine_ids = sorted({str(r["id"]) for r in rows})
+                    ingredients_by_medicine: dict[str, list] = {}
+                    cur.execute(
+                        "select mi.medicine_id, i.name, mi.strength_text"
+                        " from public.medicine_ingredients mi"
+                        " join public.ingredients i on i.id = mi.ingredient_id"
+                        " where mi.medicine_id = any(%s) order by i.name",
+                        (medicine_ids,),
+                    )
+                    for r in cur.fetchall():
+                        ingredients_by_medicine.setdefault(str(r["medicine_id"]), []).append(
+                            {"name": r["name"], "strength": r["strength_text"]}
+                        )
+                    brands_by_medicine: dict[str, list] = {}
+                    cur.execute(
+                        "select medicine_id, brand_name from public.medicine_brands"
+                        " where medicine_id = any(%s) order by brand_name",
+                        (medicine_ids,),
+                    )
+                    for r in cur.fetchall():
+                        brands_by_medicine.setdefault(str(r["medicine_id"]), []).append(r["brand_name"])
+        except psycopg.Error:
             return None
-        from app.ingestion.document_adapters import build_adapter
-        return build_adapter("pib_pmbjp").build(
-            str(PIB_PDF), operator="Phase48 Review API", source_url=PIB_URL,
-            effective_at="2025-12-31",
-        ).records
+
+        records_by_medicine: dict[str, dict] = {}
+        for r in rows:
+            medicine_id = str(r["id"])
+            record = records_by_medicine.get(medicine_id)
+            if record is None:
+                record = {
+                    "generic_name": r["generic_name"],
+                    "manufacturer": r["manufacturer"],
+                    "strength": r["strength_text"],
+                    "dosage_form": r["dosage_form"],
+                    "route": r["route_of_admin"],
+                    "country_code": r["country_code"],
+                    "regulatory_status": r["regulatory_status"],
+                    "requires_prescription": r["requires_prescription"],
+                    "ingredients": ingredients_by_medicine.get(medicine_id, []),
+                    "brands": brands_by_medicine.get(medicine_id, []),
+                    "claims": [],
+                    "sources": [],
+                }
+                records_by_medicine[medicine_id] = record
+            source = {
+                "title": r["title"],
+                "url": r["url"],
+                "source_type": r["source_type"],
+                "publisher": r["publisher"],
+                "reference_identifier": r["reference_identifier"],
+                "data_version": r["data_version"],
+                "accessed_at": self._db_date(r["accessed_at"]),
+                "effective_at": self._db_date(r["effective_at"]),
+                "jurisdiction": r["jurisdiction"],
+                "source_hash": r["source_hash"],
+                "submitted_by": r["submitted_by"],
+            }
+            if r["licence_status"] is not None:
+                source["licence_status"] = r["licence_status"]
+            record["sources"].append(source)
+        return list(records_by_medicine.values())
+
+    def _queue_from_db(self):
+        """Rebuild the QA queue input from hosted proposal items (fallback).
+
+        Groups proposal payloads by reference identifier into the
+        Phase 4.5 queue shape `automated_evidence_qa` consumes. Returns
+        None when the database holds no proposal items.
+        """
+        try:
+            with self._connect() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "select payload from public.admin_review_items"
+                        " where item_type = 'proposal' order by item_id"
+                    )
+                    payloads = [r["payload"] for r in cur.fetchall()]
+        except psycopg.Error:
+            return None
+        grouped: dict[str, list] = {}
+        order: list[str] = []
+        for payload in payloads:
+            if not isinstance(payload, dict):
+                continue
+            proposal = payload.get("proposal")
+            if not isinstance(proposal, dict):
+                continue
+            reference = proposal.get("reference_identifier") or payload.get("reference_identifier")
+            if not reference:
+                continue
+            if reference not in grouped:
+                grouped[reference] = []
+                order.append(reference)
+            grouped[reference].append(proposal)
+        if not grouped:
+            return None
+        return {
+            "results": [
+                {"reference_identifier": ref, "proposals": grouped[ref]} for ref in order
+            ]
+        }
 
     def qa(self) -> dict:
-        if not self._queue_path.exists():
-            return {"available": False, "reason": "Phase 4.5 queue file not present on this server"}
         records = self._load_records()
         if records is None:
-            return {"available": False, "reason": "preserved PIB annexure not present on this server"}
-        queue = json.loads(self._queue_path.read_text(encoding="utf-8"))
+            return {"available": False,
+                    "reason": "preserved PIB annexure not present on this server and no PIB-sourced medicines found in the database"}
+        if self._queue_path.exists():
+            queue = json.loads(self._queue_path.read_text(encoding="utf-8"))
+            queue_source = "phase45_queue_file"
+        else:
+            queue = self._queue_from_db()
+            if queue is None:
+                return {"available": False,
+                        "reason": "Phase 4.5 queue file not present on this server and no proposal items found in the database"}
+            queue_source = "database_proposals"
         by_ref = {}
         for record in records:
             ref = ((record.get("sources") or [{}])[0] or {}).get("reference_identifier")
@@ -632,12 +769,16 @@ class ReviewService:
                 expected[source_id] = hashlib.sha256(path.read_bytes()).hexdigest()
         report = automated_evidence_qa(queue, by_ref, expected)
         return {"available": True, "records_loaded": len(records), "automated_qa": report,
-                "automated_qa_not_human_approval": True}
+                "automated_qa_not_human_approval": True,
+                "queue_source": queue_source,
+                "records_source": "preserved_pdf" if PIB_PDF.exists() else "database",
+                "expected_sha_source": "preserved_files" if expected else "unavailable_on_server"}
 
     def apply_preview(self) -> dict:
         records = self._load_records()
         if records is None:
-            return {"available": False, "reason": "preserved PIB annexure not present on this server"}
+            return {"available": False,
+                    "reason": "preserved PIB annexure not present on this server and no PIB-sourced medicines found in the database"}
         with self._connect() as conn:
             with conn.cursor() as cur:
                 cur.execute("select payload from public.admin_review_items order by item_id")
@@ -648,6 +789,7 @@ class ReviewService:
         return {
             "available": True,
             "records_loaded": len(records),
+            "records_source": "preserved_pdf" if PIB_PDF.exists() else "database",
             "report": report,
             "would_change": report.get("applied", []),
             "records_unchanged": len(records) - len(applied_refs),
