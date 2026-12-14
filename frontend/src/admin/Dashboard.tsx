@@ -9,6 +9,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import ArtifactsView from "./ArtifactsView";
 import AuditLogsView from "./AuditLogsView";
 import { ClinicalClaimsView } from "./ClinicalClaimsView";
+import { PublicationView } from "./PublicationView";
 import UsersView from "./UsersView";
 import {
   fetchArtifactBlob,
@@ -39,7 +40,7 @@ import {
 } from "./api";
 
 type ViewId =
-  | "overview" | "users" | "sources" | "artifacts" | "clinical" | "proposals" | "conflicts"
+  | "overview" | "users" | "sources" | "artifacts" | "clinical" | "publication" | "proposals" | "conflicts"
   | "duplicates" | "nonmedicine" | "unresolved" | "history" | "qa" | "audit";
 
 const NAV: Array<{ id: ViewId; label: string; permissions: string[] }> = [
@@ -48,6 +49,7 @@ const NAV: Array<{ id: ViewId; label: string; permissions: string[] }> = [
   { id: "sources", label: "Sources", permissions: ["records.view"] },
   { id: "artifacts", label: "Evidence & Storage", permissions: ["records.view"] },
   { id: "clinical", label: "Clinical Review", permissions: ["records.view"] },
+  { id: "publication", label: "Publication", permissions: ["review.publish"] },
   { id: "proposals", label: "Identity Proposals", permissions: ["records.view"] },
   { id: "conflicts", label: "Conflict Review", permissions: ["records.view"] },
   { id: "duplicates", label: "Duplicate Review", permissions: ["records.view"] },
@@ -180,6 +182,7 @@ export default function Dashboard({ me, onLogout, onRefreshSession, initialView 
           {effectiveView === "users" && <UsersView me={me} />}
           {effectiveView === "artifacts" && <ArtifactsView me={me} />}
           {effectiveView === "clinical" && <ClinicalClaimsView me={me} />}
+          {effectiveView === "publication" && <PublicationView me={me} />}
           {effectiveView === "audit" && <AuditLogsView />}
           {TYPE_BY_VIEW[effectiveView] && !selectedId && (
             <ReviewListView
@@ -246,7 +249,8 @@ function OverviewView({ onOpen }: { onOpen: (v: ViewId) => void }) {
       <h1 className="text-xl font-bold text-slate-900">Review overview</h1>
       <p className="mt-1 text-sm text-slate-600">
         Live counts from the hosted review queue. Decisions are recorded against
-        the signed-in administrator; nothing is published from this dashboard.
+        the signed-in administrator; publication happens only from the Publication
+        area after every server-side gate passes.
       </p>
       <div className="mt-5 grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
         <StatCard label="Total review items" value={summary.total_items} />

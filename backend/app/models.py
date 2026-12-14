@@ -43,7 +43,10 @@ REGULATORY_STATUSES = ("approved", "unknown", "withdrawn", "restricted")
 # Regulatory jurisdictions a source/claim may originate from. A claim's
 # jurisdiction is where its source was published, never inferred from the
 # reader's country: US label text must not be presented as Indian approval.
-JURISDICTIONS = ("IN", "US", "GB", "EU")
+# Phase 4.28 adds GLOBAL (mirrors staging_gate.KNOWN_JURISDICTIONS) for
+# global-guidance records such as WHO listings; GLOBAL is never national
+# approval for any specific country and jurisdiction matching stays exact.
+JURISDICTIONS = ("IN", "US", "GB", "EU", "GLOBAL")
 
 VERIFICATION_STATUSES = ("pending_review", "verified", "rejected")
 

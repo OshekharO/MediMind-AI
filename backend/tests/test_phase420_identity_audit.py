@@ -196,11 +196,37 @@ def test_foreign_source_jurisdiction_preserved_not_rewritten_to_in():
     assert client.tables["medicine_sources"][0]["jurisdiction"] == "US"
 
 
-def test_global_jurisdiction_is_not_storable_as_medicine_source():
+def test_global_jurisdiction_storable_but_never_matches_indian_staging():
+    # Phase 4.28 (migration 23): GLOBAL is a known jurisdiction and is
+    # storable at validation. The safety property now lives at the staging
+    # layer: GLOBAL evidence still cannot satisfy an IN staging request
+    # (jurisdiction_mismatch), so global guidance is never staged as
+    # Indian identity evidence.
     record = _identity_record()
     record["sources"] = [dict(record["sources"][0], jurisdiction="GLOBAL")]
     _staged, errors = validate_record(record)
-    assert any("jurisdiction" in e for e in errors)
+    assert not any("jurisdiction" in e for e in errors), errors
+
+    from app.ingestion.staging_gate import (
+        StagingContext,
+        StagingRequest,
+        evaluate_identity_staging,
+    )
+
+    request = StagingRequest(
+        source_id="who_eml_2025", artifact_id="artifact-1",
+        artifact_format="pdf", operator_action="operator:test",
+    )
+    context = StagingContext(
+        source_registered=True, source_usage="permission_required",
+        source_jurisdiction="GLOBAL", artifact_linked_source_id="who_eml_2025",
+        artifact_status="verified", artifact_lifecycle="active",
+        identity_only_licence="permitted", parser_supported=True,
+        provenance_complete=True, blocking_issues=[],
+    )
+    result = evaluate_identity_staging(request, context)
+    assert result.eligible is False
+    assert "jurisdiction_mismatch" in result.blockers
 
 
 # -- regulatory-status separation / no clinical claims ---------------------------

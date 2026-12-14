@@ -1,0 +1,123 @@
+"""Phase 4.28 hosted publication governance API (`/api/admin/publication`).
+
+Thin HTTP layer over `PublicationService`. Guarantees mirror the clinical
+API: session + named permission on every endpoint (`records.view` to read
+eligibility, `review.publish` to publish), CSRF+Origin on publication,
+publisher identity derived from the session only, and dual append-only
+audit via the service transaction. The publish schema physically carries
+no gate/eligibility fields and no reviewer identity: gate state is
+re-derived server-side from stored rows, so client-supplied overrides
+have no effect. Jurisdiction, when asserted by the caller, must match the
+medicine record's own jurisdiction.
+"""
+
+from functools import lru_cache
+
+from fastapi import APIRouter, Depends, HTTPException, Request
+from pydantic import BaseModel, Field
+
+from app.admin.publication_service import (
+    PublicationConflict,
+    PublicationNotFound,
+    PublicationService,
+    PublicationValidationFailed,
+)
+from app.admin.router import (
+    NOT_CONFIGURED,
+    Actor,
+    _correlation_id,
+    csrf_protect,
+    require_permission,
+)
+from app.config import get_settings
+
+publication_router = APIRouter(prefix="/api/admin/publication", tags=["admin-publication"])
+
+_MEDICINE_STATUSES = ("pending_review", "verified", "rejected")
+
+
+@lru_cache(maxsize=4)
+def _publication_service_for(database_url: str) -> PublicationService:
+    return PublicationService(database_url)
+
+
+def get_publication_service() -> PublicationService:
+    settings = get_settings()
+    if not settings.database_url:
+        raise HTTPException(status_code=503, detail=NOT_CONFIGURED)
+    return _publication_service_for(settings.database_url)
+
+
+def _not_found() -> HTTPException:
+    return HTTPException(status_code=404, detail="Medicine not found.")
+
+
+@publication_router.get("/medicines")
+def list_medicines(jurisdiction: str | None = None,
+                   verification_status: str | None = None,
+                   published: str | None = None,
+                   search: str | None = None,
+                   limit: int = 50, offset: int = 0,
+                   actor: Actor = Depends(require_permission("records.view")),
+                   service: PublicationService = Depends(get_publication_service)) -> dict:
+    if verification_status is not None and verification_status not in _MEDICINE_STATUSES:
+        raise HTTPException(
+            status_code=422,
+            detail=f"verification_status must be one of {', '.join(_MEDICINE_STATUSES)}.",
+        )
+    published_flag: bool | None = None
+    if published is not None:
+        lowered = published.strip().lower()
+        if lowered in ("true", "1"):
+            published_flag = True
+        elif lowered in ("false", "0"):
+            published_flag = False
+        else:
+            raise HTTPException(status_code=422, detail="published must be true or false.")
+    if search is not None and len(search) > 200:
+        raise HTTPException(status_code=422, detail="Search term too long.")
+    return service.list_medicines(
+        actor_permissions=actor.permissions,
+        jurisdiction=jurisdiction,
+        verification_status=verification_status,
+        published=published_flag,
+        search=search,
+        limit=limit, offset=offset,
+    )
+
+
+@publication_router.get("/medicines/{medicine_id}/eligibility")
+def get_eligibility(medicine_id: str,
+                    actor: Actor = Depends(require_permission("records.view")),
+                    service: PublicationService = Depends(get_publication_service)) -> dict:
+    try:
+        return service.get_eligibility(medicine_id, actor_permissions=actor.permissions)
+    except PublicationNotFound:
+        raise _not_found()
+
+
+class PublicationRequest(BaseModel):
+    # Deliberately no gate/eligibility/actor fields: gate state is
+    # re-derived server-side and the publisher is the session actor.
+    rationale: str = Field(max_length=2000)
+    jurisdiction: str | None = Field(default=None, max_length=10)
+
+
+@publication_router.post("/medicines/{medicine_id}/publish")
+def publish_medicine(medicine_id: str, payload: PublicationRequest,
+                     request: Request,
+                     actor: Actor = Depends(require_permission("review.publish")),
+                     _: Actor = Depends(csrf_protect),
+                     service: PublicationService = Depends(get_publication_service)) -> dict:
+    try:
+        return service.publish(
+            actor, medicine_id, rationale=payload.rationale,
+            jurisdiction=payload.jurisdiction,
+            correlation_id=_correlation_id(request),
+        )
+    except PublicationNotFound:
+        raise _not_found()
+    except PublicationValidationFailed as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    except PublicationConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc))

@@ -52,6 +52,11 @@ EXPECTED = [
     "20261212300000_phase421_provenance_hardening.sql",
     # Phase 4.23 DailyMed registration + historical assignment.
     "20261212310000_phase423_dailymed_registration.sql",
+    # Phase 4.28 GLOBAL jurisdiction widening (char(2) -> text + known-set
+    # checks on medicines/brands country and source/claim jurisdiction):
+    # prepared locally, NOT applied to production by Phase 4.28 (operator
+    # applies deliberately before deploying GLOBAL-writing code).
+    "20261212320000_phase428_global_jurisdiction.sql",
 ]
 
 DESTRUCTIVE_MARKERS = ("drop table", "drop column", "truncate", "delete from")

@@ -128,11 +128,15 @@ def validate_record(raw) -> tuple[StagedMedicine | None, list[str]]:
         generic_name = ""
 
     country_code = raw.get("country_code", "IN")
-    if not (isinstance(country_code, str) and len(country_code.strip()) == 2 and country_code.strip().isalpha()):
-        errors.append("country_code must be a two-letter code")
-        country_code = "IN"
-    else:
+    # Phase 4.28: the medicine jurisdiction must be a known jurisdiction
+    # (models.JURISDICTIONS, incl. GLOBAL per migration 23). Unknown codes
+    # fail closed here rather than at the database check constraint;
+    # jurisdiction is never silently rewritten to force a match elsewhere.
+    if isinstance(country_code, str) and country_code.strip().upper() in JURISDICTIONS:
         country_code = country_code.strip().upper()
+    else:
+        errors.append(f"country_code must be one of {', '.join(JURISDICTIONS)}")
+        country_code = "IN"
 
     regulatory_status = raw.get("regulatory_status", "unknown")
     if regulatory_status not in REGULATORY_STATUSES:

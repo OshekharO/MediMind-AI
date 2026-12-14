@@ -771,3 +771,76 @@ export function verifyClinicalSource(
 ): Promise<Record<string, unknown>> {
   return jpost(`/api/admin/clinical/sources/${encodeURIComponent(sourceRowId)}/verify`, { rationale });
 }
+
+// --- Phase 4.28 hosted publication governance -----------------------------------
+// Reads require `records.view`; publishing requires `review.publish` + CSRF
+// on the backend. The publish payload carries NO gate state and NO publisher
+// identity -- eligibility is re-derived server-side from stored rows, and
+// the publisher is the session actor. This client only renders server gates.
+
+export interface PublicationGate {
+  id: string;
+  status: "passed" | "blocked" | "not_applicable";
+  explanation: string;
+  outstanding: string[];
+  references: string[];
+}
+
+export interface PublicationMedicineRow {
+  [key: string]: unknown;
+  id: string;
+  generic_name: string;
+  country_code: string | null;
+  jurisdiction: string | null;
+  regulatory_status: string | null;
+  verification_status: string | null;
+  is_published: boolean;
+  eligible: boolean;
+  already_published: boolean;
+  blocked_gate_ids: string[];
+}
+
+export interface PublicationClaimPreview {
+  id: string;
+  claim_type: string | null;
+  jurisdiction: string | null;
+  verification_status: string | null;
+  is_verified: boolean;
+  claim_text_preview: string;
+}
+
+export interface PublicationEligibility {
+  medicine: Record<string, unknown> & { id: string };
+  jurisdiction: string | null;
+  eligible: boolean;
+  already_published: boolean;
+  blocked_gate_ids: string[];
+  outstanding_items: string[];
+  gates: PublicationGate[];
+  sources: Array<Record<string, unknown>>;
+  claims: PublicationClaimPreview[];
+  claims_summary: Record<string, Record<string, number>>;
+  licence_by_source: Record<string, Record<string, unknown>>;
+}
+
+export function fetchPublicationMedicines(params: {
+  jurisdiction?: string; verification_status?: string; published?: string;
+  search?: string; limit?: number; offset?: number;
+}): Promise<{ total: number; limit: number; offset: number; items: PublicationMedicineRow[] }> {
+  const query = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== undefined && value !== "") query.set(key, String(value));
+  }
+  return jget(`/api/admin/publication/medicines?${query.toString()}`);
+}
+
+export function fetchPublicationEligibility(medicineId: string): Promise<PublicationEligibility> {
+  return jget(`/api/admin/publication/medicines/${encodeURIComponent(medicineId)}/eligibility`);
+}
+
+export function publishMedicine(
+  medicineId: string,
+  payload: { rationale: string; jurisdiction?: string },
+): Promise<Record<string, unknown>> {
+  return jpost(`/api/admin/publication/medicines/${encodeURIComponent(medicineId)}/publish`, payload);
+}
