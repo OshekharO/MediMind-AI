@@ -209,6 +209,36 @@ def verify_medicine_identity(medicine_id: str, payload: IdentityVerificationRequ
         raise HTTPException(status_code=422, detail=str(exc))
 
 
+class CompleteFieldsRequest(BaseModel):
+    # Deliberately no field/value inputs: completion values are derived
+    # server-side from the record's own pinned source row, and only for
+    # fields that are currently missing.
+    rationale: str = Field(min_length=3, max_length=2000)
+
+
+@review_router.post("/medicines/{medicine_id}/complete-fields")
+def complete_medicine_fields(medicine_id: str, payload: CompleteFieldsRequest,
+                             request: Request,
+                             actor: Actor = Depends(require_permission("review.identity.decide")),
+                             _: Actor = Depends(csrf_protect),
+                             service: ReviewService = Depends(get_review_service)) -> dict:
+    """Phase 4.35: deterministic completion of missing identity fields.
+
+    Extraction repair only: fills empty strength/dosage-form from the
+    record's own source row with dual audit. Never verifies identity,
+    never publishes, and never overwrites a present field.
+    """
+    try:
+        return service.complete_missing_fields(
+            actor, medicine_id, payload.rationale,
+            correlation_id=_correlation_id(request),
+        )
+    except ReviewNotFound:
+        raise HTTPException(status_code=404, detail="Medicine not found.")
+    except ReviewValidationFailed as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+
 IDENTITY_JURISDICTIONS = {"IN", "US", "GB", "EU", "GLOBAL"}
 
 

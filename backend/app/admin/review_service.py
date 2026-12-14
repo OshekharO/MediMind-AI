@@ -38,6 +38,8 @@ from app.admin.identity_matching import (
 )
 from app.admin.identity_matching import (
     classify_medicine,
+    complete_fields_from_source,
+    normalize_key,
 )
 from app.admin.service import Actor, pooled_connection
 from app.ingestion.review_queue import (
@@ -557,9 +559,19 @@ class ReviewService:
 
     # -- medicine identity verification (Phase 4.30) ---------------------------
 
+    @staticmethod
+    def _identity_actor_type(actor: Actor) -> str:
+        """Phase 4.35: 'automation' only for session-derived Automation*
+        worker roles; every other actor is recorded as 'human'. Machine
+        decisions are never recorded as independent human reviews."""
+        if any(str(role).startswith("Automation") for role in (actor.roles or ())):
+            return "automation"
+        return "human"
+
     def verify_medicine_identity(self, actor: Actor, medicine_id: str, rationale: str,
                                  evidence_reference: str | None = None,
-                                 correlation_id: str | None = None) -> dict:
+                                 correlation_id: str | None = None,
+                                 automation: dict | None = None) -> dict:
         """Record an explicit human identity-verification decision.
 
         Sets medicines.verification_status pending_review -> verified with
@@ -583,6 +595,12 @@ class ReviewService:
             medicine_uuid = uuid.UUID(str(medicine_id))
         except (ValueError, TypeError):
             raise ReviewNotFound(medicine_id) from None
+        # Phase 4.35: actor type is derived from the session roles only.
+        # The automation block is honored solely for automation actors and
+        # is built server-side by the batch path; it can never be supplied
+        # or forged by a client.
+        actor_type = self._identity_actor_type(actor)
+        automation_block = automation if (actor_type == "automation" and automation) else None
         with self._connect() as conn:
             with conn.cursor() as cur:
                 cur.execute(
@@ -615,12 +633,30 @@ class ReviewService:
                     f"evidence_reference={evidence_ref}; rationale={clean[:400]}"
                     if evidence_ref else f"rationale={clean[:400]}"
                 )
+                if automation_block:
+                    audit_reason += (
+                        f";actor_type=automation;worker={actor.email}"
+                        f";classification={automation_block.get('classification')}"
+                        f";algorithm={IDENTITY_ALGORITHM_VERSION}"
+                    )
+                    audit_reason = audit_reason[:1000]
                 cur.execute(
                     "insert into public.admin_audit_logs"
                     " (actor_id, event_type, outcome, target_type, target_id, reason, correlation_id)"
                     " values (%s, 'medicine_identity_verified', 'success', 'medicine', %s, %s, %s)",
                     (actor.user_id, str(medicine_uuid), audit_reason, correlation_id),
                 )
+                audit_details = {
+                    "reviewer": actor.email,
+                    "actor_type": actor_type,
+                    "evidence_reference": evidence_ref,
+                    "rationale": clean[:500],
+                    "via": "hosted_identity_verification",
+                    "previous_status": status,
+                    "correlation_id": correlation_id,
+                }
+                if automation_block:
+                    audit_details["automation"] = automation_block
                 cur.execute(
                     "insert into public.medicine_audit_log"
                     " (medicine_id, action, actor, details)"
@@ -628,13 +664,7 @@ class ReviewService:
                     (
                         medicine_uuid,
                         actor.email,
-                        Json({
-                            "reviewer": actor.email,
-                            "evidence_reference": evidence_ref,
-                            "rationale": clean[:500],
-                            "via": "hosted_identity_verification",
-                            "previous_status": status,
-                        }),
+                        Json(audit_details),
                     ),
                 )
             conn.commit()
@@ -642,6 +672,7 @@ class ReviewService:
             "medicine_id": str(medicine_uuid),
             "verification_status": "verified",
             "verified_by": actor.email,
+            "actor_type": actor_type,
             "jurisdiction": row["country_code"],
             "evidence_reference": evidence_ref,
         }
@@ -799,7 +830,7 @@ class ReviewService:
                 )
                 ingredient_rows = cur.fetchall()
                 cur.execute(
-                    "select action, actor, created_at from public.medicine_audit_log"
+                    "select action, actor, created_at, details from public.medicine_audit_log"
                     " where medicine_id = %s order by created_at desc limit 20",
                     (medicine_uuid,),
                 )
@@ -829,6 +860,8 @@ class ReviewService:
             "audit_history": {
                 "medicine_audit_log": [
                     {"action": r["action"], "actor": r["actor"],
+                     "actor_type": (r["details"] or {}).get("actor_type")
+                     if isinstance(r.get("details"), dict) else None,
                      "created_at": _iso(r["created_at"])} for r in medicine_audit],
                 "admin_audit_logs": [
                     {"event_type": r["event_type"], "outcome": r["outcome"],
@@ -910,10 +943,35 @@ class ReviewService:
             evidence_ref = (
                 f"{reference} | {IDENTITY_ALGORITHM_VERSION} | {detail['classification']}"
             )[:100]
+            # Phase 4.35: server-built automation attribution block. It is
+            # recorded only when the session actor holds an Automation*
+            # worker role; human batch actors keep the prior audit shape
+            # plus actor_type=human.
+            automation = {
+                "worker_id": actor.email,
+                "algorithm": IDENTITY_ALGORITHM_VERSION,
+                "classification": detail["classification"],
+                "evidence_basis": detail.get("evidence_basis"),
+                "evidence": detail.get("evidence") or {},
+                "original_values": {
+                    "generic_name": detail.get("generic_name"),
+                    "strength_text": detail.get("strength_text"),
+                    "dosage_form": detail.get("dosage_form"),
+                },
+                "normalized_values": detail.get("proposed_normalized_identity") or {},
+                "unit_conversion": {
+                    "matched_via_unit_conversion": bool(
+                        ((detail.get("comparison") or {}).get("strength") or {}).get(
+                            "via_unit_conversion")),
+                    "note": "exact rational conversions only (g/mg/mcg, ml/l); "
+                            "denominators preserved",
+                },
+                "jurisdiction": detail.get("jurisdiction"),
+            }
             try:
-                self.verify_medicine_identity(
+                verified_result = self.verify_medicine_identity(
                     actor, str(medicine_uuid), clean, evidence_ref,
-                    correlation_id=correlation_id)
+                    correlation_id=correlation_id, automation=automation)
             except IdentityVerificationConflict as exc:
                 skipped.append({"medicine_id": str(medicine_uuid),
                                 "classification": detail["classification"],
@@ -921,10 +979,110 @@ class ReviewService:
                 continue
             verified.append({"medicine_id": str(medicine_uuid),
                              "classification": detail["classification"],
+                             "actor_type": verified_result.get("actor_type"),
                              "evidence_reference": evidence_ref})
         return {
             "verified_count": len(verified), "skipped_count": len(skipped),
             "verified": verified, "skipped": skipped,
+            "algorithm": IDENTITY_ALGORITHM_VERSION,
+        }
+
+    def complete_missing_fields(self, actor: Actor, medicine_id: str, rationale: str,
+                                correlation_id: str | None = None) -> dict:
+        """Phase 4.35: deterministically complete MISSING identity fields.
+
+        Fills only empty ``strength_text`` / ``dosage_form`` from the
+        record's own single pinned source row (see
+        ``complete_fields_from_source``) and audits before/after values
+        with the source hashes in one transaction with dual audit.
+        Completion is extraction repair, not verification:
+        ``verification_status`` is never changed here, present fields are
+        never overwritten, and the completed record must still pass the
+        identity classifier before any verification decision.
+        """
+        clean = (rationale or "").strip()
+        if len(clean) < 3:
+            raise ReviewValidationFailed("a rationale is required to complete missing fields")
+        if len(clean) > 2000:
+            raise ReviewValidationFailed("rationale is too long (max 2000 characters)")
+        try:
+            medicine_uuid = uuid.UUID(str(medicine_id))
+        except (ValueError, TypeError):
+            raise ReviewNotFound(medicine_id) from None
+        actor_type = self._identity_actor_type(actor)
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "select id, generic_name, strength_text, dosage_form,"
+                    " verification_status, country_code"
+                    " from public.medicines where id = %s for update",
+                    (medicine_uuid,),
+                )
+                med = cur.fetchone()
+                if med is None:
+                    raise ReviewNotFound(medicine_id)
+                cur.execute(
+                    f"select {self._CANDIDATE_SOURCE_COLS} from public.medicine_sources"
+                    " where medicine_id = %s",
+                    (medicine_uuid,),
+                )
+                sources = cur.fetchall()
+                plan = complete_fields_from_source(med, sources)
+                if not plan["completable"]:
+                    raise ReviewValidationFailed(
+                        "no deterministic field completion: " + "; ".join(plan["reasons"]))
+                updates = plan["updates"]
+                before = {field: med[field] for field in updates}
+                after = dict(updates)
+                new_strength = updates.get("strength_text", med["strength_text"])
+                new_form = updates.get("dosage_form", med["dosage_form"])
+                cur.execute(
+                    "update public.medicines"
+                    " set strength_text = %s, strength_normalized = %s,"
+                    " dosage_form = %s, dosage_form_normalized = %s,"
+                    " updated_at = now() where id = %s",
+                    (new_strength, normalize_key(new_strength),
+                     new_form, normalize_key(new_form), medicine_uuid),
+                )
+                fields_done = ",".join(sorted(updates))
+                audit_reason = (
+                    f"fields_completed={fields_done};actor_type={actor_type}"
+                    f";rationale={clean[:400]}"
+                )[:1000]
+                cur.execute(
+                    "insert into public.admin_audit_logs"
+                    " (actor_id, event_type, outcome, target_type, target_id, reason, correlation_id)"
+                    " values (%s, 'medicine_fields_completed', 'success', 'medicine', %s, %s, %s)",
+                    (actor.user_id, str(medicine_uuid), audit_reason, correlation_id),
+                )
+                cur.execute(
+                    "insert into public.medicine_audit_log"
+                    " (medicine_id, action, actor, details)"
+                    " values (%s, 'fields_completed', %s, %s)",
+                    (
+                        medicine_uuid,
+                        actor.email,
+                        Json({
+                            "reviewer": actor.email,
+                            "actor_type": actor_type,
+                            "rationale": clean[:500],
+                            "via": "missing_field_completion",
+                            "algorithm": IDENTITY_ALGORITHM_VERSION,
+                            "correlation_id": correlation_id,
+                            "fields_before": before,
+                            "fields_after": after,
+                            "evidence": plan["evidence"],
+                        }),
+                    ),
+                )
+            conn.commit()
+        return {
+            "medicine_id": str(medicine_uuid),
+            "completed_fields": sorted(updates),
+            "fields_before": before,
+            "fields_after": after,
+            "verification_status": med["verification_status"],
+            "actor_type": actor_type,
             "algorithm": IDENTITY_ALGORITHM_VERSION,
         }
 

@@ -385,3 +385,97 @@ def _result(classification, ready, medicine, reasons, comparison, evidence) -> d
         "evidence": evidence,
         "algorithm": ALGORITHM_VERSION,
     }
+
+
+def distinct_dosage_forms(text) -> list[str]:
+    """Distinct canonical dosage forms recognised in ``text``.
+
+    Uses the ingestion dosage-form lexicon (``_TABLE_FORMS``) in priority
+    order and mirrors its canonicalisation, but collects every distinct
+    canonical form instead of choosing the first match, so callers can
+    refuse ambiguous rows.
+    """
+    from app.ingestion.document_adapters import _TABLE_FORMS
+
+    found: list[str] = []
+    for pattern, canonical in _TABLE_FORMS:
+        match = pattern.search(str(text or ""))
+        if not match:
+            continue
+        if canonical is None:
+            words = [w.title() for w in re.sub(r"[-]+", " ", match.group(0)).split()]
+            if words and words[-1].lower().endswith("s"):
+                words[-1] = words[-1][:-1]
+            canonical = " ".join(words)
+        if canonical and canonical not in found:
+            found.append(canonical)
+    return found
+
+
+def complete_fields_from_source(medicine: dict, sources: list[dict]) -> dict:
+    """Phase 4.35: deterministic completion of MISSING identity fields only.
+
+    Fills empty ``strength_text`` / ``dosage_form`` from the record's own
+    single linked source row: strength via the ingestion extractor
+    (``parse_listed_name``), dosage form via the ingestion lexicon when
+    exactly one distinct canonical form is present in the row. Never
+    overwrites a present field, never invents a value, and never completes
+    an identity by itself -- the completed record must still pass
+    ``classify_medicine`` before any verification decision. Returns
+    {completable, updates, reasons, evidence}.
+    """
+    from app.ingestion.document_adapters import parse_listed_name
+
+    reasons: list[str] = []
+    updates: dict = {}
+    evidence: dict = {"algorithm": ALGORITHM_VERSION}
+    if medicine.get("verification_status") != "pending_review":
+        reasons.append("only pending_review medicines can be field-completed")
+    if len(sources) != 1:
+        reasons.append(f"expected exactly one linked source row, found {len(sources)}")
+    if reasons:
+        return {"completable": False, "updates": updates, "reasons": reasons,
+                "evidence": evidence}
+    source = sources[0]
+    evidence.update({
+        "source_id": source.get("source_id"),
+        "reference_identifier": source.get("reference_identifier"),
+        "source_hash": source.get("source_hash"),
+        "source_row_hash": source.get("source_row_hash"),
+        "artifact_id": str(source["artifact_id"]) if source.get("artifact_id") else None,
+        "parser": (f"{source.get('parser_name')} {source.get('parser_version')}"
+                   if source.get("parser_name") else None),
+        "original_text": (str(source.get("original_text") or "")[:300] or None),
+        "licence_status": source.get("licence_status"),
+        "jurisdiction": source.get("jurisdiction"),
+    })
+    if source.get("jurisdiction") != medicine.get("country_code"):
+        reasons.append(
+            f"source jurisdiction {source.get('jurisdiction')!r} does not match "
+            f"medicine jurisdiction {medicine.get('country_code')!r}")
+    for field in ("source_hash", "reference_identifier", "source_row_hash", "original_text"):
+        if not _present(source.get(field)):
+            reasons.append(f"source provenance incomplete: missing {field}")
+    if source.get("licence_status") != "permitted":
+        reasons.append(f"source licence_status is {source.get('licence_status')!r}, not 'permitted'")
+    if reasons:
+        return {"completable": False, "updates": updates, "reasons": reasons,
+                "evidence": evidence}
+
+    text = str(source.get("original_text") or "")
+    if not _present(medicine.get("strength_text")):
+        parsed = parse_listed_name(text)
+        if parsed.get("strength"):
+            updates["strength_text"] = parsed["strength"]
+        else:
+            reasons.append("no deterministic strength extractable from the source row")
+    if not _present(medicine.get("dosage_form")):
+        forms = distinct_dosage_forms(text)
+        if len(forms) == 1:
+            updates["dosage_form"] = forms[0]
+        elif not forms:
+            reasons.append("no deterministic dosage form in the source row")
+        else:
+            reasons.append(f"ambiguous dosage forms in the source row: {', '.join(forms)}")
+    return {"completable": bool(updates), "updates": updates,
+            "reasons": reasons, "evidence": evidence}

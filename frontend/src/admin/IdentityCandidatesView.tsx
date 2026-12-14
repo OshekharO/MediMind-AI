@@ -426,7 +426,8 @@ export function IdentityCandidatesView({ me }: { me: AdminMe }) {
               <ul className="mt-1 space-y-0.5 text-xs text-slate-600">
                 {(detail.audit_history?.medicine_audit_log ?? []).map((row, i) => (
                   <li key={`m-${i}`}>
-                    medicine_audit_log · {textVal(row.action)} · {textVal(row.actor)} ·{" "}
+                    medicine_audit_log · {textVal(row.action)} · {textVal(row.actor)}
+                    {row.actor_type === "automation" ? " (automation)" : ""} ·{" "}
                     {formatDateTime(row.created_at)}
                   </li>
                 ))}
