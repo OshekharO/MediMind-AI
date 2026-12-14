@@ -653,6 +653,15 @@ class NppaListAdapter(_LineAdapter):
         if suffix in (".csv", ".xlsx", ".json"):
             # Structured input: no line joining needed.
             return super()._rows(ctx)
+        if suffix == ".pdf":
+            # Phase 4.45: coordinate-aware extraction (PyMuPDF) recovers
+            # page-break orphans via medicine-name carry-forward.
+            # Falls back to flattened text when unavailable.
+            from app.ingestion.nppa_layout import extract_nppa_coordinate_rows
+
+            coordinate_rows = extract_nppa_coordinate_rows(ctx.payload)
+            if coordinate_rows is not None:
+                return coordinate_rows
         raw_rows = super()._rows(ctx)
         # Skip NPPA header fragments that survive generic cleaning:
         # column-header lines have no section number and no date, and
@@ -697,6 +706,17 @@ class NppaListAdapter(_LineAdapter):
 
     def _record(self, row, ctx):
         if "_line" in row:
+            hint = row.get("_outcome_hint")
+            if hint in ("missing_identity", "no_name_fragment", "annotation"):
+                # Coordinate-layout quarantine: preserve the observation
+                # with its reason instead of guessing an identity.
+                return f"{hint}: {row['_line'][:120]!r}"
+            if hint in ("direct", "recovered"):
+                # Coordinate rows carry the identity text directly.
+                parsed = parse_generic_string(row["_line"])
+                if "error" in parsed:
+                    return parsed["error"]
+                return self._identity_record(ctx, parsed, original_text=row.get("_raw", row["_line"]))
             # Prices are stripped and discarded; only identity text is kept.
             line = _strip_nppa_tail(row["_line"])
             if not line:

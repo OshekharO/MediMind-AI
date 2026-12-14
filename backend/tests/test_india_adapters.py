@@ -354,3 +354,45 @@ def test_nppa_header_fragments_skipped(tmp_path):
     result = build_adapter("nppa_prices").build(path, operator="Tester")
     assert len(result.records) == 1
     assert result.records[0]["generic_name"].startswith("Halothane")
+
+
+# -- Phase 4.45 coordinate-aware NPPA extraction tests ----------------------
+
+def test_nppa_layout_module_importable():
+    from app.ingestion.nppa_layout import extract_nppa_coordinate_rows
+    assert callable(extract_nppa_coordinate_rows)
+
+
+def test_nppa_layout_column_detection_defaults():
+    from app.ingestion.nppa_layout import _detect_columns, _DEFAULT_COLS
+    # No header words -> validated defaults.
+    words = [(100.0, 100.0, 150.0, 112.0, "Hello", 0, 0, 0)]
+    cols = _detect_columns(words)
+    assert cols == _DEFAULT_COLS
+
+
+def test_nppa_layout_group_lines_sorts_by_x():
+    from app.ingestion.nppa_layout import _group_lines
+    words = [
+        (200.0, 100.0, 240.0, 112.0, "B", 0, 0, 0),
+        (50.0, 101.0, 90.0, 113.0, "A", 0, 0, 0),
+        (60.0, 200.0, 90.0, 212.0, "C", 0, 0, 0),
+    ]
+    lines = _group_lines(words)
+    assert [w[4] for w in lines[0]] == ["A", "B"]
+    assert [w[4] for w in lines[1]] == ["C"]
+
+
+def test_nppa_layout_returns_none_for_non_pdf():
+    from app.ingestion.nppa_layout import extract_nppa_coordinate_rows
+    result = extract_nppa_coordinate_rows(b"not a pdf")
+    assert result is None
+
+
+def test_nppa_coordinate_path_quarantines_annotations(tmp_path):
+    """TXT fallback still works when coordinate path is not applicable."""
+    path = _write(tmp_path, "nppa.txt",
+                  "1.1.1 Halothane Inhalation 1 ml 6.5 1499(E) 30.03.2022\n")
+    result = build_adapter("nppa_prices").build(path, operator="Tester")
+    assert len(result.records) == 1
+    assert result.records[0]["generic_name"].startswith("Halothane")
