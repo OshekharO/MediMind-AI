@@ -111,6 +111,26 @@ export function hasPermission(me: AdminMe | null, permission: string): boolean {
   return Boolean(me && me.permissions.includes(permission));
 }
 
+// Human-readable date/time for admin displays (Phase 4.27): backend
+// timestamps arrive as ISO-8601 UTC strings; render them in the viewer's
+// locale/timezone instead of raw `2026-12-13T12:50:11.588218+00:00`.
+// Date-only values render as dates without a time component.
+export function formatDateTime(value: unknown): string {
+  if (value === null || value === undefined || value === "") return "—";
+  const s = String(value);
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) {
+    const [y, m, d] = s.split("-").map(Number);
+    return new Intl.DateTimeFormat(undefined, { dateStyle: "medium" }).format(new Date(y, m - 1, d));
+  }
+  const date = new Date(s);
+  if (Number.isNaN(date.getTime())) return s;
+  return new Intl.DateTimeFormat(undefined, {
+    dateStyle: "medium",
+    timeStyle: "short",
+    timeZoneName: "short",
+  }).format(date);
+}
+
 // --- Phase 4.8 hosted identity-review API -------------------------------------
 // All calls are credentialed (session cookie) and permission-checked by the
 // backend. This client never decides authorization; it only renders what

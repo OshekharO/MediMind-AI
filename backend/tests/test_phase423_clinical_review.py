@@ -796,9 +796,15 @@ def test_clinical_api_verify_requires_traceability_then_immutable(
     assert refused.status_code == 422, refused.text
 
     claim_id = _api_seed_claim(with_evidence=True)
-    verified = clinician_client.post(
+    # Phase 4.27: verify now also requires a rationale at the API level.
+    no_reason = clinician_client.post(
         f"/api/admin/clinical/claims/{claim_id}/decision",
         json={"decision": "verify"}, headers=headers,
+    )
+    assert no_reason.status_code == 422, no_reason.text
+    verified = clinician_client.post(
+        f"/api/admin/clinical/claims/{claim_id}/decision",
+        json={"decision": "verify", "reason": "synthetic fidelity verified"}, headers=headers,
     )
     assert verified.status_code == 200, verified.text
     assert verified.json()["status"] == "verified"

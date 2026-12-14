@@ -16,6 +16,7 @@ import {
   fetchArtifactOverview,
   fetchArtifactVersions,
   fetchArtifacts,
+  formatDateTime,
   hasPermission,
   inspectArtifactRemoval,
   replaceArtifact,
@@ -514,8 +515,8 @@ export default function ArtifactsView({ me }: { me: AdminMe }) {
             <div><dt className="text-slate-500">Replaces</dt><dd className="font-mono text-xs break-all text-slate-900">{detail.replaces_artifact_id ?? "—"}</dd></div>
             <div><dt className="text-slate-500">Document</dt><dd className="text-slate-900">{detail.document_title || "—"}</dd></div>
             <div><dt className="text-slate-500">Organisation</dt><dd className="text-slate-900">{detail.source_organisation || "—"}</dd></div>
-            <div><dt className="text-slate-500">Published / retrieved</dt><dd className="text-slate-900">{detail.publication_date ?? "—"} · {detail.retrieved_at?.slice(0, 10) ?? "—"}</dd></div>
-            <div><dt className="text-slate-500">Verified</dt><dd className="text-slate-900">{detail.verified_at?.slice(0, 16).replace("T", " ") ?? "—"}</dd></div>
+            <div><dt className="text-slate-500">Published / retrieved</dt><dd className="text-slate-900">{formatDateTime(detail.publication_date)} · {formatDateTime(detail.retrieved_at)}</dd></div>
+            <div><dt className="text-slate-500">Verified</dt><dd className="text-slate-900">{formatDateTime(detail.verified_at)}</dd></div>
             {detail.source_url && (
               <div className="sm:col-span-2">
                 <dt className="text-slate-500">Source URL (preserved record)</dt>
@@ -686,7 +687,7 @@ export default function ArtifactsView({ me }: { me: AdminMe }) {
                 {events.map((ev) => (
                   <li key={ev.id} className="rounded-lg bg-slate-50 px-3 py-2">
                     <span className="font-medium text-slate-900">{ev.event_type}</span>{" "}
-                    <span className="text-slate-400">{ev.created_at.slice(0, 16).replace("T", " ")}</span>
+                    <span className="text-slate-400">{formatDateTime(ev.created_at)}</span>
                     {Object.keys(ev.detail ?? {}).length > 0 && (
                       <span className="block font-mono text-xs break-words text-slate-600">{JSON.stringify(ev.detail)}</span>
                     )}

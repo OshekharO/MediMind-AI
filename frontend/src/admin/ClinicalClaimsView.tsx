@@ -11,6 +11,7 @@ import { useCallback, useEffect, useState } from "react";
 import {
   fetchClinicalClaim,
   fetchClinicalClaims,
+  formatDateTime,
   hasPermission,
   submitClinicalDecision,
   verifyClinicalSource,
@@ -436,7 +437,7 @@ export function ClinicalClaimsView({ me }: { me: AdminMe }) {
                   <Field label="Extraction run" value={claim.extraction_run_id} />
                   <Field label="Evidence classification" value={claim.evidence_classification} />
                   <Field label="Reviewer" value={claim.reviewer} />
-                  <Field label="Reviewed at" value={claim.reviewed_at} />
+                  <Field label="Reviewed at" value={formatDateTime(claim.reviewed_at)} />
                   <Field label="Review notes" value={claim.review_notes} />
                 </dl>
               </div>
@@ -450,7 +451,7 @@ export function ClinicalClaimsView({ me }: { me: AdminMe }) {
                   <Field label="Document title" value={claim.source_title} />
                   <Field label="Reference (setid)" value={claim.source_reference_identifier} />
                   <Field label="Document version" value={claim.source_data_version} />
-                  <Field label="Effective at" value={claim.source_effective_at} />
+                  <Field label="Effective at" value={formatDateTime(claim.source_effective_at)} />
                   <Field label="Source URL" value={claim.source_url} />
                   <Field label="Publisher" value={claim.source_publisher} />
                   <Field label="Registered source" value={claim.registered_source_id} />
@@ -519,7 +520,7 @@ export function ClinicalClaimsView({ me }: { me: AdminMe }) {
                       <span className="block text-xs text-slate-500">
                         submitted by: {text(src.submitted_by)}
                         {src.source_reviewer ? ` · verified by: ${text(src.source_reviewer)}` : ""}
-                        {src.verified_at ? ` · verified at: ${text(src.verified_at)}` : ""}
+                        {src.verified_at ? ` · verified at: ${formatDateTime(src.verified_at)}` : ""}
                       </span>
                       {src.verification_status === "verified" ? (
                         <span className="mt-0.5 block text-xs font-medium text-teal-900">
@@ -630,7 +631,7 @@ export function ClinicalClaimsView({ me }: { me: AdminMe }) {
                 <ul className="mt-1 space-y-1 text-sm text-slate-700">
                   {detail.audit_history.map((row, idx) => (
                     <li key={text(row.id) || idx}>
-                      {text(row.created_at)} — {text(row.action)} by {text(row.actor)}
+                      {formatDateTime(row.created_at)} — {text(row.action)} by {text(row.actor)}
                     </li>
                   ))}
                   {detail.audit_history.length === 0 && (

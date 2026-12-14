@@ -2,7 +2,7 @@
 // Rows come from GET /api/admin/audit-logs; the backend enforces the
 // permission regardless of what this client renders.
 import { useCallback, useEffect, useState } from "react";
-import { fetchAuditLogs, type AuditEntry } from "./api";
+import { fetchAuditLogs, formatDateTime, type AuditEntry } from "./api";
 
 const PAGE_SIZE = 7;
 
@@ -62,7 +62,7 @@ export default function AuditLogsView() {
                 <tbody className="divide-y divide-slate-100">
                   {rows.map((row) => (
                     <tr key={row.id}>
-                      <td className="px-4 py-3 whitespace-nowrap text-slate-500">{row.created_at.slice(0, 16).replace("T", " ")}</td>
+                      <td className="px-4 py-3 whitespace-nowrap text-slate-500">{formatDateTime(row.created_at)}</td>
                       <td className="px-4 py-3 font-medium text-slate-900">{row.event_type}</td>
                       <td className="px-4 py-3 text-slate-700">{row.outcome}</td>
                       <td className="px-4 py-3 text-slate-600">

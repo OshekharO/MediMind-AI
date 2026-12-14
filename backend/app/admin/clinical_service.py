@@ -10,7 +10,8 @@ four decisions:
 - ``verify``: claim becomes verified (still unpublished; publication is
   a separate publisher decision in the repository layer). Blocked unless
   the claim carries a persistent evidence locator, document SHA-256 and
-  parser identity, and its source licence is not restricted.
+  parser identity, its source licence is not restricted, and the actor is
+  not the source submitter (self-approval blocked, Phase 4.27).
 - ``reject``: claim becomes rejected (reason mandatory).
 - ``defer``: claim stays pending with the deferral reason recorded in
   review notes and audit history (reason mandatory). Deferral is how a
@@ -18,6 +19,8 @@ four decisions:
   recorded honestly.
 - ``request_correction``: claim becomes ``needs_correction``
   (reason mandatory); corrections supersede, never rewrite.
+
+Phase 4.27: a rationale is mandatory for every decision, verify included.
 
 Reviewer identity always comes from the authenticated session actor --
 never from request bodies. Verified claims are immutable here: any
@@ -203,6 +206,7 @@ class ClinicalReviewService:
         " ms.licence_decision_id as licence_decision_id,"
         " ms.provenance_schema_version as provenance_schema_version,"
         " ms.provenance_status as provenance_status,"
+        " ms.submitted_by as source_submitted_by,"
         " ms.verification_status as source_verification_status"
         " from public.medicine_claims c"
         " join public.medicines m on m.id = c.medicine_id"
@@ -364,7 +368,12 @@ class ClinicalReviewService:
                 f"decision must be one of {', '.join(CLINICAL_DECISIONS)}"
             )
         reason_clean = (reason or "").strip()
-        if decision != "verify" and not reason_clean:
+        # Phase 4.27: every clinical decision — verify included — requires a
+        # meaningful rationale, so the audit trail always captures which
+        # evidence supports the outcome. (The hosted UI already enforced
+        # this for adjudication; the service now enforces it for direct
+        # API callers too.)
+        if not reason_clean:
             raise ClinicalValidationFailed(f"decision {decision} requires a reason")
         if len(reason_clean) > 2000:
             raise ClinicalValidationFailed("reason is too long")
@@ -374,7 +383,8 @@ class ClinicalReviewService:
                 "select c.id, c.medicine_id, c.verification_status,"
                 " c.evidence_locator, c.document_sha256, c.parser_name,"
                 " c.parser_version, ms.licence_status as source_licence_status,"
-                " ms.source_id as registered_source_id"
+                " ms.source_id as registered_source_id,"
+                " ms.submitted_by as source_submitted_by"
                 " from public.medicine_claims c"
                 " left join public.medicine_sources ms on ms.id = c.source_id"
                 " where c.id = %s for update of c",
@@ -408,6 +418,14 @@ class ClinicalReviewService:
                 if claim.get("source_licence_status") == "restricted":
                     raise ClinicalValidationFailed(
                         "claim source licence is restricted; it cannot be verified"
+                    )
+                # Phase 4.27: separation of duties — the reviewer who
+                # submitted the source cannot verify its claims.
+                submitted_by = claim.get("source_submitted_by")
+                if submitted_by and str(submitted_by) == actor.email:
+                    raise ClinicalValidationFailed(
+                        "the reviewer who submitted this source cannot verify its claims "
+                        "(self-approval blocked)"
                     )
 
             if decision == "verify":

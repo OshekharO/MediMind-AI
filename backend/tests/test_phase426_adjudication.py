@@ -391,3 +391,24 @@ def test_adjudication_verify_candidate_preserves_verified_counterpart(
     # Candidate verified on its own merits; warning untouched.
     assert by_id[seeded["candidate"]][2] == "verified"
     assert by_id[seeded["warning"]][2] == "pending_review"
+
+
+@pytest.mark.skipif(not API_DSN, reason="MEDIMIND_ADMIN_TEST_DATABASE_URL not set")
+def test_claim_verify_blocked_for_source_submitter(clinical_client, clinical_service):
+    # Phase 4.27 separation of duties: the clinician who submitted the
+    # candidate's source cannot verify its claims.
+    actors = _api_actors(clinical_client, clinical_service)
+    clinician_client, clinician_me = actors["clinician"]
+    seeded = _seed_conflict_scenario(data_email=clinician_me["user"]["email"])
+
+    resp = clinician_client.post(
+        f"/api/admin/clinical/claims/{seeded['candidate']}/decision",
+        json={"decision": "verify", "reason": "self-verification attempt"},
+        headers=_csrf(clinician_me),
+    )
+    assert resp.status_code == 422 and "self-approval" in resp.json()["detail"], resp.text
+    rows = _api_sql(
+        "select verification_status from public.medicine_claims where id = %s",
+        (seeded["candidate"],),
+    )
+    assert rows[0][0] == "pending_review"

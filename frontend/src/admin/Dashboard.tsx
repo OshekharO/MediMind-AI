@@ -21,6 +21,7 @@ import {
   fetchReviewQa,
   fetchReviewSummary,
   fetchSources,
+  formatDateTime,
   hasPermission,
   recordLicenceDecision,
   runApplyPreview,
@@ -683,13 +684,13 @@ function ArtifactsPanel({ itemId }: { itemId: string }) {
                   {a.source_organisation ? ` · ${a.source_organisation}` : ""}
                   {` · ${a.jurisdiction}`}
                   {a.publication_date ? ` · published ${a.publication_date}` : ""}
-                  {a.retrieved_at ? ` · retrieved ${a.retrieved_at.slice(0, 10)}` : ""}
+                  {a.retrieved_at ? ` · retrieved ${formatDateTime(a.retrieved_at)}` : ""}
                   {` · ${(a.file_size_bytes / 1024 / 1024).toFixed(2)} MB · ${a.mime_type}`}
                 </p>
                 <p className="mt-1 text-xs break-all text-slate-500">
                   SHA-256 {a.sha256.slice(0, 16)}…{a.sha256.slice(-8)}
                   {a.locator ? ` · locator ${a.locator}` : ""}
-                  {a.verified_at ? ` · verified ${a.verified_at.slice(0, 10)}` : ""}
+                  {a.verified_at ? ` · verified ${formatDateTime(a.verified_at)}` : ""}
                   {` · Source: ${a.source_id ?? "unresolved"}`}
                 </p>
                 {a.source_url && (

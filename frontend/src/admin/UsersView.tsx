@@ -13,6 +13,7 @@ import {
   fetchRoles,
   fetchUserDetail,
   fetchUsers,
+  formatDateTime,
   reactivateUser,
   resendInvitation,
   revokeInvitation,
@@ -29,7 +30,7 @@ const PAGE_SIZE = 20;
 const AUDIT_PAGE_SIZE = 5;
 
 function fmtDate(value: string | null | undefined): string {
-  return value ? value.slice(0, 16).replace("T", " ") : "—";
+  return formatDateTime(value);
 }
 
 export default function UsersView({ me }: { me: AdminMe }) {
