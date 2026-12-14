@@ -251,10 +251,39 @@ class DailyMedAdapter:
                     # US federal label works are generally public domain
                     # (see docs §3); a reviewer can still restrict this.
                     "licence_status": "permitted",
+                    "source_id": "dailymed_spl",
+                    "extraction": None,  # filled below with the pinned document hash
                 }
             ],
             "claims": claims,
         }
+        # Phase 4.12 R4 provenance: stamp the pinned document hash and a
+        # row hash derived from the SPL title/effective date so future
+        # staged rows pass the provenance completeness gate. `original_text`
+        # is the document title (lossless-ish identifier) because the full
+        # SPL XML is not stored as a source row.
+        from app.ingestion.provenance import build_extraction_provenance, new_extraction_run_id
+
+        row_original = title or document_title or f"DailyMed SPL {setid}"
+        record["sources"][0]["original_text"] = row_original
+        record["sources"][0]["extraction"] = build_extraction_provenance(
+            source_id="dailymed_spl",
+            document_sha256=source_hash,
+            locator=setid,
+            original_text=row_original,
+            jurisdiction="US",
+            extraction_run_id=new_extraction_run_id(),
+            extracted_at=accessed_at or date.today().isoformat(),
+        )
+        # Promote the provenance fields to the top-level source row keys
+        # the validator reads (extraction block is the carrier).
+        prov = record["sources"][0]["extraction"]
+        record["sources"][0]["source_row_hash"] = prov["source_row_hash"]
+        record["sources"][0]["parser_name"] = prov["parser_name"]
+        record["sources"][0]["parser_version"] = prov["parser_version"]
+        record["sources"][0]["extraction_run_id"] = prov["extraction_run_id"]
+        record["sources"][0]["extracted_at"] = prov["extracted_at"]
+        record["sources"][0]["provenance_status"] = prov["provenance_status"]
         return record, missing
 
     # -- SPL helpers ---------------------------------------------------------
