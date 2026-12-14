@@ -242,7 +242,7 @@ export default function App() {
   const [backend, setBackend] = useState<BackendState>(apiConfigured ? "checking" : "offline");
 
   const endOfMessagesRef = useRef<HTMLDivElement>(null);
-  const inputRef = useRef<HTMLInputElement>(null);
+  const inputRef = useRef<HTMLTextAreaElement>(null);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -672,8 +672,10 @@ export default function App() {
                               key={med.id}
                               type="button"
                               onClick={() => {
+                                const url = new URL(window.location.href);
+                                url.searchParams.set("medicine", med.id);
+                                window.history.pushState({ medicine: med.id }, "", url.toString());
                                 setView("directory");
-                                // trigger detail load via MedicineDirectory is not wired; open in new tab fallback
                               }}
                               className="block w-full rounded-2xl border border-brand-100 bg-brand-50 px-4 py-3 text-left transition hover:border-brand-300 hover:bg-brand-100 dark:border-brand-900 dark:bg-brand-950/40"
                             >
@@ -803,18 +805,28 @@ export default function App() {
                 {input.length}/4000
               </span>
             </div>
-            <div className="flex items-center gap-2 rounded-full border border-slate-300 bg-[#f2f7f5] py-1.5 pr-1.5 pl-5 transition focus-within:border-brand-500 focus-within:bg-white focus-within:ring-4 focus-within:ring-brand-100">
-              <input
+            <div className="flex items-end gap-2 rounded-3xl border border-slate-300 bg-[#f2f7f5] py-1.5 pr-1.5 pl-5 transition focus-within:border-brand-500 focus-within:bg-white focus-within:ring-4 focus-within:ring-brand-100">
+              <textarea
                 id="chat-input"
                 ref={inputRef}
-                type="text"
                 value={input}
                 onChange={(event) => setInput(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" && !event.shiftKey) {
+                    event.preventDefault();
+                    if (!loading && input.trim()) {
+                      const text = input.trim();
+                      setInput("");
+                      void requestReply(text, true);
+                    }
+                  }
+                }}
                 placeholder="Ask about medicine information in India"
                 maxLength={4000}
+                rows={1}
                 disabled={loading}
                 autoComplete="off"
-                className="min-w-0 flex-1 bg-transparent text-[15px] text-slate-900 outline-none placeholder:text-slate-400 focus:outline-none disabled:opacity-60"
+                className="max-h-32 min-w-0 flex-1 resize-none bg-transparent py-2 text-[15px] text-slate-900 outline-none placeholder:text-slate-400 focus:outline-none disabled:opacity-60"
               />
               <button
                 type="submit"
@@ -826,7 +838,7 @@ export default function App() {
               </button>
             </div>
             <p className="mt-2.5 text-xs text-slate-500">
-              Press Enter to send. MediMind cannot diagnose, prescribe, or
+              Enter to send, Shift+Enter for a new line. MediMind cannot diagnose, prescribe, or
               give dosage advice.
             </p>
           </form>
