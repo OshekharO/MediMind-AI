@@ -842,3 +842,93 @@ class PublicationService:
             "bypassed_gate_ids": bypassed_gates,
             "blocked_gate_ids": [],
         }
+
+    def unpublish(self, actor: Actor, medicine_id: str, *, rationale: str | None,
+                  jurisdiction: str | None, correlation_id: str | None) -> dict:
+        """Reverse a publication (Phase 4.37 reversibility).
+
+        Super Admin only (session-derived role; the `review.publish`
+        permission is additionally enforced by the router). Requires a
+        rationale like publication. Flips `is_published` back to false
+        under a row lock and appends to both audit trails in the same
+        transaction; append-only history is never rewritten or deleted,
+        so a later re-publication remains attributable end to end.
+        Unpublishing a medicine that is not published conflicts (409).
+        """
+        if SUPER_ADMIN not in set(actor.roles or ()):
+            raise PublicationValidationFailed(
+                "only a Super Admin may unpublish a medicine"
+            )
+        rationale_clean = (rationale or "").strip()
+        if not rationale_clean:
+            raise PublicationValidationFailed("unpublication requires a rationale")
+        if len(rationale_clean) > 2000:
+            raise PublicationValidationFailed("rationale is too long")
+
+        with self._connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                f"select {_MEDICINE_COLUMNS} from public.medicines"
+                " where id = %s for update",
+                (medicine_id,),
+            )
+            medicine_raw = cur.fetchone()
+            if medicine_raw is None:
+                raise PublicationNotFound(medicine_id)
+            medicine = _clean_row(dict(medicine_raw))
+            if not medicine.get("is_published"):
+                raise PublicationConflict("medicine is not published")
+            derived = str(medicine.get("country_code") or "").strip().upper()
+            if jurisdiction is not None:
+                asserted = str(jurisdiction).strip().upper()
+                if asserted != derived:
+                    raise PublicationValidationFailed(
+                        f"jurisdiction {asserted} does not match the medicine's "
+                        f"jurisdiction {derived}; jurisdiction is derived from "
+                        "the medicine record and cannot be overridden"
+                    )
+            cur.execute(
+                "update public.medicines set is_published = false"
+                " where id = %s and is_published = true"
+                " returning id, is_published, verification_status, country_code",
+                (medicine_id,),
+            )
+            updated = cur.fetchone()
+            if updated is None:
+                raise PublicationConflict(
+                    "medicine state changed concurrently; unpublication aborted"
+                )
+            cur.execute(
+                "insert into public.medicine_audit_log"
+                " (medicine_id, action, actor, details)"
+                " values (%s, 'unpublished', %s, %s)",
+                (
+                    medicine_id,
+                    actor.email,
+                    Json({
+                        "jurisdiction": derived,
+                        "rationale": rationale_clean,
+                        "publisher": actor.email,
+                        "previous_is_published": True,
+                    }),
+                ),
+            )
+            admin_reason = f"jurisdiction={derived};{rationale_clean}"
+            cur.execute(
+                "insert into public.admin_audit_logs"
+                " (actor_id, event_type, outcome, target_type, target_id, reason, correlation_id)"
+                " values (%s, 'medicine_unpublication', 'success', 'medicine', %s, %s, %s)",
+                (
+                    actor.user_id, medicine_id,
+                    admin_reason[:1000],
+                    correlation_id,
+                ),
+            )
+            conn.commit()
+        return {
+            "medicine_id": medicine_id,
+            "status": "unpublished",
+            "jurisdiction": derived,
+            "is_published": False,
+            "verification_status": medicine.get("verification_status"),
+            "publisher": actor.email,
+        }

@@ -130,3 +130,26 @@ def publish_medicine(medicine_id: str, payload: PublicationRequest,
         raise HTTPException(status_code=422, detail=str(exc))
     except PublicationConflict as exc:
         raise HTTPException(status_code=409, detail=str(exc))
+
+
+@publication_router.post("/medicines/{medicine_id}/unpublish")
+def unpublish_medicine(medicine_id: str, payload: PublicationRequest,
+                       request: Request,
+                       actor: Actor = Depends(require_permission("review.publish")),
+                       _: Actor = Depends(csrf_protect),
+                       service: PublicationService = Depends(get_publication_service)) -> dict:
+    """Phase 4.37: audited reversal of a publication (Super Admin only in
+    the service), so identity-only fast-track publication stays reversible
+    without rewriting append-only history."""
+    try:
+        return service.unpublish(
+            actor, medicine_id, rationale=payload.rationale,
+            jurisdiction=payload.jurisdiction,
+            correlation_id=_correlation_id(request),
+        )
+    except PublicationNotFound:
+        raise _not_found()
+    except PublicationValidationFailed as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    except PublicationConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
