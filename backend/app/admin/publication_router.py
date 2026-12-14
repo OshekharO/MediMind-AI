@@ -7,7 +7,9 @@ publisher identity derived from the session only, and dual append-only
 audit via the service transaction. The publish schema physically carries
 no gate/eligibility fields and no reviewer identity: gate state is
 re-derived server-side from stored rows, so client-supplied overrides
-have no effect. Jurisdiction, when asserted by the caller, must match the
+have no effect -- the sole exception is the session-derived Super Admin
+audited bypass (Phase 4.34), whose bypassed gate ids are recorded in
+both audit trails. Jurisdiction, when asserted by the caller, must match the
 medicine record's own jurisdiction.
 """
 
@@ -81,6 +83,7 @@ def list_medicines(jurisdiction: str | None = None,
         raise HTTPException(status_code=422, detail="source_id is too long.")
     return service.list_medicines(
         actor_permissions=actor.permissions,
+        actor_roles=actor.roles,
         jurisdiction=jurisdiction,
         verification_status=verification_status,
         published=published_flag,
@@ -95,7 +98,9 @@ def get_eligibility(medicine_id: str,
                     actor: Actor = Depends(require_permission("records.view")),
                     service: PublicationService = Depends(get_publication_service)) -> dict:
     try:
-        return service.get_eligibility(medicine_id, actor_permissions=actor.permissions)
+        return service.get_eligibility(
+            medicine_id, actor_permissions=actor.permissions,
+            actor_roles=actor.roles)
     except PublicationNotFound:
         raise _not_found()
 

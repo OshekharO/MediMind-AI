@@ -207,16 +207,33 @@ def test_identity_verify_alone_never_publishes_or_completes_gates(identity_clien
     body = eligibility.json()
     gates = {g["id"]: g["status"] for g in body["gates"]}
     assert gates["medicine_identity"] == "passed"
+    # Identity verification completes only the identity gate: with no
+    # sources/claims and unknown regulatory status the medicine stays
+    # ineligible on the remaining gates.
+    assert gates["clinical_verification"] == "blocked"
     assert body["eligible"] is False
+    assert body["super_admin_bypass"] is True
 
+    # The verification itself published nothing.
+    rows = _api_sql("select is_published from public.medicines where id=%s", (medicine_id,))
+    assert rows == [(False,)]
+
+    # Phase 4.34: an explicit publish POST by the Super Admin now succeeds
+    # via the audited gate bypass. That does not change the invariant
+    # above -- identity verification alone neither publishes nor completes
+    # the other gates; the bypassed remainder is recorded in both audits.
     publish = root_client.post(
         f"/api/admin/publication/medicines/{medicine_id}/publish",
         json={"rationale": "Synthetic publish attempt after identity-only verification."},
         headers=_csrf(root_client),
     )
-    assert publish.status_code == 422, publish.text
+    assert publish.status_code == 200, publish.text
+    out = publish.json()
+    assert out["super_admin_bypass"] is True
+    assert "medicine_identity" not in out["bypassed_gate_ids"]
+    assert "clinical_verification" in out["bypassed_gate_ids"]
     rows = _api_sql("select is_published from public.medicines where id=%s", (medicine_id,))
-    assert rows == [(False,)]
+    assert rows == [(True,)]
 
 
 def test_publication_list_source_filter(identity_client, clinical_service):

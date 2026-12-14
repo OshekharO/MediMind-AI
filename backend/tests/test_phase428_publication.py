@@ -504,6 +504,9 @@ def test_super_admin_publishes_eligible_gb_with_dual_audit(
     body = eligibility.json()
     assert body["eligible"] is True and body["jurisdiction"] == "GB"
     assert body["blocked_gate_ids"] == []
+    # Super Admin flag is present, but with no blocked gates there is
+    # nothing to bypass and the publish response reports no bypass.
+    assert body["super_admin_bypass"] is True
 
     resp = root_client.post(
         _publish_url(seeded["medicine_id"]),
@@ -513,6 +516,7 @@ def test_super_admin_publishes_eligible_gb_with_dual_audit(
     assert resp.status_code == 200, resp.text
     out = resp.json()
     assert out["status"] == "published" and out["is_published"] is True
+    assert out["super_admin_bypass"] is False and out["bypassed_gate_ids"] == []
     assert out["jurisdiction"] == "GB"
     assert out["publisher"] == "root@example.org"
     assert _is_published(seeded["medicine_id"]) is True
@@ -574,22 +578,139 @@ def test_clinician_data_auditor_denied_publication(
 
 
 @pytest.mark.skipif(not API_DSN, reason="MEDIMIND_ADMIN_TEST_DATABASE_URL not set")
-def test_super_admin_cannot_bypass_blocked_gates(
+def test_super_admin_bypass_publishes_blocked_medicine_with_audited_gates(
         publication_client, clinical_service):
+    # Phase 4.34 owner-directed relaxation: a session-derived Super Admin
+    # may publish despite blocked gates. The bypass is explicit: the
+    # eligibility payload flags it, and both audit trails record every
+    # bypassed gate. Already-published idempotency still applies (409).
     actors = _pub_actors(publication_client, clinical_service)
     root_client, _me = actors["root"]
     seeded = _seed_pub_medicine(
         "GB", claim_specs=(("indication", "verified"), ("warning", "pending_review"))
     )
+
+    eligibility = root_client.get(_eligibility_url(seeded["medicine_id"]))
+    assert eligibility.status_code == 200, eligibility.text
+    body = eligibility.json()
+    assert body["eligible"] is False
+    assert body["super_admin_bypass"] is True
+    # The undecided claim blocks conflict_resolution and its strict
+    # repository_gates mirror; both are bypassed and recorded.
+    assert body["blocked_gate_ids"] == ["conflict_resolution", "repository_gates"]
+
     resp = root_client.post(
         _publish_url(seeded["medicine_id"]),
-        json={"rationale": "synthetic bypass attempt"},
+        json={"rationale": "synthetic super admin bypass publication"},
         headers=_headers(root_client),
+    )
+    assert resp.status_code == 200, resp.text
+    out = resp.json()
+    assert out["status"] == "published" and out["is_published"] is True
+    assert out["super_admin_bypass"] is True
+    assert out["bypassed_gate_ids"] == ["conflict_resolution", "repository_gates"]
+    assert _is_published(seeded["medicine_id"]) is True
+
+    audits = _api_sql(
+        "select actor, details from public.medicine_audit_log"
+        " where medicine_id = %s and action = 'published'",
+        (seeded["medicine_id"],),
+    )
+    assert len(audits) == 1 and audits[0][0] == "root@example.org"
+    details_text = str(audits[0][1])
+    assert "bypassed_gates" in details_text
+    assert "conflict_resolution" in details_text
+    admin_audits = _api_sql(
+        "select reason from public.admin_audit_logs"
+        " where event_type = 'medicine_publication' and target_id = %s",
+        (seeded["medicine_id"],),
+    )
+    assert len(admin_audits) == 1
+    assert "super_admin_bypass=bypassed_gates:conflict_resolution,repository_gates" in admin_audits[0][0]
+    assert _published_audit_counts(seeded["medicine_id"]) == (1, 1)
+
+    # Idempotency is not a gate: a second bypass publish still conflicts.
+    duplicate = root_client.post(
+        _publish_url(seeded["medicine_id"]),
+        json={"rationale": "synthetic duplicate bypass attempt"},
+        headers=_headers(root_client),
+    )
+    assert duplicate.status_code == 409, duplicate.text
+    assert _published_audit_counts(seeded["medicine_id"]) == (1, 1)
+
+
+@pytest.mark.skipif(not API_DSN, reason="MEDIMIND_ADMIN_TEST_DATABASE_URL not set")
+def test_publisher_cannot_bypass_blocked_gates(
+        publication_client, clinical_service):
+    # The Phase 4.34 relaxation is Super-Admin-only: a Publisher with
+    # review.publish is still blocked by any failed gate (422, no writes).
+    actors = _pub_actors(publication_client, clinical_service)
+    publisher_client, _me = actors["publisher"]
+    seeded = _seed_pub_medicine(
+        "GB", claim_specs=(("indication", "verified"), ("warning", "pending_review"))
+    )
+
+    eligibility = publisher_client.get(_eligibility_url(seeded["medicine_id"]))
+    assert eligibility.status_code == 200, eligibility.text
+    body = eligibility.json()
+    assert body["eligible"] is False
+    assert body["super_admin_bypass"] is False
+
+    resp = publisher_client.post(
+        _publish_url(seeded["medicine_id"]),
+        json={"rationale": "synthetic publisher bypass attempt"},
+        headers=_headers(publisher_client),
     )
     assert resp.status_code == 422, resp.text
     assert "conflict_resolution" in resp.json()["detail"]
     assert _is_published(seeded["medicine_id"]) is False
     assert _published_audit_counts(seeded["medicine_id"]) == (0, 0)
+
+
+@pytest.mark.skipif(not API_DSN, reason="MEDIMIND_ADMIN_TEST_DATABASE_URL not set")
+def test_super_admin_bypass_covers_unverified_identity_but_not_rationale(
+        publication_client, clinical_service):
+    # Bypass covers every gate, including medicine_identity and
+    # regulatory_status; the mandatory rationale is a request invariant,
+    # not a gate, and still blocks a Super Admin publish (422).
+    actors = _pub_actors(publication_client, clinical_service)
+    root_client, _me = actors["root"]
+    seeded = _seed_pub_medicine(
+        "GB",
+        regulatory="unknown",
+        med_status="pending_review",
+        claim_specs=(("indication", "pending_review"),),
+    )
+    headers = _headers(root_client)
+
+    blank = root_client.post(
+        _publish_url(seeded["medicine_id"]),
+        json={"rationale": "   "},
+        headers=headers,
+    )
+    assert blank.status_code == 422, blank.text
+    assert "rationale" in blank.json()["detail"]
+    assert _is_published(seeded["medicine_id"]) is False
+
+    resp = root_client.post(
+        _publish_url(seeded["medicine_id"]),
+        json={"rationale": "synthetic bypass of unverified identity"},
+        headers=headers,
+    )
+    assert resp.status_code == 200, resp.text
+    out = resp.json()
+    assert out["super_admin_bypass"] is True
+    bypassed = set(out["bypassed_gate_ids"])
+    assert {"medicine_identity", "clinical_verification",
+            "conflict_resolution", "regulatory_status"} <= bypassed
+    assert _is_published(seeded["medicine_id"]) is True
+    # Identity itself was not rewritten by publication: still pending.
+    status = _api_sql(
+        "select verification_status from public.medicines where id = %s",
+        (seeded["medicine_id"],),
+    )[0][0]
+    assert status == "pending_review"
+    assert _published_audit_counts(seeded["medicine_id"]) == (1, 1)
 
 
 @pytest.mark.skipif(not API_DSN, reason="MEDIMIND_ADMIN_TEST_DATABASE_URL not set")
@@ -1010,6 +1131,8 @@ def test_eligibility_detail_exposes_gates_and_evidence_summaries(
     resp = publisher_client.get(_eligibility_url(seeded["medicine_id"]))
     assert resp.status_code == 200, resp.text
     body = resp.json()
+    assert body["eligible"] is False
+    assert body["super_admin_bypass"] is False
     assert [g["id"] for g in body["gates"]] == list(GATE_IDS)
     blocked = {g["id"]: g for g in body["gates"] if g["status"] == "blocked"}
     assert "conflict_resolution" in blocked

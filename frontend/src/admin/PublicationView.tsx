@@ -11,7 +11,10 @@
 // verified" (review still pending) and "regulatory approval unknown" are
 // different blockers and are shown distinctly -- unknown is never upgraded
 // to approval, and evidence in one jurisdiction never implies approval in
-// another.
+// another. Phase 4.34: the backend also reports `super_admin_bypass` for a
+// session-derived Super Admin; this view then offers an explicit, audited
+// bypass publish (blocked gates listed, confirmation required) instead of
+// the disabled state. Every other actor keeps the disabled state.
 
 import { useCallback, useEffect, useState } from "react";
 import {
@@ -177,8 +180,13 @@ export function PublicationView({ me }: { me: AdminMe }) {
     setNotice(null);
     setBusy(true);
     try {
-      await publishMedicine(selectedId, { rationale: rationale.trim() });
-      setNotice("Medicine published. The decision is recorded against your administrator account with both audit trails.");
+      const res = await publishMedicine(selectedId, { rationale: rationale.trim() });
+      const bypassed = res.bypassed_gate_ids;
+      setNotice(
+        res.super_admin_bypass && Array.isArray(bypassed) && bypassed.length > 0
+          ? `Medicine published with Super Admin gate bypass (${bypassed.join(", ")}). The bypassed gates are recorded in both audit trails under your administrator account.`
+          : "Medicine published. The decision is recorded against your administrator account with both audit trails."
+      );
       loadDetail(selectedId);
       loadList();
     } catch (e) {
@@ -189,7 +197,14 @@ export function PublicationView({ me }: { me: AdminMe }) {
   }
 
   const eligible = Boolean(detail?.eligible);
-  const publishReady = eligible && canPublish && rationale.trim().length >= 3 && confirmed && !busy;
+  const bypassBlocked =
+    Boolean(detail?.super_admin_bypass) && !eligible && !detail?.already_published;
+  const publishReady =
+    (eligible || bypassBlocked) &&
+    canPublish &&
+    rationale.trim().length >= 3 &&
+    confirmed &&
+    !busy;
 
   return (
     <div>
@@ -306,6 +321,8 @@ export function PublicationView({ me }: { me: AdminMe }) {
                       <span className="rounded-full bg-slate-900 px-2 py-0.5 text-xs font-medium text-white">Published</span>
                     ) : m.eligible ? (
                       <span className="rounded-full bg-teal-100 px-2 py-0.5 text-xs font-medium text-teal-900">Eligible to publish</span>
+                    ) : m.super_admin_bypass ? (
+                      <span className="rounded-full bg-amber-100 px-2 py-0.5 text-xs font-medium text-amber-900">Super Admin bypass available</span>
                     ) : (
                       <span className="rounded-full bg-red-100 px-2 py-0.5 text-xs font-medium text-red-900">
                         Blocked ({m.blocked_gate_ids.length} gate{m.blocked_gate_ids.length === 1 ? "" : "s"})
@@ -375,6 +392,10 @@ export function PublicationView({ me }: { me: AdminMe }) {
                 <span className="font-medium text-slate-700">This medicine is already published in {jurisdictionLabel(detail.jurisdiction)}. Publishing again is not possible.</span>
               ) : eligible ? (
                 <span className="font-medium text-teal-900">Eligible: every gate passes for {jurisdictionLabel(detail.jurisdiction)}.</span>
+              ) : detail.super_admin_bypass ? (
+                <span className="font-medium text-amber-900">
+                  Super Admin bypass available: {detail.blocked_gate_ids.join(", ")} blocked. Publishing records every bypassed gate in both audit trails.
+                </span>
               ) : (
                 <span className="font-medium text-red-900">
                   Not eligible: {detail.blocked_gate_ids.join(", ")} blocked. See outstanding items per gate below.
@@ -494,10 +515,21 @@ export function PublicationView({ me }: { me: AdminMe }) {
             <form onSubmit={onPublish} className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
               <h2 className="text-sm font-semibold text-slate-900">Publish this medicine</h2>
               <p className="mt-1 text-xs text-slate-500">
-                Recorded as {me.user.email} from your server-side session. The backend re-checks
-                every gate transactionally; this form cannot override a blocked gate. Publication
-                applies only to this record in {jurisdictionLabel(detail.jurisdiction)} — records
-                for the same medicine in other jurisdictions are unaffected.
+                {bypassBlocked ? (
+                  <>
+                    Super Admin bypass: recorded as {me.user.email} from your server-side session.
+                    The backend will publish despite the blocked gates listed above and record
+                    every bypassed gate in both audit trails under your account. Publication
+                    applies only to this record in {jurisdictionLabel(detail.jurisdiction)}.
+                  </>
+                ) : (
+                  <>
+                    Recorded as {me.user.email} from your server-side session. The backend re-checks
+                    every gate transactionally; this form cannot override a blocked gate. Publication
+                    applies only to this record in {jurisdictionLabel(detail.jurisdiction)} — records
+                    for the same medicine in other jurisdictions are unaffected.
+                  </>
+                )}
               </p>
               <label className="mt-3 block">
                 <span className="text-sm font-medium text-slate-800">Rationale (required)</span>
@@ -519,8 +551,17 @@ export function PublicationView({ me }: { me: AdminMe }) {
                   className="mt-0.5"
                 />
                 <span>
-                  I confirm every gate passes for this jurisdiction, the regulatory status is
-                  recorded as approved here, and I am publishing only this jurisdiction record.
+                  {bypassBlocked ? (
+                    <>
+                      I confirm I am publishing with a Super Admin gate bypass. Blocked gates
+                      ({detail.blocked_gate_ids.join(", ")}) will be recorded in both audit trails.
+                    </>
+                  ) : (
+                    <>
+                      I confirm every gate passes for this jurisdiction, the regulatory status is
+                      recorded as approved here, and I am publishing only this jurisdiction record.
+                    </>
+                  )}
                 </span>
               </label>
               <button
@@ -528,11 +569,13 @@ export function PublicationView({ me }: { me: AdminMe }) {
                 disabled={!publishReady}
                 className="mt-3 rounded-lg bg-teal-700 px-4 py-2 text-sm font-semibold text-white hover:bg-teal-800 disabled:opacity-60"
               >
-                {busy ? "Publishing…" : detail.already_published ? "Already published" : "Publish medicine"}
+                {busy ? "Publishing…" : detail.already_published ? "Already published" : bypassBlocked ? "Publish with Super Admin bypass" : "Publish medicine"}
               </button>
-              {!eligible && !detail.already_published && (
+              {!eligible && !detail.already_published && !publishReady && (
                 <p className="mt-2 text-xs text-slate-500">
-                  Disabled until every gate passes. Resolve the outstanding items above first.
+                  {bypassBlocked
+                    ? "Super Admin bypass available: enter a rationale and tick the bypass confirmation to publish despite the blocked gates."
+                    : "Disabled until every gate passes. Resolve the outstanding items above first."}
                 </p>
               )}
             </form>

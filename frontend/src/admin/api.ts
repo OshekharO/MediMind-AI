@@ -916,6 +916,7 @@ export interface PublicationMedicineRow {
   is_published: boolean;
   eligible: boolean;
   already_published: boolean;
+  super_admin_bypass: boolean;
   blocked_gate_ids: string[];
 }
 
@@ -933,6 +934,7 @@ export interface PublicationEligibility {
   jurisdiction: string | null;
   eligible: boolean;
   already_published: boolean;
+  super_admin_bypass: boolean;
   blocked_gate_ids: string[];
   outstanding_items: string[];
   gates: PublicationGate[];

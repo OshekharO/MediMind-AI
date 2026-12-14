@@ -26,6 +26,17 @@ both `medicine_audit_log` and `admin_audit_logs` in one transaction.
 Clients cannot override gates: the publish payload carries only a
 rationale (and an optional jurisdiction assertion that must match the
 record), and all gate state is re-derived server-side.
+
+Phase 4.34 (owner-directed relaxation): an acting administrator holding
+the `Super Admin` role (session-derived, never client-supplied) may
+publish despite blocked gates. This is an explicit, audited bypass --
+never silent: every bypassed gate id is written to both
+`medicine_audit_log.details` (`super_admin_bypass`, `bypassed_gates`)
+and the admin audit reason, and returned to the caller. All other
+actors remain blocked by any failed gate. Already-published
+idempotency (409), the mandatory rationale, and jurisdiction-match
+validation are request invariants, not gates, and still apply to
+Super Admin bypasses.
 """
 
 from collections.abc import Iterable
@@ -34,7 +45,7 @@ import psycopg
 from psycopg.rows import dict_row
 from psycopg.types.json import Json
 
-from app.admin.service import Actor, pooled_connection
+from app.admin.service import SUPER_ADMIN, Actor, pooled_connection
 from app.ingestion.staging_gate import KNOWN_JURISDICTIONS
 
 PUBLISH_PERMISSION = "review.publish"
@@ -533,6 +544,7 @@ class PublicationService:
     # -- reads -----------------------------------------------------------------
 
     def list_medicines(self, *, actor_permissions: Iterable[str],
+                       actor_roles: Iterable[str] = (),
                        jurisdiction: str | None = None,
                        verification_status: str | None = None,
                        published: bool | None = None,
@@ -610,11 +622,13 @@ class PublicationService:
                     "jurisdiction": evaluation["jurisdiction"],
                     "eligible": evaluation["eligible"],
                     "already_published": evaluation["already_published"],
+                    "super_admin_bypass": SUPER_ADMIN in set(actor_roles or ()),
                     "blocked_gate_ids": evaluation["blocked_gate_ids"],
                 })
         return {"total": total, "limit": limit, "offset": offset, "items": items}
 
-    def get_eligibility(self, medicine_id: str, *, actor_permissions: Iterable[str]) -> dict:
+    def get_eligibility(self, medicine_id: str, *, actor_permissions: Iterable[str],
+                        actor_roles: Iterable[str] = ()) -> dict:
         with self._connect() as conn, conn.cursor() as cur:
             cur.execute(
                 f"select {_MEDICINE_COLUMNS} from public.medicines where id = %s",
@@ -661,6 +675,7 @@ class PublicationService:
             "jurisdiction": evaluation["jurisdiction"],
             "eligible": evaluation["eligible"],
             "already_published": evaluation["already_published"],
+            "super_admin_bypass": SUPER_ADMIN in set(actor_roles or ()),
             "blocked_gate_ids": evaluation["blocked_gate_ids"],
             "outstanding_items": evaluation["outstanding_items"],
             "gates": evaluation["gates"],
@@ -681,7 +696,10 @@ class PublicationService:
         by construction), and the update is conditional on the medicine
         still being verified and unpublished -- concurrent or duplicate
         publication conflicts instead of double-publishing. Blocked gates
-        abort with 422 and leave `is_published` untouched; an optional
+        abort with 422 for non-Super-Admin actors and leave
+        `is_published` untouched; a session-derived Super Admin instead
+        publishes via the Phase 4.34 audited bypass (blocked gate ids
+        recorded in both audit trails). An optional
         jurisdiction assertion must equal the medicine's own jurisdiction.
         """
         rationale_clean = (rationale or "").strip()
@@ -732,7 +750,15 @@ class PublicationService:
             licence_map = self._licence_publish_map(cur, self._registered_ids(sources))
 
             evaluation = evaluate_eligibility(medicine, sources, claims, licence_map, actor.permissions)
-            if evaluation["blocked_gate_ids"]:
+            # Phase 4.34 owner-directed relaxation: a session-derived
+            # Super Admin may bypass every blocked gate. The bypass is
+            # explicit and audited (both audit trails below record the
+            # bypassed gate ids); every other actor stays blocked.
+            is_super_admin = SUPER_ADMIN in set(actor.roles or ())
+            bypassed_gates = (
+                list(evaluation["blocked_gate_ids"]) if is_super_admin else []
+            )
+            if evaluation["blocked_gate_ids"] and not is_super_admin:
                 details = []
                 for gate in evaluation["gates"]:
                     if gate["status"] == "blocked":
@@ -744,13 +770,21 @@ class PublicationService:
             if evaluation["already_published"]:
                 raise PublicationConflict("medicine is already published")
 
-            cur.execute(
-                "update public.medicines set is_published = true"
-                " where id = %s and verification_status = 'verified'"
-                " and is_published = false"
-                " returning id, is_published, verification_status, country_code",
-                (medicine_id,),
-            )
+            if bypassed_gates:
+                cur.execute(
+                    "update public.medicines set is_published = true"
+                    " where id = %s and is_published = false"
+                    " returning id, is_published, verification_status, country_code",
+                    (medicine_id,),
+                )
+            else:
+                cur.execute(
+                    "update public.medicines set is_published = true"
+                    " where id = %s and verification_status = 'verified'"
+                    " and is_published = false"
+                    " returning id, is_published, verification_status, country_code",
+                    (medicine_id,),
+                )
             updated = cur.fetchone()
             if updated is None:
                 raise PublicationConflict(
@@ -771,19 +805,27 @@ class PublicationService:
                         "rationale": rationale_clean,
                         "publisher": actor.email,
                         "gates_passed": passed_gates,
+                        "super_admin_bypass": bool(bypassed_gates),
+                        "bypassed_gates": bypassed_gates,
                         "gates_not_applicable": [
                             g["id"] for g in evaluation["gates"] if g["status"] == "not_applicable"
                         ],
                     }),
                 ),
             )
+            admin_reason = f"jurisdiction={derived};{rationale_clean}"
+            if bypassed_gates:
+                admin_reason += (
+                    ";super_admin_bypass=bypassed_gates:"
+                    + ",".join(bypassed_gates)
+                )
             cur.execute(
                 "insert into public.admin_audit_logs"
                 " (actor_id, event_type, outcome, target_type, target_id, reason, correlation_id)"
                 " values (%s, 'medicine_publication', 'success', 'medicine', %s, %s, %s)",
                 (
                     actor.user_id, medicine_id,
-                    f"jurisdiction={derived};{rationale_clean}"[:1000],
+                    admin_reason[:1000],
                     correlation_id,
                 ),
             )
@@ -796,5 +838,7 @@ class PublicationService:
             "verification_status": updated["verification_status"],
             "publisher": actor.email,
             "gates_passed": passed_gates,
+            "super_admin_bypass": bool(bypassed_gates),
+            "bypassed_gate_ids": bypassed_gates,
             "blocked_gate_ids": [],
         }
