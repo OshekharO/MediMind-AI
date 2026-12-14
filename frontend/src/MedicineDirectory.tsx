@@ -175,13 +175,6 @@ export default function MedicineDirectory() {
     void loadList("", "", 0);
   }, [loadList]);
 
-  useEffect(() => {
-    if (selectedId && !detail && !detailLoading && !detailError) {
-      void selectMedicine(selectedId);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedId]);
-
   const selectMedicine = useCallback(async (medicineId: string) => {
     const requestId = ++detailRequestRef.current;
     setSelectedId(medicineId);
@@ -210,6 +203,13 @@ export default function MedicineDirectory() {
       if (detailRequestRef.current === requestId) setDetailLoading(false);
     }
   }, []);
+
+  useEffect(() => {
+    if (selectedId && !detail && !detailLoading && !detailError) {
+      void selectMedicine(selectedId);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedId]);
 
   function handleSearch(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
