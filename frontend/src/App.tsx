@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ComponentType, type FormEvent } from "react";
 import { API_CONFIG_ERROR, apiConfigured, fetchHealth, sendChatMessage } from "./api";
+import MedicineDirectory from "./MedicineDirectory";
 import type { ChatMessage } from "./types";
 
 const DISCLAIMER =
@@ -225,6 +226,7 @@ const SAFETY_PROMISES = [
 ];
 
 export default function App() {
+  const [view, setView] = useState<"chat" | "directory">("chat");
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState("");
   const [sessionId, setSessionId] = useState<string | null>(null);
@@ -340,7 +342,7 @@ export default function App() {
   return (
     <div className="flex min-h-screen flex-col lg:h-dvh">
       <header className="bg-ink text-white shadow-lift">
-        <div className="mx-auto flex w-full max-w-6xl items-center justify-between gap-4 px-4 py-3.5 sm:px-6">
+        <div className="mx-auto flex w-full max-w-6xl flex-wrap items-center justify-between gap-x-4 gap-y-2 px-4 py-3.5 sm:px-6">
           <div className="flex items-center gap-3">
             <span className="grid h-11 w-11 place-items-center rounded-[14px] bg-brand-500 shadow-lift ring-1 ring-white/25">
               <CrossIcon className="h-6 w-6 text-white" />
@@ -354,7 +356,34 @@ export default function App() {
               </p>
             </div>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <nav aria-label="MediMind views" className="flex items-center gap-2">
+              <button
+                type="button"
+                aria-pressed={view === "chat"}
+                onClick={() => setView("chat")}
+                className={`min-h-11 rounded-full px-3.5 text-xs font-semibold transition ${
+                  view === "chat"
+                    ? "bg-white text-brand-950"
+                    : "border border-white/20 bg-white/10 text-white hover:bg-white/20"
+                }`}
+              >
+                Chat
+              </button>
+              <button
+                type="button"
+                aria-pressed={view === "directory"}
+                onClick={() => setView("directory")}
+                className={`min-h-11 rounded-full px-3.5 text-xs font-semibold transition ${
+                  view === "directory"
+                    ? "bg-white text-brand-950"
+                    : "border border-white/20 bg-white/10 text-white hover:bg-white/20"
+                }`}
+              >
+                <span className="sm:hidden">Directory</span>
+                <span className="hidden sm:inline">Medicine directory</span>
+              </button>
+            </nav>
             <p
               className="flex items-center gap-2 rounded-full border border-white/20 bg-white/10 px-3.5 py-1.5 text-xs font-semibold"
               role="status"
@@ -377,10 +406,11 @@ export default function App() {
               Medicine questions, answered with care.
             </h1>
             <p className="mt-4 max-w-[42ch] text-[15px] leading-relaxed text-slate-600">
-              MediMind is being built to explain medicines sold in India
-              from reviewed sources, in plain language. Until that
-              database is populated, it says so plainly instead of
-              inventing facts.
+              MediMind explains medicines from reviewed sources, in plain
+              language. Search the directory for identity-verified
+              medicines, or ask a general question in chat. When no
+              verified record exists, it says so instead of inventing
+              facts.
             </p>
           </section>
 
@@ -448,6 +478,9 @@ export default function App() {
           </section>
         </aside>
 
+        {view === "directory" ? (
+          <MedicineDirectory />
+        ) : (
         <section
           aria-labelledby="chat-heading"
           className="order-1 flex h-[calc(100dvh-168px)] min-h-[480px] flex-col overflow-hidden rounded-[28px] border border-slate-200/80 bg-white shadow-panel lg:order-2 lg:h-full lg:min-h-0"
@@ -673,13 +706,16 @@ export default function App() {
             </p>
           </form>
         </section>
+        )}
       </main>
 
       <footer className="mx-auto w-full max-w-6xl px-4 pb-8">
         <p className="mx-auto max-w-2xl text-center text-xs leading-relaxed text-slate-500">
-          MediMind AI · Phase 1 foundation demo. Responses are placeholders
-          until the verified medicine database is populated. For education
-          only, not medical advice.
+          MediMind AI · Educational information from reviewed sources.
+          Identity-verified medicines appear in the directory; clinical
+          information appears only when published and verified. Not
+          medical advice: consult a clinician or pharmacist for personal
+          guidance.
         </p>
       </footer>
     </div>

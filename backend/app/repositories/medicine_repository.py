@@ -831,7 +831,12 @@ class MedicineRepository:
                     ).execute().data or []
                 )
                 if inserted_link:
-                    created["medicine_ingredients"].append(str(inserted_link[0]["id"]))
+                    # medicine_ingredients has a composite
+                    # (medicine_id, ingredient_id) key and no surrogate id,
+                    # so the returned row carries no "id" to track here.
+                    # Compensation deletes this medicine's links by
+                    # medicine_id (see _compensate_staging).
+                    pass
 
             source_ids: list[str] = []
             source_jurisdictions: list[str] = []
@@ -950,10 +955,26 @@ class MedicineRepository:
             )
 
     def _compensate_staging(self, created: dict, medicine_id: str | None) -> None:
-        for table in (
-            "medicine_claims", "medicine_sources", "medicine_ingredients",
-            "medicine_brands", "ingredients",
-        ):
+        for table in ("medicine_claims", "medicine_sources"):
+            for row_id in reversed(created.get(table, [])):
+                self._delete_row_best_effort(table, row_id)
+        if medicine_id:
+            # medicine_ingredients rows have no surrogate id (composite
+            # medicine_id + ingredient_id key): remove this medicine's
+            # links by medicine_id before deleting ingredient entities.
+            try:
+                (
+                    self._client.table("medicine_ingredients")
+                    .delete()
+                    .eq("medicine_id", medicine_id)
+                    .execute()
+                )
+            except Exception as exc:  # compensation must never mask the cause
+                logger.warning(
+                    "staging compensation delete failed for medicine_ingredients %s: %s",
+                    medicine_id, type(exc).__name__,
+                )
+        for table in ("medicine_brands", "ingredients"):
             for row_id in reversed(created.get(table, [])):
                 self._delete_row_best_effort(table, row_id)
         if medicine_id:

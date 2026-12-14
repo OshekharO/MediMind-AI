@@ -21,6 +21,7 @@ from app.admin.clinical_router import clinical_router
 from app.admin.publication_router import publication_router
 from app.admin.review_router import review_router, sources_router
 from app.admin.router import router as admin_router
+from app.public_router import public_router
 from app.ai.safety_engine import DISCLAIMER
 from app.config import get_settings
 from app.schemas import ChatRequest, ChatResponse, HealthResponse, InfoResponse
@@ -218,6 +219,8 @@ app.include_router(publication_router)
 # Phase 4.9 evidence artifact API (same fail-closed posture).
 app.include_router(artifacts_router)
 app.include_router(item_artifacts_router)
+# Phase 4.36 public verified-identity directory (read-only, no auth).
+app.include_router(public_router)
 
 
 @app.exception_handler(Exception)

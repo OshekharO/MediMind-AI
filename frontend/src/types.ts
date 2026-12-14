@@ -28,3 +28,47 @@ export interface HealthResponse {
   };
   auth_configured: boolean;
 }
+
+export interface PublicIngredient {
+  name: string;
+  strength_text: string | null;
+}
+
+export interface PublicSourceAttribution {
+  source_id: string | null;
+  title: string | null;
+  publisher: string | null;
+  reference_identifier: string | null;
+}
+
+export interface PublicClaim {
+  claim_type: string;
+  claim_text: string;
+  source_reference: string | null;
+}
+
+export interface PublicMedicineSummary {
+  id: string;
+  generic_name: string;
+  strength_text: string | null;
+  dosage_form: string | null;
+  route_of_admin: string | null;
+  jurisdiction: string;
+  regulatory_status: string;
+  manufacturer: string | null;
+  ingredients: PublicIngredient[];
+  source: PublicSourceAttribution | null;
+  published_claims_count: number;
+  clinical_status: "available" | "unavailable";
+}
+
+export interface PublicMedicineDetail extends PublicMedicineSummary {
+  claims: PublicClaim[];
+}
+
+export interface PublicMedicineList {
+  total: number;
+  limit: number;
+  offset: number;
+  items: PublicMedicineSummary[];
+}

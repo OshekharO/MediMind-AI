@@ -1,4 +1,9 @@
-import type { ChatResponse, HealthResponse } from "./types";
+import type {
+  ChatResponse,
+  HealthResponse,
+  PublicMedicineDetail,
+  PublicMedicineList,
+} from "./types";
 
 // Browser-safe configuration only: VITE_ variables are public by design.
 // The service role key and database URL must never be added here.
@@ -74,4 +79,47 @@ export async function fetchHealth(): Promise<HealthResponse> {
     throw new Error(`Health check failed (${response.status})`);
   }
   return (await response.json()) as HealthResponse;
+}
+
+export async function fetchPublicMedicines(params: {
+  q?: string;
+  jurisdiction?: string | null;
+  limit?: number;
+  offset?: number;
+}): Promise<PublicMedicineList> {
+  const search = new URLSearchParams();
+  if (params.q && params.q.trim()) search.set("q", params.q.trim());
+  if (params.jurisdiction) search.set("jurisdiction", params.jurisdiction);
+  search.set("limit", String(params.limit ?? 25));
+  search.set("offset", String(params.offset ?? 0));
+  const response = await fetchWithTimeout(
+    `/api/public/medicines?${search.toString()}`,
+    { method: "GET" },
+    15000,
+  );
+  if (!response.ok) {
+    throw new Error(
+      `The medicine directory returned an error (${response.status}). Please try again.`,
+    );
+  }
+  return (await response.json()) as PublicMedicineList;
+}
+
+export async function fetchPublicMedicine(
+  medicineId: string,
+): Promise<PublicMedicineDetail> {
+  const response = await fetchWithTimeout(
+    `/api/public/medicines/${encodeURIComponent(medicineId)}`,
+    { method: "GET" },
+    15000,
+  );
+  if (response.status === 404) {
+    throw new Error("This medicine is not in the public directory.");
+  }
+  if (!response.ok) {
+    throw new Error(
+      `The medicine directory returned an error (${response.status}). Please try again.`,
+    );
+  }
+  return (await response.json()) as PublicMedicineDetail;
 }
