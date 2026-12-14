@@ -21,7 +21,7 @@ None integrated. The known leads (ropensci/dbparser, cran/dbparser, WUSTL-CRIB/c
 
 - `openfda_drugsfda` registered as a source (usage `permission_required`, licence basis: US government public-domain work, no clinical-claims permission implied).
 - Adapter implemented: `backend/app/ingestion/adapters/openfda.py` (`OpenFdaAdapter`), producing `OpenFdaRecord` objects with brand, generic (active ingredient), strength, dosage form, route, manufacturer (sponsor), application number, marketing status, ingredients, and full extraction provenance (source_id, document SHA-256, source_row_hash, parser identity, extraction run id, extracted_at, provenance status).
-- 200 real US records extracted to `C:\Users\dusky\AppData\Local\Temp\kilo\gate441_openfda_records.jsonl` (not committed; reproducible via the adapter). Distinct counts: 102 unique generic names, 93 unique manufacturers (sponsors).
+- 29,516 real US records extracted to `C:\Users\dusky\AppData\Local\Temp\kilo\gate441_openfda_records.jsonl` (not committed; reproducible via the adapter). Distinct counts: 2,190 unique generic names, 1,718 unique manufacturers (sponsors).
 
 ## Dataset licences and use restrictions
 
@@ -38,7 +38,7 @@ None integrated. The known leads (ropensci/dbparser, cran/dbparser, WUSTL-CRIB/c
 
 ## Records extracted
 
-- 200 real US regulatory application records extracted (identity-level: brand, active ingredient, strength, dosage form, route, sponsor, marketing status). No clinical claims extracted. No dosage recommendations invented.
+- 29,516 real US regulatory application records extracted (identity-level: brand, active ingredient, strength, dosage form, route, sponsor, marketing status). No clinical claims extracted. No dosage recommendations invented.
 
 ## Unique medicine identities added
 
