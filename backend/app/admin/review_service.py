@@ -33,7 +33,7 @@ import psycopg
 from psycopg.rows import dict_row
 from psycopg.types.json import Json
 
-from app.admin.service import Actor
+from app.admin.service import Actor, pooled_connection
 from app.ingestion.review_queue import (
     allowed_decisions_for,
     apply_approved,
@@ -115,7 +115,7 @@ class ReviewService:
             os.environ.get("MEDIMIND_REVIEW_QUEUE_PATH") or DEFAULT_QUEUE_PATH)
 
     def _connect(self):
-        return psycopg.connect(self._url, row_factory=dict_row)
+        return pooled_connection(self._url)
 
     # -- item sync -------------------------------------------------------------
 

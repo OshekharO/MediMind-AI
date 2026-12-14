@@ -38,6 +38,8 @@ from typing import Protocol
 import psycopg
 from psycopg.rows import dict_row
 
+from app.db_pool import pooled_connection
+
 DEFAULT_MAX_BYTES = 25 * 1024 * 1024
 _KEY_RE = re.compile(r"^artifacts/[0-9a-f]{64}/[0-9a-f-]{36}$")
 _SHA_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -404,7 +406,7 @@ class ArtifactService:
         self.max_bytes = max_bytes
 
     def _connect(self):
-        return psycopg.connect(self.database_url, row_factory=dict_row)
+        return pooled_connection(self.database_url)
 
     @staticmethod
     def _event(cur, artifact_id, actor_id, event_type: str, detail: dict) -> None:

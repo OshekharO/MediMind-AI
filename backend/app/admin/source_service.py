@@ -28,6 +28,7 @@ Nothing here fetches URLs, uploads, verifies, or publishes anything.
 import psycopg
 from psycopg.rows import dict_row
 
+from app.db_pool import pooled_connection
 from app.ingestion.source_registry import DOCUMENT_SHA256_TO_SOURCE, get_source, list_sources
 from app.ingestion.staging_gate import (
     SUPPORTED_PARSER_FORMATS,
@@ -64,7 +65,7 @@ class SourceService:
         self._url = database_url
 
     def _connect(self):
-        return psycopg.connect(self._url, row_factory=dict_row)
+        return pooled_connection(self._url)
 
     # -- registry reads -------------------------------------------------------
 

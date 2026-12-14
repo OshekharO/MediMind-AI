@@ -23,6 +23,9 @@ pytestmark = pytest.mark.skipif(
 ROOT = Path(__file__).resolve().parents[2]
 MIGRATION_47 = ROOT / "supabase" / "migrations" / "20261212220000_phase47_admin_auth.sql"
 MIGRATION_48 = ROOT / "supabase" / "migrations" / "20261212230000_phase48_review_workflow.sql"
+MIGRATION_49 = ROOT / "supabase" / "migrations" / "20261212240000_phase49_evidence_artifacts.sql"
+MIGRATION_410 = ROOT / "supabase" / "migrations" / "20261212260000_phase410_artifact_lifecycle.sql"
+MIGRATION_412 = ROOT / "supabase" / "migrations" / "20261212270000_phase412_source_registry_provenance.sql"
 NLEM_PDF = ROOT / "backend" / "var" / "source_documents" / "nlem" / "cdsco-nlem-2022.pdf"
 ORIGIN = {"Origin": "http://localhost:5173"}
 SUPER_PW = "SuperAdmin-Horse-9!"
@@ -132,8 +135,41 @@ def clean(service, review_service):
                 " public.admin_invitations, public.admin_user_roles, public.admin_users,"
                 " public.admin_audit_logs cascade"
             )
+    _reset_sources_registry()
     review_service.sync_items(_synthetic_items())
     yield
+
+
+def _reset_sources_registry():
+    """Hermetic source-registry state for this module (Phase 4.31).
+
+    Other test modules share this disposable DB, and one reseeds
+    public.sources with a single synthetic row after a truncate cascade.
+    SourceService treats any non-empty DB registry as authoritative, so
+    that leak otherwise makes /api/admin/sources return 1 row here.
+    Reset to the canonical code registry (mirrors the Phase 4.23 reset).
+    No-op when the table does not exist yet (fresh DB: the service falls
+    back to the code registry, which is exactly these 23 rows).
+    """
+    from app.ingestion.source_registry import list_sources
+
+    with psycopg.connect(DSN, autocommit=True) as conn:
+        with conn.cursor() as cur:
+            cur.execute("select to_regclass('public.sources')")
+            if cur.fetchone()[0] is None:
+                return
+            cur.execute("truncate public.sources cascade")
+            for d in list_sources():
+                cur.execute(
+                    "insert into public.sources"
+                    " (source_id, display_name, publisher, jurisdiction, source_type,"
+                    "  usage, licence_basis, formats, homepage, canonical_url, notes)"
+                    " values (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)"
+                    " on conflict (source_id) do nothing",
+                    (d.source_id, d.display_name, d.publisher, d.jurisdiction,
+                     d.source_type, d.usage, d.licence_basis, list(d.formats),
+                     d.homepage, d.homepage, d.notes),
+                )
 
 
 @pytest.fixture()
@@ -249,6 +285,36 @@ def test_sources_registry_readonly(app_client, service):
     body = resp.json()
     assert body["total"] == 23
     assert any(s["source_id"] == "pib_pmbjp" and s["usage"] == "supported" for s in body["sources"])
+
+
+def test_sources_registry_reset_recovers_from_single_synthetic_row(app_client, service):
+    """Phase 4.31 regression: a leaked single-row registry must not shrink
+    the endpoint. Simulates the cross-module leak (one synthetic row left
+    by an earlier module), re-runs this module's reset helper, and pins
+    the canonical 23-row registry."""
+    with psycopg.connect(DSN, autocommit=True) as conn:
+        with conn.cursor() as cur:
+            cur.execute("select to_regclass('public.sources')")
+            if cur.fetchone()[0] is None:
+                # Fresh disposable DB where no earlier module created the
+                # registry table yet: apply its real migrations first
+                # (4.9 creates evidence_artifacts, which 4.12 alters).
+                cur.execute(MIGRATION_49.read_text(encoding="utf-8"))
+                cur.execute(MIGRATION_410.read_text(encoding="utf-8"))
+                cur.execute(MIGRATION_412.read_text(encoding="utf-8"))
+            cur.execute("truncate public.sources cascade")
+            cur.execute(
+                "insert into public.sources"
+                " (source_id, display_name, publisher, jurisdiction, source_type, usage)"
+                " values ('pib_pmbjp', 'Synthetic leaked row',"
+                "  'Press Information Bureau, Government of India', 'IN', 'regulator', 'supported')"
+            )
+    _reset_sources_registry()
+    _actors(app_client, service)
+    resp = app_client.get("/api/admin/sources")
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["total"] == 23
     assert any(s["source_id"] == "dailymed_spl" and s["jurisdiction"] == "US" for s in body["sources"])
     assert all(s["usage"] != "supported" for s in body["eligibility_blockers"])
 

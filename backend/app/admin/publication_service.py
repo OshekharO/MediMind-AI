@@ -34,7 +34,7 @@ import psycopg
 from psycopg.rows import dict_row
 from psycopg.types.json import Json
 
-from app.admin.service import Actor
+from app.admin.service import Actor, pooled_connection
 from app.ingestion.staging_gate import KNOWN_JURISDICTIONS
 
 PUBLISH_PERMISSION = "review.publish"
@@ -490,7 +490,7 @@ class PublicationService:
         self._url = database_url
 
     def _connect(self):
-        return psycopg.connect(self._url, row_factory=dict_row)
+        return pooled_connection(self._url)
 
     # -- helpers ---------------------------------------------------------------
 

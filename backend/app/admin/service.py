@@ -36,6 +36,7 @@ from app.admin.security import (
     verify_against_dummy,
     verify_password,
 )
+from app.db_pool import pooled_connection
 
 GENERIC_LOGIN_FAILURE = "Invalid email or password."
 GENERIC_TOKEN_FAILURE = "The provided token is invalid or has expired."
@@ -103,7 +104,7 @@ class AdminAuthService:
         self._reset_ttl = timedelta(hours=reset_ttl_hours)
 
     def _connect(self):
-        return psycopg.connect(self._url, row_factory=dict_row)
+        return pooled_connection(self._url)
 
     # -- internal helpers (cursor-scoped) -----------------------------------
 
