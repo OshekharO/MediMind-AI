@@ -2,9 +2,10 @@ export interface ChatMessage {
   id: string;
   role: "user" | "assistant";
   content: string;
-  /** Local time the message was shown, e.g. "4:32 pm". */
   time?: string;
   emergencyNotice?: string;
+  medicines?: PublicMedicineSummary[];
+  followUps?: string[];
 }
 
 export interface ChatResponse {

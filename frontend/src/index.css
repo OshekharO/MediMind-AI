@@ -42,6 +42,11 @@
   --shadow-lift: 0 10px 30px -12px rgb(6 40 45 / 0.18);
 }
 
+
+/* Dark theme (toggled via .dark on <html>) */
+.dark body { background: #0a1612; color: #d8e6e0; }
+.dark ::selection { background: #238a72; color: #e9f1ee; }
+
 @layer base {
   body {
     @apply bg-mist font-sans text-slate-800 antialiased;

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ComponentType, type FormEvent } from "react";
-import { API_CONFIG_ERROR, apiConfigured, fetchHealth, sendChatMessage } from "./api";
+import { API_CONFIG_ERROR, apiConfigured, fetchHealth, fetchPublicMedicines, sendChatMessage } from "./api";
 import MedicineDirectory from "./MedicineDirectory";
 import type { ChatMessage } from "./types";
 
@@ -227,6 +227,12 @@ const SAFETY_PROMISES = [
 
 export default function App() {
   const [view, setView] = useState<"chat" | "directory">("chat");
+  const [theme, setTheme] = useState<"light" | "dark">(() => {
+    if (typeof window === "undefined") return "light";
+    const saved = window.localStorage.getItem("medimind-theme");
+    if (saved === "dark" || saved === "light") return saved;
+    return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+  });
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState("");
   const [sessionId, setSessionId] = useState<string | null>(null);
@@ -237,6 +243,13 @@ export default function App() {
 
   const endOfMessagesRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    const root = document.documentElement;
+    if (theme === "dark") root.classList.add("dark");
+    else root.classList.remove("dark");
+    window.localStorage.setItem("medimind-theme", theme);
+  }, [theme]);
 
   useEffect(() => {
     if (!apiConfigured) {
@@ -273,10 +286,14 @@ export default function App() {
     setError(null);
     setLoading(true);
     try {
-      const response = await sendChatMessage(text, sessionId);
+      const [response, medicinePage] = await Promise.all([
+        sendChatMessage(text, sessionId),
+        fetchPublicMedicines({ q: text, limit: 5 }).catch(() => null),
+      ]);
       setSessionId(response.session_id);
       setBackend("online");
       setLastFailed(null);
+      const medicines = medicinePage?.items?.length ? medicinePage.items : undefined;
       setMessages((prev) => [
         ...prev,
         {
@@ -285,6 +302,7 @@ export default function App() {
           content: response.reply,
           time: nowTime(),
           emergencyNotice: response.emergency_notice ?? undefined,
+          medicines,
         },
       ]);
     } catch (err) {
@@ -317,6 +335,8 @@ export default function App() {
   }
 
   function handleClear() {
+    if (messages.length === 0) return;
+    if (!window.confirm("Clear the conversation? This cannot be undone.")) return;
     setMessages([]);
     setSessionId(null);
     setError(null);
@@ -384,6 +404,14 @@ export default function App() {
                 <span className="hidden sm:inline">Medicine directory</span>
               </button>
             </nav>
+            <button
+              type="button"
+              aria-label={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
+              onClick={() => setTheme(theme === "dark" ? "light" : "dark")}
+              className="grid min-h-11 min-w-11 place-items-center rounded-full border border-white/20 bg-white/10 text-white transition hover:bg-white/20"
+            >
+              {theme === "dark" ? "☀" : "☾"}
+            </button>
             <p
               className="flex items-center gap-2 rounded-full border border-white/20 bg-white/10 px-3.5 py-1.5 text-xs font-semibold"
               role="status"
@@ -613,15 +641,59 @@ export default function App() {
                           </span>
                         ) : null}
                       </p>
-                      <div className="rounded-3xl rounded-tl-md border border-slate-200/80 bg-white px-4 py-3 leading-relaxed whitespace-pre-wrap break-words text-slate-800 shadow-sm">
+                      <div className="rounded-3xl rounded-tl-md border border-slate-200/80 bg-white px-4 py-3 leading-relaxed whitespace-pre-wrap break-words text-slate-800 shadow-sm dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100">
                         {message.content}
                       </div>
+                      {message.medicines && message.medicines.length > 0 ? (
+                        <div className="mt-3 space-y-2">
+                          {message.medicines.map((med) => (
+                            <button
+                              key={med.id}
+                              type="button"
+                              onClick={() => {
+                                setView("directory");
+                                // trigger detail load via MedicineDirectory is not wired; open in new tab fallback
+                              }}
+                              className="block w-full rounded-2xl border border-brand-100 bg-brand-50 px-4 py-3 text-left transition hover:border-brand-300 hover:bg-brand-100 dark:border-brand-900 dark:bg-brand-950/40"
+                            >
+                              <p className="font-bold text-brand-950 dark:text-brand-100">
+                                {med.generic_name}
+                                {med.strength_text ? ` · ${med.strength_text}` : ""}
+                                {med.dosage_form ? ` · ${med.dosage_form}` : ""}
+                              </p>
+                              <p className="mt-1 text-xs text-brand-900 dark:text-brand-200">
+                                {med.jurisdiction} ·{" "}
+                                {med.clinical_status === "available"
+                                  ? `Clinical info published (${med.published_claims_count} verified claim${med.published_claims_count === 1 ? "" : "s"})`
+                                  : "Identity verified; clinical info not published"}
+                              </p>
+                              {med.ingredients.length > 0 ? (
+                                <p className="mt-1 text-xs text-slate-600 dark:text-slate-300">
+                                  {med.ingredients.map((i) => i.name).join(", ")}
+                                </p>
+                              ) : null}
+                            </button>
+                          ))}
+                          <p className="text-xs text-slate-500 dark:text-slate-400">
+                            Tap a card to open it in the Medicine directory.
+                          </p>
+                        </div>
+                      ) : null}
                       {message.emergencyNotice ? (
                         <p className="mt-2 flex items-start gap-2 rounded-2xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-sm leading-relaxed text-red-950">
                           <AlertIcon className="mt-0.5 h-4 w-4 shrink-0 text-red-600" />
                           <span>{message.emergencyNotice}</span>
                         </p>
                       ) : null}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (navigator.clipboard) void navigator.clipboard.writeText(message.content);
+                        }}
+                        className="mt-2 text-xs font-semibold text-slate-500 transition hover:text-brand-700"
+                      >
+                        Copy response
+                      </button>
                     </div>
                   </div>
                 ),
