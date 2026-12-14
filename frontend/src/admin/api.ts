@@ -118,17 +118,29 @@ export function hasPermission(me: AdminMe | null, permission: string): boolean {
 export function formatDateTime(value: unknown): string {
   if (value === null || value === undefined || value === "") return "—";
   const s = String(value);
-  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) {
-    const [y, m, d] = s.split("-").map(Number);
-    return new Intl.DateTimeFormat(undefined, { dateStyle: "medium" }).format(new Date(y, m - 1, d));
+  try {
+    if (/^\d{4}-\d{2}-\d{2}$/.test(s)) {
+      const [y, m, d] = s.split("-").map(Number);
+      return new Intl.DateTimeFormat(undefined, { dateStyle: "medium" }).format(new Date(y, m - 1, d));
+    }
+    const date = new Date(s);
+    if (Number.isNaN(date.getTime())) return s;
+    // Explicit components, not dateStyle/timeStyle: combining timeZoneName
+    // with dateStyle/timeStyle throws "Invalid option : option" in current
+    // V8/WebKit engines, which unmounted admin views (white page) wherever
+    // timestamps rendered. The catch below guarantees this formatter can
+    // never throw into a render pass.
+    return new Intl.DateTimeFormat(undefined, {
+      year: "numeric",
+      month: "short",
+      day: "numeric",
+      hour: "numeric",
+      minute: "2-digit",
+      timeZoneName: "short",
+    }).format(date);
+  } catch {
+    return s;
   }
-  const date = new Date(s);
-  if (Number.isNaN(date.getTime())) return s;
-  return new Intl.DateTimeFormat(undefined, {
-    dateStyle: "medium",
-    timeStyle: "short",
-    timeZoneName: "short",
-  }).format(date);
 }
 
 // --- Phase 4.8 hosted identity-review API -------------------------------------
