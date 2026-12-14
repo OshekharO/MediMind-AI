@@ -10,6 +10,7 @@ import ArtifactsView from "./ArtifactsView";
 import AuditLogsView from "./AuditLogsView";
 import { ClinicalClaimsView } from "./ClinicalClaimsView";
 import { PublicationView } from "./PublicationView";
+import { IdentityCandidatesView } from "./IdentityCandidatesView";
 import UsersView from "./UsersView";
 import {
   fetchArtifactBlob,
@@ -40,7 +41,7 @@ import {
 } from "./api";
 
 type ViewId =
-  | "overview" | "users" | "sources" | "artifacts" | "clinical" | "publication" | "proposals" | "conflicts"
+  | "overview" | "users" | "sources" | "artifacts" | "clinical" | "publication" | "identity-candidates" | "proposals" | "conflicts"
   | "duplicates" | "nonmedicine" | "unresolved" | "history" | "qa" | "audit";
 
 const NAV: Array<{ id: ViewId; label: string; permissions: string[] }> = [
@@ -50,6 +51,7 @@ const NAV: Array<{ id: ViewId; label: string; permissions: string[] }> = [
   { id: "artifacts", label: "Evidence & Storage", permissions: ["records.view"] },
   { id: "clinical", label: "Clinical Review", permissions: ["records.view"] },
   { id: "publication", label: "Publication", permissions: ["review.publish"] },
+  { id: "identity-candidates", label: "Identity Verification", permissions: ["review.identity.decide", "records.view"] },
   { id: "proposals", label: "Identity Proposals", permissions: ["records.view"] },
   { id: "conflicts", label: "Conflict Review", permissions: ["records.view"] },
   { id: "duplicates", label: "Duplicate Review", permissions: ["records.view"] },
@@ -183,6 +185,7 @@ export default function Dashboard({ me, onLogout, onRefreshSession, initialView 
           {effectiveView === "artifacts" && <ArtifactsView me={me} />}
           {effectiveView === "clinical" && <ClinicalClaimsView me={me} />}
           {effectiveView === "publication" && <PublicationView me={me} />}
+          {effectiveView === "identity-candidates" && <IdentityCandidatesView me={me} />}
           {effectiveView === "audit" && <AuditLogsView />}
           {TYPE_BY_VIEW[effectiveView] && !selectedId && (
             <ReviewListView

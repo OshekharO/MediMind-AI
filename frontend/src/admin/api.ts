@@ -343,6 +343,93 @@ export function verifyMedicineIdentity(
   );
 }
 
+// Phase 4.32: deterministic identity-match candidates + batch verification.
+// Readiness/classification are always computed server-side; the client
+// only selects medicine ids for the reviewer-confirmed batch.
+export interface IdentityCandidateSummary {
+  medicine_id: string;
+  generic_name: string | null;
+  strength_text: string | null;
+  dosage_form: string | null;
+  jurisdiction: string | null;
+  verification_status: string | null;
+  classification: string;
+  ready_for_batch: boolean;
+  reasons: string[];
+  reference_identifier: string | null;
+  source_hash: string | null;
+}
+
+export interface IdentityCandidatesResponse {
+  jurisdiction: string;
+  algorithm: string;
+  population_total: number;
+  ready_total: number;
+  counts_by_classification: Record<string, number>;
+  filtered_total: number;
+  items: IdentityCandidateSummary[];
+}
+
+export interface IdentityCandidateDetail {
+  medicine_id: string;
+  generic_name: string | null;
+  strength_text: string | null;
+  dosage_form: string | null;
+  classification: string;
+  ready_for_batch: boolean;
+  reasons: string[];
+  comparison: Record<string, unknown>;
+  evidence: Record<string, unknown>;
+  algorithm: string;
+  medicine: Record<string, unknown>;
+  sources: Array<Record<string, unknown>>;
+  linked_items: Array<{
+    item_id: string;
+    item_type: string;
+    latest_decision: string | null;
+    display: Record<string, unknown> | null;
+  }>;
+}
+
+export interface IdentityBatchResult {
+  verified_count: number;
+  skipped_count: number;
+  verified: Array<{ medicine_id: string; classification: string; evidence_reference: string }>;
+  skipped: Array<{ medicine_id: string; classification: string | null; reason: string }>;
+  algorithm: string;
+}
+
+export function fetchIdentityCandidates(params: {
+  jurisdiction?: string;
+  readiness?: string;
+  classification?: string;
+  search?: string;
+  limit?: number;
+  offset?: number;
+}): Promise<IdentityCandidatesResponse> {
+  const query = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== undefined && value !== "") query.set(key, String(value));
+  }
+  return jget(`/api/admin/review/identity-candidates?${query.toString()}`);
+}
+
+export function fetchIdentityCandidateDetail(
+  medicineId: string,
+): Promise<IdentityCandidateDetail> {
+  return jget(`/api/admin/review/identity-candidates/${encodeURIComponent(medicineId)}`);
+}
+
+export function verifyIdentityBatch(
+  medicineIds: string[],
+  rationale: string,
+): Promise<IdentityBatchResult> {
+  return jpost("/api/admin/review/identity-verifications/batch", {
+    medicine_ids: medicineIds,
+    rationale,
+  });
+}
+
 export function fetchSources(): Promise<SourcesResponse> {
   return jget("/api/admin/sources");
 }

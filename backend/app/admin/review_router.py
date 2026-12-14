@@ -209,6 +209,61 @@ def verify_medicine_identity(medicine_id: str, payload: IdentityVerificationRequ
         raise HTTPException(status_code=422, detail=str(exc))
 
 
+IDENTITY_JURISDICTIONS = {"IN", "US", "GB", "EU", "GLOBAL"}
+
+
+@review_router.get("/identity-candidates")
+def identity_candidates(jurisdiction: str = "IN", readiness: str | None = None,
+                        classification: str | None = None, search: str | None = None,
+                        limit: int = 25, offset: int = 0,
+                        actor: Actor = Depends(require_permission("records.view")),
+                        service: ReviewService = Depends(get_review_service)) -> dict:
+    """Phase 4.32: deterministic exact-match candidate queue (read-only)."""
+    if jurisdiction not in IDENTITY_JURISDICTIONS:
+        raise HTTPException(status_code=422, detail="unsupported jurisdiction")
+    if readiness not in (None, "ready", "blocked"):
+        raise HTTPException(status_code=422, detail="readiness must be 'ready' or 'blocked'")
+    if not 1 <= limit <= 100 or offset < 0:
+        raise HTTPException(status_code=422, detail="limit must be 1..100 and offset >= 0")
+    return service.identity_candidates(
+        jurisdiction=jurisdiction, readiness=readiness,
+        classification=classification, search=search, limit=limit, offset=offset)
+
+
+@review_router.get("/identity-candidates/{medicine_id}")
+def identity_candidate_detail(medicine_id: str,
+                              actor: Actor = Depends(require_permission("records.view")),
+                              service: ReviewService = Depends(get_review_service)) -> dict:
+    """Phase 4.32: side-by-side record vs source-row comparison (read-only)."""
+    try:
+        return service.identity_candidate_detail(medicine_id)
+    except ReviewNotFound:
+        raise HTTPException(status_code=404, detail="Medicine not found.")
+
+
+class IdentityBatchVerificationRequest(BaseModel):
+    # Deliberately no actor/reviewer/status/classification fields: the actor
+    # is always the session, and readiness is re-classified server-side.
+    medicine_ids: list[str] = Field(min_length=1, max_length=100)
+    rationale: str = Field(min_length=3, max_length=2000)
+
+
+@review_router.post("/identity-verifications/batch")
+def verify_identity_batch(payload: IdentityBatchVerificationRequest, request: Request,
+                          actor: Actor = Depends(require_permission("review.identity.decide")),
+                          _: Actor = Depends(csrf_protect),
+                          service: ReviewService = Depends(get_review_service)) -> dict:
+    """Phase 4.32: batch identity verification of reviewer-selected,
+    server-classified exact-match candidates. Identity only — never
+    publication, claim/source verification, or regulatory upgrade."""
+    try:
+        return service.verify_identity_batch(
+            actor, payload.medicine_ids, payload.rationale,
+            correlation_id=_correlation_id(request))
+    except ReviewValidationFailed as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+
 class SyncRequest(BaseModel):
     dry_run: bool = False
     expected_count: int | None = Field(default=None, ge=0)

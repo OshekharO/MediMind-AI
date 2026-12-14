@@ -33,6 +33,12 @@ import psycopg
 from psycopg.rows import dict_row
 from psycopg.types.json import Json
 
+from app.admin.identity_matching import (
+    ALGORITHM_VERSION as IDENTITY_ALGORITHM_VERSION,
+)
+from app.admin.identity_matching import (
+    classify_medicine,
+)
 from app.admin.service import Actor, pooled_connection
 from app.ingestion.review_queue import (
     allowed_decisions_for,
@@ -638,6 +644,244 @@ class ReviewService:
             "verified_by": actor.email,
             "jurisdiction": row["country_code"],
             "evidence_reference": evidence_ref,
+        }
+
+    # -- identity candidates (Phase 4.32) ---------------------------------------
+
+    _CANDIDATE_MEDICINE_COLS = (
+        "id, generic_name, normalized_name, strength_text, dosage_form,"
+        " route_of_admin, country_code, regulatory_status, verification_status"
+    )
+    _CANDIDATE_SOURCE_COLS = (
+        "medicine_id, source_id, title, publisher, jurisdiction,"
+        " reference_identifier, source_hash, source_row_hash, artifact_id,"
+        " parser_name, parser_version, licence_status, verification_status,"
+        " original_text"
+    )
+
+    def _load_candidate_inputs(self, cur, *, jurisdiction=None, medicine_ids=None):
+        """Load medicines + source rows + linked items + latest decisions."""
+        if medicine_ids is not None:
+            cur.execute(
+                f"select {self._CANDIDATE_MEDICINE_COLS} from public.medicines where id = any(%s)",
+                (list(medicine_ids),),
+            )
+        else:
+            cur.execute(
+                f"select {self._CANDIDATE_MEDICINE_COLS} from public.medicines"
+                " where country_code = %s",
+                (jurisdiction,),
+            )
+        medicines = cur.fetchall()
+        if not medicines:
+            return medicines, {}, ({}, {})
+        med_ids = [m["id"] for m in medicines]
+        cur.execute(
+            f"select {self._CANDIDATE_SOURCE_COLS} from public.medicine_sources"
+            " where medicine_id = any(%s)",
+            (med_ids,),
+        )
+        sources_by_med = {}
+        for row in cur.fetchall():
+            sources_by_med.setdefault(str(row["medicine_id"]), []).append(row)
+        refs = sorted({s["reference_identifier"] for rows in sources_by_med.values()
+                       for s in rows if s.get("reference_identifier")})
+        items_by_ref = {}
+        if refs:
+            cur.execute(
+                "select item_id, item_type, reference_identifier, payload"
+                " from public.admin_review_items where reference_identifier = any(%s)",
+                (refs,),
+            )
+            for row in cur.fetchall():
+                items_by_ref.setdefault(row["reference_identifier"], []).append(row)
+        cur.execute(
+            "select distinct on (item_id) item_id, decision from public.admin_review_decisions"
+            " order by item_id, version desc"
+        )
+        latest = {r["item_id"]: r["decision"] for r in cur.fetchall()}
+        return medicines, sources_by_med, (items_by_ref, latest)
+
+    @staticmethod
+    def _linked_items_for(medicine_sources, items_by_ref, latest) -> list[dict]:
+        linked = []
+        for ref in {s.get("reference_identifier") for s in medicine_sources}:
+            for item in items_by_ref.get(ref, []):
+                linked.append({
+                    "item_id": item["item_id"], "item_type": item["item_type"],
+                    "payload": item["payload"] or {},
+                    "latest_decision": latest.get(item["item_id"]),
+                })
+        return linked
+
+    def identity_candidates(self, *, jurisdiction="IN", readiness=None,
+                            classification=None, search=None,
+                            limit=25, offset=0) -> dict:
+        """Phase 4.32: deterministic exact-match candidate queue.
+
+        Re-classifies the whole jurisdiction population on every call
+        (idempotent, resumable: verified records drop out as
+        already_verified). Readiness is server-computed only.
+        """
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                medicines, sources_by_med, (items_by_ref, latest) = \
+                    self._load_candidate_inputs(cur, jurisdiction=jurisdiction)
+        results = []
+        for med in medicines:
+            if search and search.casefold() not in (med.get("generic_name") or "").casefold():
+                continue
+            srcs = sources_by_med.get(str(med["id"]), [])
+            linked = self._linked_items_for(srcs, items_by_ref, latest)
+            results.append(classify_medicine(med, srcs, linked))
+        counts: dict[str, int] = {}
+        for r in results:
+            counts[r["classification"]] = counts.get(r["classification"], 0) + 1
+        ready_total = sum(1 for r in results if r["ready_for_batch"])
+        filtered = results
+        if readiness == "ready":
+            filtered = [r for r in filtered if r["ready_for_batch"]]
+        elif readiness == "blocked":
+            filtered = [r for r in filtered if not r["ready_for_batch"]]
+        if classification:
+            filtered = [r for r in filtered if r["classification"] == classification]
+        filtered.sort(key=lambda r: (not r["ready_for_batch"],
+                                     (r["generic_name"] or "").casefold(),
+                                     r["medicine_id"]))
+        page = filtered[offset:offset + limit]
+        return {
+            "jurisdiction": jurisdiction,
+            "algorithm": IDENTITY_ALGORITHM_VERSION,
+            "population_total": len(medicines),
+            "ready_total": ready_total,
+            "counts_by_classification": counts,
+            "filtered_total": len(filtered),
+            "items": [{
+                "medicine_id": r["medicine_id"],
+                "generic_name": r["generic_name"],
+                "strength_text": r["strength_text"],
+                "dosage_form": r["dosage_form"],
+                "jurisdiction": r["jurisdiction"],
+                "verification_status": r["verification_status"],
+                "classification": r["classification"],
+                "ready_for_batch": r["ready_for_batch"],
+                "reasons": r["reasons"][:4],
+                "reference_identifier": r["evidence"].get("reference_identifier"),
+                "source_hash": r["evidence"].get("source_hash"),
+            } for r in page],
+        }
+
+    def identity_candidate_detail(self, medicine_id: str) -> dict:
+        try:
+            medicine_uuid = uuid.UUID(str(medicine_id))
+        except (ValueError, TypeError):
+            raise ReviewNotFound(medicine_id) from None
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                medicines, sources_by_med, extra = self._load_candidate_inputs(
+                    cur, medicine_ids=[medicine_uuid])
+                if not medicines:
+                    raise ReviewNotFound(medicine_id)
+                med = medicines[0]
+                srcs = sources_by_med.get(str(med["id"]), [])
+                if extra:
+                    items_by_ref, latest = extra
+                    linked = self._linked_items_for(srcs, items_by_ref, latest)
+                else:
+                    linked = []
+        result = classify_medicine(med, srcs, linked)
+        return {
+            **result,
+            "medicine": {k: med.get(k) for k in (
+                "id", "generic_name", "normalized_name", "strength_text",
+                "dosage_form", "route_of_admin", "country_code",
+                "regulatory_status", "verification_status")},
+            "sources": [{
+                "source_id": s.get("source_id"), "title": s.get("title"),
+                "publisher": s.get("publisher"), "jurisdiction": s.get("jurisdiction"),
+                "reference_identifier": s.get("reference_identifier"),
+                "source_hash": s.get("source_hash"),
+                "source_row_hash": s.get("source_row_hash"),
+                "artifact_id": str(s["artifact_id"]) if s.get("artifact_id") else None,
+                "parser": (f"{s.get('parser_name')} {s.get('parser_version')}"
+                           if s.get("parser_name") else None),
+                "licence_status": s.get("licence_status"),
+                "verification_status": s.get("verification_status"),
+                "original_text": s.get("original_text"),
+            } for s in srcs],
+            "linked_items": [{
+                "item_id": it["item_id"], "item_type": it["item_type"],
+                "latest_decision": it["latest_decision"],
+                "display": (it["payload"] or {}).get("display"),
+            } for it in linked],
+        }
+
+    def verify_identity_batch(self, actor: Actor, medicine_ids, rationale: str,
+                              correlation_id: str | None = None) -> dict:
+        """Phase 4.32: batch identity verification with per-item decisions.
+
+        Every selected medicine is re-classified server-side immediately
+        before its verification; only batch-ready classes proceed. Each
+        verification is its own transaction with the same dual audit as
+        the single endpoint, so the batch is idempotent and resumable:
+        rerunning skips already-verified records with an explicit reason.
+        The reviewer rationale is recorded on every item; the
+        evidence_reference is generated server-side from the source row
+        reference, classification, and algorithm version.
+        """
+        clean = (rationale or "").strip()
+        if len(clean) < 3:
+            raise ReviewValidationFailed("a rationale is required to verify medicine identities")
+        if len(clean) > 2000:
+            raise ReviewValidationFailed("rationale is too long (max 2000 characters)")
+        if not medicine_ids or len(medicine_ids) > 100:
+            raise ReviewValidationFailed("medicine_ids must contain between 1 and 100 items")
+        seen: list[str] = []
+        for raw in medicine_ids:
+            if raw not in seen:
+                seen.append(raw)
+        verified, skipped = [], []
+        for raw in seen:
+            try:
+                medicine_uuid = uuid.UUID(str(raw))
+            except (ValueError, TypeError):
+                skipped.append({"medicine_id": str(raw), "classification": None,
+                                "reason": "malformed medicine id"})
+                continue
+            detail = None
+            try:
+                detail = self.identity_candidate_detail(str(medicine_uuid))
+            except ReviewNotFound:
+                skipped.append({"medicine_id": str(medicine_uuid), "classification": None,
+                                "reason": "medicine not found"})
+                continue
+            if not detail["ready_for_batch"]:
+                skipped.append({
+                    "medicine_id": str(medicine_uuid),
+                    "classification": detail["classification"],
+                    "reason": detail["reasons"][0] if detail["reasons"] else "not batch-ready",
+                })
+                continue
+            reference = detail["evidence"].get("reference_identifier") or "source_row"
+            evidence_ref = (
+                f"{reference} | {IDENTITY_ALGORITHM_VERSION} | {detail['classification']}"
+            )[:100]
+            try:
+                self.verify_medicine_identity(
+                    actor, str(medicine_uuid), clean, evidence_ref,
+                    correlation_id=correlation_id)
+            except IdentityVerificationConflict as exc:
+                skipped.append({"medicine_id": str(medicine_uuid),
+                                "classification": detail["classification"],
+                                "reason": str(exc)})
+                continue
+            verified.append({"medicine_id": str(medicine_uuid),
+                             "classification": detail["classification"],
+                             "evidence_reference": evidence_ref})
+        return {
+            "verified_count": len(verified), "skipped_count": len(skipped),
+            "verified": verified, "skipped": skipped,
+            "algorithm": IDENTITY_ALGORITHM_VERSION,
         }
 
     # -- evidence ------------------------------------------------------------------
