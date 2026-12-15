@@ -14,6 +14,7 @@ import MedicineReviewView from "./MedicineReviewView";
 import { IdentityCandidatesView } from "./IdentityCandidatesView";
 import InventoryView from "./InventoryView";
 import SourceDataView from "./SourceDataView";
+import AutomationView from "./AutomationView";
 import UsersView from "./UsersView";
 import {
   fetchArtifactBlob,
@@ -46,7 +47,7 @@ import {
 } from "./api";
 
 type ViewId =
-  | "overview" | "medicine-review" | "inventory" | "source-data" | "users" | "sources" | "artifacts" | "clinical" | "publication" | "identity-candidates" | "proposals" | "conflicts"
+  | "overview" | "medicine-review" | "inventory" | "source-data" | "automation" | "users" | "sources" | "artifacts" | "clinical" | "publication" | "identity-candidates" | "proposals" | "conflicts"
   | "duplicates" | "nonmedicine" | "unresolved" | "history" | "qa" | "audit";
 
 const NAV: Array<{ id: ViewId; label: string; permissions: string[] }> = [
@@ -54,6 +55,7 @@ const NAV: Array<{ id: ViewId; label: string; permissions: string[] }> = [
   { id: "medicine-review", label: "Medicine Review", permissions: ["records.view"] },
   { id: "inventory", label: "Medicine Inventory", permissions: ["records.view"] },
   { id: "source-data", label: "Source Data Explorer", permissions: ["records.view"] },
+  { id: "automation", label: "Review Automation", permissions: ["review.identity.decide", "review.publish"] },
   { id: "users", label: "Users & Admins", permissions: ["admin.users.manage"] },
   { id: "sources", label: "Sources", permissions: ["records.view"] },
   { id: "artifacts", label: "Evidence & Storage", permissions: ["records.view"] },
@@ -198,6 +200,9 @@ export default function Dashboard({ me, onLogout, onRefreshSession, initialView 
           )}
           {effectiveView === "source-data" && (
             <SourceDataView me={me} onOpenMedicine={(medicineId) => go("medicine-review", medicineId)} onOpenArtifacts={() => go("artifacts")} />
+          )}
+          {effectiveView === "automation" && (
+            <AutomationView me={me} onOpenPublication={() => go("publication")} />
           )}
           {effectiveView === "users" && <UsersView me={me} />}
           {effectiveView === "artifacts" && <ArtifactsView me={me} />}

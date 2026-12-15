@@ -1179,3 +1179,86 @@ export function fetchSourceObservations(params: {
   }
   return jget(`/api/admin/sources/observations?${query.toString()}`);
 }
+
+// --- Phase 4.53 review automation (Super Admin-assigned) -----------------------
+// Automation prepares/assigns work; it never verifies, approves or
+// publishes. Triage is Super Admin-initiated server-side.
+
+export interface AutomationReadiness {
+  totals: ReviewOverview["totals"];
+  by_jurisdiction: ReviewOverview["by_jurisdiction"];
+  regulatory_evidence: ReviewOverview["regulatory_evidence"];
+  publication: ReviewOverview["publication"];
+  claims_by_status: ReviewOverview["claims_by_status"];
+  review_workload: ReviewOverview["review_workload"];
+  queues: Record<string, string>;
+  note: string;
+}
+
+export interface TriageResult {
+  run_id: string;
+  queue: string;
+  queue_label: string;
+  initiated_by: string;
+  assignee: { id: string; email: string; assigned_now: number };
+  candidate_total: number;
+  scanned: number;
+  assigned_count: number;
+  skipped_count: number;
+  assigned_medicine_ids: string[];
+  skipped: Array<{ medicine_id: string; reason: string }>;
+  note: string;
+}
+
+export interface PublishCandidate {
+  medicine_id: string;
+  generic_name: string;
+  jurisdiction: string;
+  eligible: boolean;
+  blocked_gate_ids: string[];
+  super_admin_bypass_required: boolean;
+}
+
+export interface MedicinePacket {
+  medicine_id: string;
+  identity: {
+    generic_name: string | null;
+    jurisdiction: string | null;
+    verification_status: string | null;
+    regulatory_status: string | null;
+    is_published: boolean;
+    manufacturer: string | null;
+    strength_text: string | null;
+    dosage_form: string | null;
+  };
+  regulatory_evidence: { state?: string; reasons?: string[] } | null;
+  sources: Array<{ source_id: string | null; licence_status: string | null; verification_status: string | null }>;
+  claims_summary: Record<string, Record<string, number>> | null;
+  eligibility: { eligible: boolean; blocked_gate_ids: string[]; super_admin_bypass: boolean };
+  suggested_next_steps: string[];
+  note: string;
+}
+
+export function fetchAutomationReadiness(): Promise<AutomationReadiness> {
+  return jget("/api/admin/automation/readiness");
+}
+
+export function runAutomationTriage(payload: {
+  queue: string;
+  max_assignments: number;
+}): Promise<TriageResult> {
+  return jpost("/api/admin/automation/triage", payload);
+}
+
+export function fetchPublishCandidates(params: {
+  mode: "eligible" | "identity_only";
+  limit?: number;
+}): Promise<{ mode: string; scanned: number; returned: number; items: PublishCandidate[]; note: string }> {
+  const query = new URLSearchParams({ mode: params.mode });
+  if (params.limit) query.set("limit", String(params.limit));
+  return jget(`/api/admin/automation/publish-candidates?${query.toString()}`);
+}
+
+export function fetchMedicinePacket(medicineId: string): Promise<MedicinePacket> {
+  return jget(`/api/admin/automation/medicines/${encodeURIComponent(medicineId)}/packet`);
+}

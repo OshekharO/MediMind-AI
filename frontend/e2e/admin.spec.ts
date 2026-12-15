@@ -354,6 +354,83 @@ test("admin inventory and source-data deep routes show sign-in when unauthentica
   await expect(page.getByRole("heading", { name: "Administrator sign in" })).toBeVisible();
   await page.goto("/admin/source-data");
   await expect(page.getByRole("heading", { name: "Administrator sign in" })).toBeVisible();
+  await page.goto("/admin/automation");
+  await expect(page.getByRole("heading", { name: "Administrator sign in" })).toBeVisible();
+});
+
+// Phase 4.53: Super Admin-assigned automation view. Automation only
+// assigns/prepares; the mocked triage response mirrors the audited API.
+test("automation view runs Super Admin-assigned triage and lists candidates", async ({ page }) => {
+  const json = async (route: import("@playwright/test").Route, body: unknown) =>
+    route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) });
+  let capturedQueue: string | null = null;
+
+  await mockDashboard(page);
+  await page.route("**/api/admin/automation/readiness", async (route) => {
+    await json(route, {
+      totals: { total: 15290, published: 1274, identity_verified: 1274, rejected: 0, pending_identity: 14016, regulatory_approved: 0, manufacturers: 0 },
+      by_jurisdiction: [],
+      regulatory_evidence: {
+        by_jurisdiction_state: [{ country_code: "US", evidence_state: "official_approval_evidence", n: 1161 }],
+        approval_evidence_candidates: 1161,
+        note: "test",
+      },
+      publication: { gate_prefilter_candidates: 0, evaluated: 0, eligible: 0, truncated: false, note: "test" },
+      claims_by_status: [{ verification_status: "pending_review", n: 35, verified_flagged: 0 }],
+      review_workload: { unassigned: 14016 },
+      queues: { us_approval: "US approval-evidence candidates", us_conflicting: "US conflicting-evidence candidates (adjudication first)" },
+      note: "Super Admin-assigned automation; automation never verifies, approves or publishes.",
+    });
+  });
+  await page.route("**/api/admin/automation/triage", async (route) => {
+    const payload = route.request().postDataJSON() as { queue?: string };
+    capturedQueue = payload.queue ?? null;
+    await json(route, {
+      run_id: "run453abc",
+      queue: "us_approval",
+      queue_label: "US approval-evidence candidates",
+      initiated_by: "root@example.org",
+      assignee: { id: "44444444-4444-4444-4444-444444444444", email: "data@example.org", assigned_now: 0 },
+      candidate_total: 1161,
+      scanned: 25,
+      assigned_count: 2,
+      skipped_count: 0,
+      assigned_medicine_ids: ["11111111-1111-1111-1111-111111111111", "22222222-2222-2222-2222-222222222222"],
+      skipped: [],
+      note: "Super Admin-assigned automation; automation never verifies, approves or publishes.",
+    });
+  });
+  await page.route("**/api/admin/automation/publish-candidates**", async (route) => {
+    await json(route, {
+      mode: "eligible",
+      scanned: 1,
+      returned: 1,
+      items: [{
+        medicine_id: "11111111-1111-1111-1111-111111111111",
+        generic_name: "Synthetic453mab",
+        jurisdiction: "GB",
+        eligible: true,
+        blocked_gate_ids: [],
+        super_admin_bypass_required: false,
+      }],
+      note: "Super Admin-assigned automation; automation never verifies, approves or publishes.",
+    });
+  });
+
+  await page.goto("/admin/automation");
+  await expect(page.getByRole("heading", { name: "Review Automation" })).toBeVisible();
+  await expect(page.locator("body")).toContainText("Super Admin-assigned automation");
+  await expect(page.locator("body")).toContainText("official_approval_evidence");
+
+  await page.getByRole("button", { name: "Run triage assignment" }).click();
+  await expect(page.locator("body")).toContainText("run453abc");
+  await expect(page.locator("body")).toContainText("data@example.org");
+  expect(capturedQueue).toBe("us_approval");
+
+  await page.getByRole("button", { name: "Load candidates" }).click();
+  await expect(page.locator("body")).toContainText("Synthetic453mab");
+  await expect(page.locator("body")).toContainText("gate-eligible");
+  await expect(page.getByRole("button", { name: "Open Publication" })).toBeVisible();
 });
 
 // Role assignment uses a single-select dropdown (not a checkbox list);

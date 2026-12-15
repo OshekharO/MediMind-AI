@@ -106,7 +106,9 @@ export default function AdminRoot() {
         ? "inventory"
         : path.startsWith("/admin/source-data")
           ? "source-data"
-          : path.startsWith("/admin/review")
+          : path.startsWith("/admin/automation")
+            ? "automation"
+            : path.startsWith("/admin/review")
         ? "medicine-review"
         : path.startsWith("/admin/artifacts")
         ? "artifacts"
