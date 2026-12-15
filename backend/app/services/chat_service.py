@@ -7,11 +7,13 @@ engine again over the reply, then persist best-effort.
 Phase 4.53: when Gemini is configured and enabled, it may draft the
 reply ONLY on the safety-allow path — medicine answers grounded in
 verified retrieval evidence with backend citations, or general
-educational answers clearly marked as such. Emergency, dosage,
-diagnosis and antibiotic handling never reach the LLM, and any
-provider or validation failure falls back to the deterministic
-template reply. With LLM_ENABLED=false (default) behavior is exactly
-the Phase 1 deterministic pipeline.
+educational answers clearly marked as such (including medicine
+questions with no verified records matched, which stay marked
+evidence-unavailable and may not state specific-medicine facts).
+Emergency, dosage, diagnosis and antibiotic handling never reach
+the LLM, and any provider or validation failure falls back to the
+deterministic template reply. With LLM_ENABLED=false (default)
+behavior is exactly the deterministic pipeline.
 """
 
 import logging
@@ -72,7 +74,7 @@ class ChatService:
         None means "use the deterministic reply" (provider error or
         validation rejection); the caller records the matching flag.
         """
-        if intent_label == "medicine_info":
+        if intent_label == "medicine_info" and retrieved:
             evidence_text, citations, jurisdictions = build_medicine_evidence(
                 retrieved)
             system = SYSTEM_INSTRUCTION_MEDICINE
@@ -82,10 +84,24 @@ class ChatService:
                 f"User question: {text}"
             )
             allowed = {c["id"] for c in citations}
-        else:  # general educational only; greetings stay deterministic
+        else:
+            # General educational path: plain general questions, and
+            # medicine questions with no verified records matched. The
+            # general instruction forbids specific-medicine facts from
+            # memory; the caller marks evidence_unavailable for the
+            # medicine case so the UI can say so plainly.
             citations, jurisdictions, allowed = [], set(), set()
             system = SYSTEM_INSTRUCTION_GENERAL
             user_text = text
+            if intent_label == "medicine_info":
+                user_text = (
+                    f"{text}\n\n"
+                    "(Note: no published, verified MediMind records "
+                    "matched this turn. Do not state facts about any "
+                    "specific medicine; general educational information "
+                    "only, and say verified evidence is needed for "
+                    "medicine-specific details.)"
+                )
 
         try:
             result = self._llm_provider.generate(system, user_text)
@@ -119,7 +135,7 @@ class ChatService:
             "reply": reply,
             "provider": getattr(self._llm_provider, "provider_name", "gemini"),
             "citations": used_citations,
-            "is_general_educational": intent_label != "medicine_info",
+            "is_general_educational": intent_label != "medicine_info" or not retrieved,
         }
 
     def handle(self, request: ChatRequest) -> ChatResponse:
@@ -145,11 +161,12 @@ class ChatService:
 
         llm_draft = None
         # The deterministic safety engine stays authoritative: the LLM
-        # is consulted only after an "allow" decision, only for
-        # medicine_info (with retrieved evidence) or general questions.
-        if safety.action == "allow" and self._llm_ready() and (
-                intent.label == "general"
-                or (intent.label == "medicine_info" and retrieved)):
+        # is consulted only after an "allow" decision — grounded for
+        # medicine_info with retrieved evidence, general-educational
+        # otherwise (including medicine_info with no verified records,
+        # which keeps evidence_unavailable=true in the response).
+        if safety.action == "allow" and self._llm_ready() and intent.label in (
+                "general", "medicine_info"):
             llm_draft = self._draft_with_llm(
                 intent_label=intent.label, text=text, retrieved=retrieved)
 

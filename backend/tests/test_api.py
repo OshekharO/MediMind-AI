@@ -55,7 +55,8 @@ def test_chat_greeting_returns_placeholder(client):
     body = response.json()
     assert body["intent"] == "greeting"
     assert body["is_placeholder"] is True
-    assert "cannot diagnose or prescribe" in body["reply"]
+    assert "cannot diagnose medical conditions" in body["reply"]
+    assert "educational health information assistant for India" in body["reply"]
     assert body["emergency_notice"] is None
     uuid.UUID(body["session_id"])  # parses as a UUID
 

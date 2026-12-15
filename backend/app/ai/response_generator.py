@@ -106,18 +106,23 @@ def generate_response(
         return (
             "I cannot advise on taking an antibiotic. "
             "Antibiotics should only be started, stopped, or changed after "
-            "assessment by a qualified clinician. In Phase 1, MediMind AI has "
-            "no verified medicine records to draw on, so it cannot confirm "
-            "details about any specific medicine either. Please consult a "
-            "clinician or pharmacist for personal advice."
+            "assessment by a qualified clinician. MediMind AI shows only "
+            "published, verified medicine records and cannot confirm "
+            "details about any specific medicine beyond those records. "
+            "Please consult a clinician or pharmacist for personal advice."
         )
 
     if intent_label == "greeting":
         return (
             "Hello. I am MediMind AI, an educational health information "
-            "assistant. I cannot diagnose or prescribe. In this Phase 1 demo "
-            "I can explain what MediMind will do once its verified medicine "
-            "database is populated. What would you like to know?"
+            "assistant for India. I am designed to help answer general "
+            "health and wellness questions to help you better understand "
+            "health topics, and to look up published, verified medicine "
+            "records. Please note that I cannot diagnose medical "
+            "conditions, prescribe treatments, or provide personalized "
+            "advice for specific health situations. For any personal "
+            "medical concerns, please consult a qualified doctor or "
+            "healthcare professional. What would you like to know?"
         )
 
     if intent_label == "medicine_info":
@@ -172,17 +177,18 @@ def generate_response(
                 )
             return "\n".join(lines)
         return (
-            f"I cannot confirm details{subject} yet. The Phase 1 medicine "
-            "database contains no verified, published records, so there is "
-            "nothing reliable for me to look up. Please check the official "
-            "medicine label or ask a pharmacist or clinician. I will not "
-            "guess at medicine facts."
+            f"I cannot confirm details{subject} from verified records yet. "
+            "MediMind has no verified, published records matching that "
+            "search, so there is nothing reliable for me to look up. "
+            "Please check the official medicine label or ask a "
+            "pharmacist or clinician. I will not guess at medicine facts."
         )
 
     return (
-        "This is a Phase 1 placeholder response. MediMind AI is being built "
-        "to answer general questions about medicines in India using verified "
-        "sources, with safety checks on every reply. It is not a doctor, "
-        "cannot diagnose or prescribe, and gives no dosage advice. Could you "
-        "tell me what general medicine information you are looking for?"
+        "I can provide general educational information about health "
+        "topics, and I can look up published, verified medicine records "
+        "for medicine-specific questions. MediMind AI is not a doctor, "
+        "cannot diagnose or prescribe, and gives no dosage advice. "
+        "Could you tell me what general medicine information you are "
+        "looking for?"
     )

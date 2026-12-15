@@ -69,7 +69,7 @@ test("educational dosage question is not refused", async ({ page }) => {
   await page.goto("/");
   await sendMessage(page, "What is a dosage form?");
   const log = conversationLog(page);
-  await expect(log).toContainText("Phase 1 placeholder response");
+  await expect(log).toContainText("general educational information");
   await expect(log).not.toContainText("cannot provide a dosage");
 });
 

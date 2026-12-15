@@ -346,13 +346,42 @@ def test_provider_failure_falls_back_without_breaking_chat():
     assert response.reply  # deterministic reply, chat still works
 
 
-def test_medicine_without_verified_evidence_never_calls_llm():
-    llm = FakeLLM(reply="Invented medicine facts.")
-    response = _chat(llm, [], MEDICINE_Q)
-    assert llm.calls == []
+def test_medicine_without_verified_evidence_uses_general_educational_path():
+    # No retrieved records: Gemini may answer only in general-educational
+    # mode (general system instruction + explicit no-records note), and
+    # the response stays marked evidence_unavailable for the UI.
+    llm = FakeLLM(reply="In India, medicines are regulated nationally; "
+                         "verified records are needed for specifics.")
+    response = _chat(llm, [], "Tell me about medicine in India")
+    assert len(llm.calls) == 1
+    assert "no published, verified MediMind records matched" in llm.calls[0]["user"]
+    assert llm.calls[0]["system"].startswith(
+        "You are the conversational layer of MediMind AI")
+    assert "specific medicine" in llm.calls[0]["system"]
+    assert response.provider == "gemini"
+    assert response.is_general_educational is True
     assert response.evidence_unavailable is True
-    assert "no verified, published records" in response.reply
-    assert "Invented" not in response.reply
+    assert response.citations == []
+
+
+def test_medicine_without_evidence_and_llm_down_uses_honest_fallback():
+    llm = FakeLLM(error=GeminiUnavailable("down"))
+    response = _chat(llm, [], MEDICINE_Q)
+    assert response.provider is None
+    assert response.evidence_unavailable is True
+    assert "no verified, published records matching that search" in response.reply
+    assert "Phase 1" not in response.reply
+    assert "I will not guess at medicine facts" in response.reply
+
+
+def test_greeting_persona_wording():
+    service = ChatService(
+        retriever=FakeRetriever([]),
+        llm_provider=GeminiProvider(GeminiConfig()))
+    response = service.handle(ChatRequest(message="Hello"))
+    assert "educational health information assistant for India" in response.reply
+    assert "cannot diagnose medical conditions" in response.reply
+    assert "Phase 1" not in response.reply
 
 
 def test_prompt_injection_user_text_stays_data():

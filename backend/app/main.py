@@ -184,7 +184,7 @@ app = FastAPI(
     title="MediMind AI",
     description=(
         "India-focused educational health information assistant. "
-        "Phase 1 placeholder: no diagnosis, prescribing, or dosage advice."
+        "Safety-first: no diagnosis, prescribing, or dosage advice."
     ),
     version=VERSION,
 )
@@ -277,8 +277,9 @@ def info() -> InfoResponse:
         version=VERSION,
         description=(
             "Educational medicine information assistant for India, built on "
-            "verified sources. Phase 1 returns safe placeholder responses "
-            "until the curated database and custom NLP models are ready."
+            "verified sources. Answers medicine questions only from "
+            "published, verified records and provides general educational "
+            "information otherwise, with safety checks on every reply."
         ),
         disclaimer=DISCLAIMER,
         endpoints={
