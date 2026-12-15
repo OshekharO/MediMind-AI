@@ -1,6 +1,7 @@
 """File-based document adapters for Indian sources (Phase 4.2).
 
 These adapters consume operator-supplied files only (PDF/TXT/CSV/XLSX/JSON
+and, for manufacturer catalogues since Phase 4.47, HTML
 already downloaded under the source's licence terms). They never fetch
 anything from the network, never publish, and never mark a source
 licence-permitted: every staged source starts `licence_status='unknown'`
@@ -32,6 +33,8 @@ import io
 import json
 import re
 from datetime import date
+from html import unescape as _html_unescape
+from html.parser import HTMLParser
 from pathlib import Path
 
 from app.ingestion.adapters.base import AdapterError, AdapterResult
@@ -1043,28 +1046,178 @@ class WhoEmlAdapter(_LineAdapter):
 
 
 
+# Phase 4.47: HTML support for manufacturer catalogues/pages. Tables are
+# extracted with the stdlib parser (script/style content excluded);
+# a table only counts when its header row carries recognised catalogue
+# column names, so layout/navigation tables never become records.
+_HTML_RECOGNIZED_HEADERS = {
+    "brand", "brands", "brandname", "genericname", "generic", "genericdescription",
+    "molecule", "moleculedescription", "strength", "strengthtext",
+    "dosageform", "dosage_form", "form", "formulation", "sku",
+    "name", "medicine", "productdescription",
+}
+
+
+class _HtmlTableExtractor(HTMLParser):
+    """Collect outermost tables as rows of cell texts (script/style skipped)."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.tables: list[list[list[str]]] = []
+        self._depth = 0
+        self._table: list[list[str]] | None = None
+        self._row: list[str] | None = None
+        self._cell: list[str] | None = None
+        self._skip = 0
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ("script", "style"):
+            self._skip += 1
+            return
+        if self._skip:
+            return
+        if tag == "table":
+            self._depth += 1
+            if self._depth == 1:
+                self._table = []
+        elif self._depth == 1 and tag == "tr":
+            self._row = []
+        elif self._depth == 1 and tag in ("td", "th") and self._row is not None:
+            self._cell = []
+        elif tag == "br" and self._cell is not None:
+            self._cell.append(" ")
+
+    def handle_endtag(self, tag):
+        if tag in ("script", "style"):
+            self._skip = max(0, self._skip - 1)
+            return
+        if self._skip:
+            return
+        if tag == "table" and self._depth:
+            self._depth -= 1
+            if self._depth == 0 and self._table is not None:
+                self.tables.append(self._table)
+                self._table = None
+        elif self._depth == 1 and tag == "tr" and self._row is not None:
+            if self._table is not None:
+                self._table.append(self._row)
+            self._row = None
+        elif self._depth == 1 and tag in ("td", "th") and self._cell is not None and self._row is not None:
+            self._row.append(" ".join("".join(self._cell).split()))
+            self._cell = None
+
+    def handle_data(self, data):
+        if not self._skip and self._cell is not None:
+            self._cell.append(data)
+
+
+def _html_table_rows(html_text: str) -> list[dict]:
+    extractor = _HtmlTableExtractor()
+    extractor.feed(html_text)
+    extractor.close()
+    rows: list[dict] = []
+    for table in extractor.tables:
+        if not table:
+            continue
+        headers = [_header_key(cell) for cell in table[0]]
+        if not (set(headers) & _HTML_RECOGNIZED_HEADERS):
+            continue
+        if len([h for h in headers if h]) < 2:
+            continue
+        for cells in table[1:]:
+            if not any(cells):
+                continue
+            row = {}
+            for i, key in enumerate(headers):
+                if key:
+                    row[key] = cells[i] if i < len(cells) else ""
+            rows.append(row)
+    return rows
+
+
+def _html_text_lines(html_text: str) -> list[str]:
+    cleaned = re.sub(r"<(script|style)\b.*?</\1>", " ", html_text, flags=re.I | re.S)
+    cleaned = re.sub(r"<(br|/p|/div|/li|/tr|/h[1-6])\b[^>]*>", "\n", cleaned, flags=re.I)
+    cleaned = re.sub(r"<[^>]+>", " ", cleaned)
+    cleaned = _html_unescape(cleaned)
+    return [line.strip() for line in cleaned.splitlines() if line.strip()]
+
+
+_MD_BLOCK_RE = re.compile(
+    r"MOLECULE:\s*(.+?)\s+FORM:\s*(.+?)\s+STRENGTH:\s*(.+?)\s+BUSINESS AREAS:",
+    re.I | re.S,
+)
+_MD_BRAND_RE = re.compile(r"Heading\s+(.+?)\s+Description\s+Business:", re.I | re.S)
+
+
+def _abbott_molecule_rows(html_text: str) -> list[dict]:
+    """Abbott India A-Z catalogue entries: MOLECULE/FORM/STRENGTH text blocks."""
+    flat = " ".join(_html_text_lines(html_text))
+    rows = []
+    for match in _MD_BLOCK_RE.finditer(flat):
+        brand = ""
+        before = flat[max(0, match.start() - 300): match.start()]
+        brand_hits = list(_MD_BRAND_RE.finditer(before))
+        if brand_hits:
+            brand = " ".join(brand_hits[-1].group(1).split())
+        rows.append({
+            "brand": brand,
+            "molecule": " ".join(match.group(1).split()),
+            "dosage_form": " ".join(match.group(2).split()),
+            "strength": " ".join(match.group(3).split()),
+        })
+    return rows
+
+
+def _clean_brand_name(value: str) -> str:
+    cleaned = " ".join(str(value or "").split()).strip(" ®™")
+    cleaned = re.sub(r"\s*\d+(?:\.\d+)?\s*(?:mg|mcg|g|ml|iu|%)\s*$", "", cleaned, flags=re.I).strip()
+    return cleaned[:120]
+
+
+def _strip_trailing_form_abbrev(name: str) -> str:
+    return re.sub(r"\s+(?:inj|injection|tab|tabs|cap|caps|syp)\.?$", "", name, flags=re.I).strip(" +,")
+
+
 class ManufacturerDocumentAdapter(_LineAdapter):
-    """Identity-only MAH product documents (Phase 4.46).
+    """Identity-only MAH product documents (Phase 4.46; HTML in 4.47).
 
     Operator-supplied manufacturer product lists/documents only; this
     adapter never fetches anything from the network. Line-oriented
     documents (PDF/TXT) go through `parse_generic_string`; CSV/XLSX/JSON
-    tables read the generic-name column plus optional strength/form
-    columns (supplementary only: used when the name cell itself carries
-    neither). A row with neither a strength nor a recognised dosage
-    form is quarantined: in unknown-layout documents a bare name is as
-    likely a heading or company line as a medicine, and identity is
-    never guessed. Brand names are deliberately not extracted (brand
-    attribution from unknown layouts would be inference). Emits zero
-    claims. The medicine `manufacturer` is stamped from the registered
-    publisher - the document's own MAH - never from row text.
+    tables and HTML catalogue tables read the generic-name column plus
+    optional strength/form columns (supplementary only: used when the
+    name cell itself carries neither; a strength cell that itself parses
+    as full "Name strength" text is adopted as the identity source).
+    HTML pages without recognised tables fall back to MOLECULE/FORM/
+    STRENGTH text blocks, then to plain text lines. A row with neither
+    a strength nor a recognised dosage form is quarantined: in
+    unknown-layout documents a bare name is as likely a heading or
+    company line as a medicine, and identity is never guessed. Brand
+    names are captured only from explicit brand columns/headings.
+    Emits zero claims. The medicine `manufacturer` is stamped from the
+    registered publisher - the document's own MAH - never from row text.
     """
 
     def __init__(self, source_id: str):
         self.source_id = source_id
 
+    def _rows(self, ctx):
+        if ctx.path.suffix.lower() in (".html", ".htm"):
+            text = ctx.payload.decode("utf-8-sig", errors="replace")
+            rows = _html_table_rows(text)
+            if rows:
+                return rows
+            # Phase 4.47: no prose-line fallback for HTML. Free-text page
+            # lines (navigation, copyright, marketing prose) parse into
+            # junk identities; only recognised tables and explicit
+            # MOLECULE/FIELD blocks are identity evidence.
+            return _abbott_molecule_rows(text)
+        return super()._rows(ctx)
+
     def _record(self, row, ctx):
         definition = get_source(self.source_id)
+        brand_clean = ""
         if "_line" in row:
             parsed = parse_generic_string(row["_line"])
             if "error" in parsed:
@@ -1072,34 +1225,98 @@ class ManufacturerDocumentAdapter(_LineAdapter):
             layout = "line"
             original = row["_line"]
         else:
-            generic = _first(row, "genericname", "generic_name", "generic", "name", "medicine")
-            if generic is None or not str(generic).strip():
-                return "missing generic name"
             # Identity-only: a claim-bearing row quarantines explicitly
             # rather than silently dropping its claims column.
             if _as_list(_first(row, "claims")):
                 return ("manufacturer adapter is identity-only; "
                         "claim-bearing rows are not ingested")
-            parsed = parse_generic_string(str(generic))
-            if "error" in parsed:
-                return parsed["error"]
-            if not parsed.get("strength"):
-                strength = _first(row, "strength", "strengthtext")
-                if strength and str(strength).strip():
-                    parsed["strength"] = str(strength).strip()
+            generic = _first(
+                row, "genericname", "generic_name", "genericdescription",
+                "generic", "molecule", "moleculedescription", "name", "medicine",
+            )
+            strength_cell = _first(row, "strength", "strengthtext")
+            parsed = None
+            if generic is not None and str(generic).strip():
+                parsed = parse_generic_string(str(generic))
+                if "error" in parsed:
+                    return parsed["error"]
+                if not parsed.get("strength") and strength_cell and str(strength_cell).strip():
+                    # A strength cell carrying full "Name strength" text
+                    # (Abbott THERAPY/dose lines) is the identity source;
+                    # a bare strength value ("10 mg") stays a fallback.
+                    alt = parse_generic_string(str(strength_cell))
+                    if "error" not in alt and alt.get("strength"):
+                        parsed = alt
+                    elif len(str(strength_cell).strip()) > 60:
+                        return ("overlong strength cell (composition paragraph, "
+                                f"not a strength): {str(strength_cell)[:80]!r}")
+                    else:
+                        parsed["strength"] = str(strength_cell).strip()
+            elif strength_cell is not None and str(strength_cell).strip():
+                # No generic column: the strength cell itself carries the
+                # identity (e.g. "Cefoperazone 250mg + Sulbactam 125mg Inj").
+                # It must carry an actual strength; bare text cells in a
+                # strength column are not medicine identities.
+                parsed = parse_generic_string(str(strength_cell))
+                if "error" in parsed:
+                    return parsed["error"]
+                if not parsed.get("strength"):
+                    return ("strength cell carries no strength "
+                            f"(not an identity source): {str(strength_cell)[:80]!r}")
+            else:
+                return "missing generic name"
             if not parsed.get("dosage_form"):
-                form = _first(row, "dosageform", "dosage_form", "form")
+                form = _first(row, "dosageform", "dosage_form", "form", "formulation")
                 if form and str(form).strip():
                     parsed["dosage_form"] = str(form).strip()
+            if not parsed.get("dosage_form"):
+                sku = _first(row, "sku")
+                if sku:
+                    sku_form, _rest = _extract_table_form(str(sku))
+                    if sku_form:
+                        parsed["dosage_form"] = sku_form
+                        parsed["generic_name"] = _strip_trailing_form_abbrev(parsed["generic_name"])
             layout = "structured"
-            original = str(generic)
+            original = str(generic) if generic is not None and str(generic).strip() else str(strength_cell)
+            brand_raw = _first(row, "brand", "brandname", "brands")
+            if brand_raw and str(brand_raw).strip():
+                candidate = _clean_brand_name(str(brand_raw))
+                # Brand captures spanning page junk (URLs, long headings
+                # from neighbouring entries) are discarded, not staged.
+                if candidate and "http" not in candidate.lower() and len(candidate) <= 60 \
+                        and candidate.strip("()").lower() not in {"blank", "-", "na", "n/a", "none"}:
+                    brand_clean = candidate
+        # Placeholder cells in source tables ("(blank)" strengths etc.)
+        # are missing data, never a medicine name. Parenthesised
+        # descriptors ("(Device - insulin pen)") are not identities.
+        generic_clean = parsed["generic_name"].strip().strip("()").lower()
+        if generic_clean in {"", "blank", "-", "--", "na", "n/a", "none", "null", "nil"}:
+            return f"placeholder generic name in source row: {original[:120]!r}"
+        if parsed["generic_name"].strip().startswith("("):
+            return f"non-identity descriptor as generic name: {original[:120]!r}"
+        # Overlong cells (composition paragraphs parsed as names/forms)
+        # quarantine explicitly instead of failing record validation.
+        if len(parsed["generic_name"].strip()) > 200:
+            return (f"generic name exceeds 200 characters "
+                    f"(composition text, not a name): {original[:120]!r}")
+        if parsed.get("dosage_form") and len(str(parsed["dosage_form"])) > 200:
+            return (f"dosage form exceeds 200 characters "
+                    f"in source row: {original[:120]!r}")
         if not parsed.get("strength") and not parsed.get("dosage_form"):
-            return (
-                "manufacturer list row has neither strength nor dosage form "
-                f"(possible heading/company line): {original[:120]!r}"
-            )
+            # Bare observations stage only from structured rows carrying
+            # an explicit brand column (official catalogue Brand|Molecule
+            # tables whose source omits strengths): the brand+g molecule
+            # pair is product evidence, recorded incomplete for review.
+            # Bare names in any other layout remain quarantined.
+            if not (layout == "structured" and brand_clean):
+                return (
+                    "manufacturer list row has neither strength nor dosage form "
+                    f"(possible heading/company line): {original[:120]!r}"
+                )
         record = self._identity_record(ctx, parsed, original_text=original)
         record["manufacturer"] = definition.publisher
+        if brand_clean:
+            record["brands"] = [brand_clean]
         record["sources"][0]["extraction_meta"] = {
             "layout": layout,
             "format": ctx.path.suffix.lower().lstrip("."),
