@@ -1,24 +1,38 @@
-"""Phase 4.53: human-decision-preserving review automation.
+"""Phase 4.53/4.54: human-decision-preserving review automation.
 
-Automation here prepares, prioritizes and assigns work. It never
-verifies an identity, approves a source, records a regulatory or
-clinical decision, or publishes a medicine: those remain session-derived
-human decisions through the existing services, whose gates are reused
-unchanged (no second eligibility evaluator).
+Triage/readiness surfaces prepare, prioritize and assign work; they
+never verify an identity, approve a source, record a regulatory or
+clinical decision, or publish a medicine.
 
-The only "auto approval" path in MediMind AI remains the existing
-Super Admin-assigned one (Phase 4.34 audited bypass): a Super Admin
-session initiates each automation run and owns its rationale, recorded
-per assignment; and identity-only publication still requires that same
-Super Admin session to confirm each batch through the
-Publication workflow. Automation runs are therefore restricted to
+Phase 4.54 adds one narrow, Super Admin-assigned bulk-decide path
+(`bulk_decide_preview` / `execute_bulk_decide`): a single capped
+(<=100 records), previewable run initiated by a Super Admin session
+executes, per record and through the existing services only,
+(1) identity verification for complete pending identities,
+(2) source-evidence verification for rows passing the existing
+blockers, and (3) ONLY for the US approval-evidence queue, an
+append-only recorded FDA approval from the stored application number
++ active marketing status, with optional identity-only publication via
+the existing `publish_batch` Super Admin bypass. Every executed
+decision records "Bulk automation requested by admin <email> run <id>"
+in its rationale/audit, so the initiating human is accountable per
+record. Clinical claims are never auto-decided; conflicting-evidence,
+incomplete, no-evidence, IN and GLOBAL records never receive a
+recorded approval here. No second eligibility evaluator is introduced;
+the ten publication gates remain authoritative.
+
+All other decisions remain session-derived human decisions through the
+existing services (no gate bypass except the existing audited Super
+Admin bypass in `publish_batch`). Automation runs are restricted to
 Super Admin initiators at the router layer and are idempotent:
 already-assigned or human-progressed records are never overwritten.
 """
 
 import uuid
 
+from app.admin.clinical_service import ClinicalReviewService
 from app.admin.publication_service import PublicationNotFound, PublicationService
+from app.admin.review_service import ReviewService
 from app.admin.review_workspace_service import (
     MedicineReviewService,
     WorkspaceNotFound,
@@ -51,11 +65,15 @@ QUEUES = {
 }
 
 BOUNDARY_NOTE = (
-    "Automation assigns and prepares work only. It never verifies, "
-    "approves or publishes. The sole auto-approval path is Super "
-    "Admin-assigned: a Super Admin session initiates each run (audited "
-    "per record) and identity-only publication still requires that "
-    "Super Admin to confirm each batch in Publication."
+    "Triage/readiness automation assigns and prepares work only. The one "
+    "Super Admin-assigned bulk-decide exception (Phase 4.54) executes "
+    "identity verification, source-evidence verification and — US "
+    "approval-evidence queue only — a recorded FDA approval, plus "
+    "optional identity-only publication, solely for a Super "
+    "Admin-initiated run of at most 100 records: every decision records "
+    "that initiating admin and run id in its rationale/audit. Clinical "
+    "claims are never auto-decided, and conflicting, incomplete, IN or "
+    "GLOBAL records never receive a recorded approval."
 )
 
 
@@ -68,10 +86,13 @@ class AutomationNotFound(LookupError):
 
 
 class AutomationService:
-    def __init__(self, database_url: str, workspace=None, publication=None) -> None:
+    def __init__(self, database_url: str, workspace=None, publication=None,
+                 review=None, clinical=None) -> None:
         self._url = database_url
         self._workspace = workspace or MedicineReviewService(database_url)
         self._publication = publication or PublicationService(database_url)
+        self._review = review or ReviewService(database_url)
+        self._clinical = clinical or ClinicalReviewService(database_url)
 
     def _connect(self):
         return pooled_connection(self._url)
@@ -162,6 +183,281 @@ class AutomationService:
             "assigned_medicine_ids": assigned,
             "skipped": skipped,
             "note": BOUNDARY_NOTE,
+        }
+
+    # -- bulk decide (Super Admin-assigned, admin-requested automation) ----------------
+    #
+    # One capped, previewable bulk run initiated by a Super Admin session.
+    # Every executed decision is recorded through the existing services
+    # with the initiating Super Admin as actor and a rationale stating
+    # "Bulk automation requested by admin <email> run <id> ...", so the
+    # human who delegated the run is accountable per record. Rules are
+    # deliberately narrow:
+    # - identity: only pending records with strength + dosage form +
+    #   manufacturer recorded and at least one source observation;
+    # - sources: only rows passing the existing verification blockers
+    #   (permitted licence, complete version metadata, not self-submitted);
+    # - regulatory: ONLY the US approval-evidence queue, from the stored
+    #   FDA application number + active marketing status, recorded with
+    #   authority/reference/evidence through the existing append-only
+    #   path. Conflicting/incomplete/no-evidence US, IN and GLOBAL records
+    #   never receive a recorded approval here;
+    # - claims: never auto-decided;
+    # - publication: only when explicitly requested, via the existing
+    #   publish_batch (Super Admin audited bypass semantics for
+    #   identity-only records), after the identity step succeeded.
+
+    _ACTIVE_FDA_STATUSES = {"prescription", "over-the-counter"}
+
+    def _bulk_prefix(self, actor, run_id: str, queue: str) -> str:
+        return (f"Bulk automation requested by admin {actor.email} "
+                f"run {run_id} queue={queue}: ")
+
+    def _record_plan(self, row: dict, queue: str, initiator_email: str) -> dict:
+        medicine_id = str(row["id"])
+        with self._connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                "select id, source_id, licence_status, verification_status,"
+                " is_verified, submitted_by, source_hash, reference_identifier,"
+                " data_version, extraction_meta, jurisdiction"
+                " from public.medicine_sources where medicine_id = %s"
+                " order by created_at, id", (medicine_id,))
+            sources = [dict(r) for r in cur.fetchall()]
+            cur.execute(
+                "select count(*) as n from public.medicine_claims"
+                " where medicine_id = %s and verification_status = 'pending_review'",
+                (medicine_id,))
+            pending_claims = int(cur.fetchone()["n"])
+        identity_ok = bool(
+            str(row.get("strength_text") or "").strip()
+            and str(row.get("dosage_form") or "").strip()
+            and str(row.get("manufacturer") or "").strip()
+            and sources)
+        verifiable = []
+        for s in sources:
+            if s.get("verification_status") in ("verified", "rejected") or s.get("is_verified"):
+                continue
+            if (s.get("licence_status") or "") == "restricted":
+                continue
+            if s.get("source_id") and not (
+                    s.get("source_hash") and s.get("reference_identifier")
+                    and s.get("data_version") is not None):
+                continue
+            if s.get("submitted_by") and str(s["submitted_by"]) == initiator_email:
+                continue
+            verifiable.append(str(s["id"]))
+        regulatory_ref, regulatory_source = None, None
+        regulatory = "skip_not_approval_evidence"
+        if queue == "us_approval":
+            for s in sources:
+                if s.get("source_id") != "openfda_drugsfda":
+                    continue
+                if (s.get("jurisdiction") or "").upper() != "US":
+                    continue
+                meta = s.get("extraction_meta") or {}
+                if not isinstance(meta, dict):
+                    continue
+                application = str(meta.get("application_number") or "").strip()
+                status = str(meta.get("marketing_status") or "").strip().lower()
+                if application and status in self._ACTIVE_FDA_STATUSES:
+                    regulatory_ref, regulatory_source = application, str(s["id"])
+                    break
+            if regulatory_ref and not identity_ok:
+                # A recorded approval is never attached to an identity the
+                # run itself could not verify as complete.
+                regulatory_ref, regulatory_source = None, None
+                regulatory = "skip_identity_incomplete"
+            elif regulatory_ref:
+                regulatory = f"record_approved:{regulatory_ref}"
+        return {
+            "medicine_id": medicine_id,
+            "generic_name": row.get("generic_name"),
+            "jurisdiction": row.get("country_code"),
+            "identity": "verify" if identity_ok else "skip_incomplete_identity",
+            "source_ids_to_verify": verifiable,
+            "regulatory": regulatory,
+            "regulatory_reference": regulatory_ref,
+            "regulatory_source_id": regulatory_source,
+            "pending_claims": pending_claims,
+        }
+
+    def _bulk_cohort(self, queue: str, max_records: int, initiator_email: str) -> dict:
+        spec = QUEUES.get(queue)
+        if spec is None:
+            raise AutomationValidationFailed(
+                f"queue must be one of {', '.join(sorted(QUEUES))}")
+        if not 1 <= int(max_records) <= 100:
+            raise AutomationValidationFailed(
+                "max_records must be between 1 and 100")
+        scan = self._workspace.list_review_medicines(
+            jurisdiction=spec["jurisdiction"],
+            regulatory_evidence=spec.get("regulatory_evidence"),
+            verification_status="pending_review",
+            published=False,
+            sort="priority",
+            limit=min(int(max_records) * 2, 200),
+            offset=0,
+        )
+        plans, skipped_state = [], 0
+        for row in scan["items"]:
+            if len(plans) >= int(max_records):
+                break
+            if str(row.get("review_state") or "unassigned") not in ("unassigned", "assigned"):
+                skipped_state += 1
+                continue
+            plans.append(self._record_plan(row, queue, initiator_email))
+        return {"plans": plans, "candidate_total": scan["total"],
+                "skipped_human_state": skipped_state}
+
+    def bulk_decide_preview(self, *, queue: str, max_records: int,
+                            initiator_email: str) -> dict:
+        """Dry run: exact per-record plan, zero writes."""
+        cohort = self._bulk_cohort(queue, max_records, initiator_email)
+        plans = cohort["plans"]
+        return {
+            "queue": queue,
+            "queue_label": QUEUES[queue]["label"],
+            "candidate_total": cohort["candidate_total"],
+            "planned_records": len(plans),
+            "summary": {
+                "identity_verify": sum(1 for p in plans if p["identity"] == "verify"),
+                "identity_skip": sum(1 for p in plans if p["identity"] != "verify"),
+                "sources_to_verify": sum(len(p["source_ids_to_verify"]) for p in plans),
+                "regulatory_record": sum(
+                    1 for p in plans if p["regulatory_reference"]),
+                "records_with_pending_claims": sum(
+                    1 for p in plans if p["pending_claims"] > 0),
+            },
+            "skipped_human_state": cohort["skipped_human_state"],
+            "plans": plans,
+            "note": (BOUNDARY_NOTE + " Preview writes nothing; execute "
+                     "requires a Super Admin session and records the "
+                     "initiating admin on every decision."),
+        }
+
+    def execute_bulk_decide(self, actor, *, queue: str, max_records: int,
+                            publish_identity_only: bool, rationale: str,
+                            correlation_id: str | None = None) -> dict:
+        """Execute one Super Admin-assigned bulk decide run.
+
+        The initiating Super Admin is the recorded actor for every
+        decision; each rationale states the automation was requested by
+        that admin and names the run. Per-record partial success: a
+        failed step is reported and never aborts the run, and a failed
+        identity step skips the rest of that record.
+        """
+        clean = (rationale or "").strip()
+        if len(clean) < 10:
+            raise AutomationValidationFailed(
+                "bulk decide requires a rationale of at least 10 characters")
+        if len(clean) > 1600:
+            raise AutomationValidationFailed("rationale is too long (max 1600 characters)")
+        run_id = uuid.uuid4().hex[:12]
+        prefix = self._bulk_prefix(actor, run_id, queue)
+        full_rationale = (prefix + clean)[:1900]
+        cohort = self._bulk_cohort(queue, max_records, actor.email)
+
+        records = []
+        publish_ids: list[str] = []
+        counts = {"identity_verified": 0, "sources_verified": 0,
+                  "regulatory_recorded": 0, "published": 0}
+        for plan in cohort["plans"]:
+            outcome = {"medicine_id": plan["medicine_id"],
+                       "generic_name": plan["generic_name"], "steps": {}}
+            identity_now_verified = False
+            if plan["identity"] == "verify":
+                try:
+                    self._review.verify_medicine_identity(
+                        actor, plan["medicine_id"],
+                        rationale=full_rationale,
+                        evidence_reference=f"bulk-decide-{run_id}",
+                        correlation_id=correlation_id)
+                    outcome["steps"]["identity"] = "verified"
+                    identity_now_verified = True
+                    counts["identity_verified"] += 1
+                except Exception as exc:
+                    outcome["steps"]["identity"] = f"failed: {exc}"[:300]
+            else:
+                outcome["steps"]["identity"] = "skipped_incomplete"
+            if outcome["steps"]["identity"].startswith("failed"):
+                outcome["steps"]["aborted"] = "identity step failed; remaining steps skipped"
+                records.append(outcome)
+                continue
+            verified_sources = []
+            for source_id in plan["source_ids_to_verify"]:
+                try:
+                    self._clinical.decide_source(
+                        actor, source_id, decision="verify",
+                        rationale=full_rationale, correlation_id=correlation_id)
+                    verified_sources.append(source_id)
+                    counts["sources_verified"] += 1
+                except Exception as exc:
+                    outcome.setdefault("source_failures", []).append(
+                        {"source_id": source_id, "reason": str(exc)[:300]})
+            outcome["steps"]["sources_verified"] = verified_sources
+            if plan["regulatory_reference"]:
+                try:
+                    self._workspace.record_regulatory_verification(
+                        actor, plan["medicine_id"], decision="approved",
+                        authority="U.S. Food and Drug Administration",
+                        reference_identifier=plan["regulatory_reference"],
+                        effective_on=None, expires_on=None,
+                        evidence_reference=(
+                            f"OpenFDA stored source row {plan['regulatory_source_id']} "
+                            f"via bulk decide run {run_id}"),
+                        rationale=full_rationale,
+                        correlation_id=correlation_id)
+                    outcome["steps"]["regulatory"] = (
+                        f"recorded_approved:{plan['regulatory_reference']}")
+                    counts["regulatory_recorded"] += 1
+                except Exception as exc:
+                    outcome["steps"]["regulatory"] = f"failed: {exc}"[:300]
+            else:
+                outcome["steps"]["regulatory"] = "skipped_not_approval_evidence"
+            outcome["steps"]["pending_claims_untouched"] = plan["pending_claims"]
+            if publish_identity_only and identity_now_verified:
+                publish_ids.append(plan["medicine_id"])
+                outcome["steps"]["publish"] = "queued"
+            records.append(outcome)
+
+        publish_summary = None
+        if publish_ids:
+            try:
+                publish_summary = self._publication.publish_batch(
+                    actor, publish_ids, rationale=full_rationale,
+                    correlation_id=correlation_id)
+                counts["published"] = int(publish_summary.get("published_count") or 0)
+                published_ids = {str(p.get("medicine_id"))
+                                 for p in publish_summary.get("published", [])}
+                skipped_map = {str(s.get("medicine_id")): s.get("reason")
+                               for s in publish_summary.get("skipped", [])}
+                for outcome in records:
+                    if outcome["steps"].get("publish") == "queued":
+                        mid = outcome["medicine_id"]
+                        outcome["steps"]["publish"] = (
+                            "published_identity_only" if mid in published_ids
+                            else f"skipped:{skipped_map.get(mid, 'not published')}"[:300])
+            except Exception as exc:
+                publish_summary = {"error": str(exc)[:300]}
+                for outcome in records:
+                    if outcome["steps"].get("publish") == "queued":
+                        outcome["steps"]["publish"] = f"failed:{exc}"[:300]
+
+        return {
+            "run_id": run_id,
+            "queue": queue,
+            "queue_label": QUEUES[queue]["label"],
+            "requested_by_admin": actor.email,
+            "initiated_by": actor.email,
+            "processed": len(records),
+            "candidate_total": cohort["candidate_total"],
+            "counts": counts,
+            "publish_identity_only": bool(publish_identity_only),
+            "publish_summary": publish_summary,
+            "records": records,
+            "note": (BOUNDARY_NOTE + " Every executed decision above was "
+                     "requested by the initiating Super Admin and records "
+                     "that admin plus this run id in its rationale/audit."),
         }
 
     # -- read-only surfaces -------------------------------------------------------------

@@ -1180,9 +1180,10 @@ export function fetchSourceObservations(params: {
   return jget(`/api/admin/sources/observations?${query.toString()}`);
 }
 
-// --- Phase 4.53 review automation (Super Admin-assigned) -----------------------
-// Automation prepares/assigns work; it never verifies, approves or
-// publishes. Triage is Super Admin-initiated server-side.
+// --- Phase 4.53/4.54 review automation (Super Admin-assigned) --------------------
+// Triage prepares/assigns work. Bulk-decide (4.54) executes identity +
+// source-evidence verification and a recorded FDA approval (US approval
+// queue only) under the initiating Super Admin only.
 
 export interface AutomationReadiness {
   totals: ReviewOverview["totals"];
@@ -1261,4 +1262,78 @@ export function fetchPublishCandidates(params: {
 
 export function fetchMedicinePacket(medicineId: string): Promise<MedicinePacket> {
   return jget(`/api/admin/automation/medicines/${encodeURIComponent(medicineId)}/packet`);
+}
+
+// --- Phase 4.54 bulk decide (Super Admin-assigned, admin-requested) --------------
+
+export interface BulkDecidePlan {
+  medicine_id: string;
+  generic_name: string | null;
+  jurisdiction: string | null;
+  identity: string;
+  source_ids_to_verify: string[];
+  regulatory: string;
+  regulatory_reference: string | null;
+  regulatory_source_id: string | null;
+  pending_claims: number;
+}
+
+export interface BulkDecidePreview {
+  queue: string;
+  queue_label: string;
+  candidate_total: number;
+  planned_records: number;
+  summary: {
+    identity_verify: number;
+    identity_skip: number;
+    sources_to_verify: number;
+    regulatory_record: number;
+    records_with_pending_claims: number;
+  };
+  skipped_human_state: number;
+  plans: BulkDecidePlan[];
+  note: string;
+}
+
+export interface BulkDecideRecordOutcome {
+  medicine_id: string;
+  generic_name: string | null;
+  steps: Record<string, string | string[]>;
+  source_failures?: Array<{ source_id: string; reason: string }>;
+}
+
+export interface BulkDecideResult {
+  run_id: string;
+  queue: string;
+  queue_label: string;
+  requested_by_admin: string;
+  initiated_by: string;
+  processed: number;
+  candidate_total: number;
+  counts: {
+    identity_verified: number;
+    sources_verified: number;
+    regulatory_recorded: number;
+    published: number;
+  };
+  publish_identity_only: boolean;
+  publish_summary: { published_count?: number; skipped_count?: number; error?: string } | null;
+  records: BulkDecideRecordOutcome[];
+  note: string;
+}
+
+export function previewBulkDecide(payload: {
+  queue: string;
+  max_records: number;
+}): Promise<BulkDecidePreview> {
+  return jpost("/api/admin/automation/bulk-decide/preview", payload);
+}
+
+export function executeBulkDecide(payload: {
+  queue: string;
+  max_records: number;
+  publish_identity_only: boolean;
+  rationale: string;
+}): Promise<BulkDecideResult> {
+  return jpost("/api/admin/automation/bulk-decide/execute", payload);
 }

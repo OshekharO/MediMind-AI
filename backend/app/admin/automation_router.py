@@ -1,11 +1,14 @@
-"""Phase 4.53 review-automation API (`/api/admin/automation`).
+"""Phase 4.53/4.54 review-automation API (`/api/admin/automation`).
 
-Super Admin-assigned automation: triage runs must be initiated by a
-Super Admin session (role-checked here in addition to the assignment
-permission) and every assignment is audited to that initiator with the
-automation run id. Read surfaces (`records.view`) never write audit
-rows. Automation never verifies, approves or publishes — see
-`automation_service.BOUNDARY_NOTE`.
+Super Admin-assigned automation: triage and bulk-decide runs must be
+initiated by a Super Admin session (role-checked here in addition to
+the assignment permission) and every write is audited to that initiator
+with the automation run id. Read surfaces (`records.view`) never write
+audit rows. Bulk-decide executes identity/source verification and —
+US approval-evidence queue only — a recorded FDA approval, plus
+optional identity-only publication, only under the initiating Super
+Admin with "Bulk automation requested by admin ..." attribution;
+claims are never auto-decided — see `automation_service`.
 """
 
 from functools import lru_cache
@@ -53,6 +56,18 @@ class TriageRequest(BaseModel):
     max_assignments: int = Field(default=100, ge=1, le=500)
 
 
+class BulkDecidePreviewRequest(BaseModel):
+    queue: str = Field(max_length=32)
+    max_records: int = Field(default=25, ge=1, le=100)
+
+
+class BulkDecideExecuteRequest(BaseModel):
+    queue: str = Field(max_length=32)
+    max_records: int = Field(default=25, ge=1, le=100)
+    publish_identity_only: bool = False
+    rationale: str = Field(min_length=10, max_length=1600)
+
+
 @automation_router.post("/triage")
 def run_triage(payload: TriageRequest, request: Request,
                actor: Actor = Depends(require_permission("review.identity.decide")),
@@ -70,6 +85,49 @@ def run_triage(payload: TriageRequest, request: Request,
         return service.run_triage(
             actor, queue=payload.queue,
             max_assignments=payload.max_assignments,
+            correlation_id=_correlation_id(request))
+    except AutomationValidationFailed as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+
+
+@automation_router.post("/bulk-decide/preview")
+def bulk_decide_preview(payload: BulkDecidePreviewRequest,
+                        actor: Actor = Depends(require_permission("records.view")),
+                        _: Actor = Depends(csrf_protect),
+                        service: AutomationService = Depends(get_automation_service)) -> dict:
+    """Dry-run plan for one bulk-decide run: exact per-record steps,
+    zero writes. Actual execution requires a Super Admin session."""
+    try:
+        return service.bulk_decide_preview(
+            queue=payload.queue, max_records=payload.max_records,
+            initiator_email=actor.email)
+    except AutomationValidationFailed as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+
+
+@automation_router.post("/bulk-decide/execute")
+def bulk_decide_execute(payload: BulkDecideExecuteRequest, request: Request,
+                        actor: Actor = Depends(require_permission("review.identity.decide")),
+                        _: Actor = Depends(csrf_protect),
+                        service: AutomationService = Depends(get_automation_service)) -> dict:
+    """Execute one Super Admin-assigned bulk-decide run (cap 100).
+
+    Identity verification, source-evidence verification and — only for
+    the US approval-evidence queue — a recorded FDA approval are
+    written through the existing services with the initiating Super
+    Admin as actor; every rationale states the automation was requested
+    by that admin. Clinical claims are never auto-decided. Per-record
+    partial success is reported; a failed record never aborts the run.
+    """
+    if "Super Admin" not in set(actor.roles or ()):
+        raise HTTPException(
+            status_code=403,
+            detail="bulk-decide automation runs are Super Admin-assigned only")
+    try:
+        return service.execute_bulk_decide(
+            actor, queue=payload.queue, max_records=payload.max_records,
+            publish_identity_only=payload.publish_identity_only,
+            rationale=payload.rationale,
             correlation_id=_correlation_id(request))
     except AutomationValidationFailed as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from None

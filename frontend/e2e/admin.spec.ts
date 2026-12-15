@@ -433,6 +433,108 @@ test("automation view runs Super Admin-assigned triage and lists candidates", as
   await expect(page.getByRole("button", { name: "Open Publication" })).toBeVisible();
 });
 
+// Phase 4.54: bulk-decide preview writes nothing; execution is stamped
+// "Bulk automation requested by admin ..." with the initiating Super Admin.
+test("bulk decide previews then executes with admin attribution", async ({ page }) => {
+  const json = async (route: import("@playwright/test").Route, body: unknown) =>
+    route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) });
+  let capturedExecute: {
+    queue?: string;
+    max_records?: number;
+    publish_identity_only?: boolean;
+    rationale?: string;
+  } | null = null;
+
+  await mockDashboard(page);
+  await page.route("**/api/admin/automation/readiness", async (route) => {
+    await json(route, {
+      totals: { total: 15290, published: 1274, identity_verified: 1274, rejected: 0, pending_identity: 14016, regulatory_approved: 0, manufacturers: 0 },
+      by_jurisdiction: [],
+      regulatory_evidence: null,
+      publication: null,
+      claims_by_status: [],
+      review_workload: { unassigned: 14016 },
+      queues: { us_approval: "US approval-evidence candidates" },
+      note: "Super Admin-assigned automation.",
+    });
+  });
+  await page.route("**/api/admin/automation/bulk-decide/preview", async (route) => {
+    await json(route, {
+      queue: "us_approval",
+      queue_label: "US approval-evidence candidates",
+      candidate_total: 1161,
+      planned_records: 1,
+      summary: {
+        identity_verify: 1,
+        identity_skip: 0,
+        sources_to_verify: 1,
+        regulatory_record: 1,
+        records_with_pending_claims: 1,
+      },
+      skipped_human_state: 0,
+      plans: [{
+        medicine_id: "44444444-4444-4444-4444-444444444444",
+        generic_name: "Synthetic454mab",
+        jurisdiction: "US",
+        identity: "verify",
+        source_ids_to_verify: ["55555555-5555-5555-5555-555555555555"],
+        regulatory: "record_approved:NDA454000",
+        regulatory_reference: "NDA454000",
+        regulatory_source_id: "55555555-5555-5555-5555-555555555555",
+        pending_claims: 1,
+      }],
+      note: "Preview writes nothing.",
+    });
+  });
+  await page.route("**/api/admin/automation/bulk-decide/execute", async (route) => {
+    capturedExecute = route.request().postDataJSON() as typeof capturedExecute;
+    await json(route, {
+      run_id: "run454abc123",
+      queue: "us_approval",
+      queue_label: "US approval-evidence candidates",
+      requested_by_admin: "root@example.org",
+      initiated_by: "root@example.org",
+      processed: 1,
+      candidate_total: 1161,
+      counts: { identity_verified: 1, sources_verified: 1, regulatory_recorded: 1, published: 1 },
+      publish_identity_only: true,
+      publish_summary: { published_count: 1, skipped_count: 0 },
+      records: [{
+        medicine_id: "44444444-4444-4444-4444-444444444444",
+        generic_name: "Synthetic454mab",
+        steps: {
+          identity: "verified",
+          sources_verified: ["55555555-5555-5555-5555-555555555555"],
+          regulatory: "recorded_approved:NDA454000",
+          pending_claims_untouched: "1",
+          publish: "published_identity_only",
+        },
+      }],
+      note: "Every executed decision records the initiating admin.",
+    });
+  });
+
+  await page.goto("/admin/automation");
+  await expect(page.getByRole("heading", { name: "Review Automation" })).toBeVisible();
+  await expect(page.locator("body")).toContainText("Bulk decide (Super Admin-requested automation)");
+
+  await page.getByLabel(/Queue/, { exact: false }).last().selectOption("us_approval");
+  await page.getByLabel(/Rationale/).fill("Synthetic454 admin-requested automation validation run.");
+  await page.getByRole("button", { name: "Preview plan (writes nothing)" }).click();
+  await expect(page.locator("body")).toContainText("Preview · US approval-evidence candidates");
+  await expect(page.locator("body")).toContainText("Synthetic454mab");
+  await expect(page.locator("body")).toContainText("record_approved:NDA454000");
+
+  await page.getByLabel(/also publish identity-only/).check();
+  await page.getByRole("button", { name: "Execute bulk decide" }).click();
+  await expect(page.locator("body")).toContainText("run454abc123");
+  await expect(page.locator("body")).toContainText("requested by admin root@example.org");
+  await expect(page.locator("body")).toContainText("published_identity_only");
+  expect(capturedExecute?.queue).toBe("us_approval");
+  expect(capturedExecute?.publish_identity_only).toBe(true);
+  expect((capturedExecute?.rationale ?? "").length).toBeGreaterThanOrEqual(10);
+});
+
 // Role assignment uses a single-select dropdown (not a checkbox list);
 // the submitted invitation still carries a one-element roles array.
 test("invite role is a dropdown submitting a single role", async ({ page }) => {
