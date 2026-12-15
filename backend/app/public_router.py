@@ -45,8 +45,11 @@ class PublicDirectoryService:
             pattern = f"%{self._escape_like(q.strip().casefold())}%"
             clauses.append(
                 "(m.normalized_name ilike %s escape '\\'"
-                " or m.generic_name ilike %s escape '\\')")
-            params += [pattern, pattern]
+                " or m.generic_name ilike %s escape '\\'"
+                " or exists (select 1 from public.medicine_brands b"
+                " where b.medicine_id = m.id"
+                " and b.normalized_brand_name ilike %s escape '\\'))")
+            params += [pattern, pattern, pattern]
         where = " and ".join(clauses)
         params_tail = params
         with self._connect() as conn:
@@ -139,6 +142,7 @@ class PublicDirectoryService:
             "jurisdiction": row["country_code"],
             "regulatory_status": row["regulatory_status"],
             "manufacturer": row["manufacturer"],
+            "brands": [],
             "ingredients": [],
             "source": None,
             "published_claims_count": published_claims,
@@ -179,9 +183,20 @@ class PublicDirectoryService:
             }
             for r in cur.fetchall()
         }
+        cur.execute(
+            "select medicine_id, brand_name from public.medicine_brands"
+            " where medicine_id = any(%s) order by medicine_id, brand_name",
+            (ids,),
+        )
+        brands_by_med: dict[str, list[str]] = {}
+        for r in cur.fetchall():
+            if r.get("brand_name"):
+                brands_by_med.setdefault(str(r["medicine_id"]), []).append(
+                    r["brand_name"])
         for it in items:
             it["ingredients"] = by_med.get(it["id"], [])
             it["source"] = sources.get(it["id"])
+            it["brands"] = brands_by_med.get(it["id"], [])
 
 
 def get_public_directory_service() -> PublicDirectoryService:

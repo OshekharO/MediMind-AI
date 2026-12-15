@@ -415,6 +415,17 @@ export default function MedicineDirectory() {
                             .join(", ")}
                         </span>
                       ) : null}
+                      {medicine.brands.length > 0 ? (
+                        <span className="mt-1 block text-sm break-words text-slate-600">
+                          {medicine.brands.length === 1 ? "Brand: " : "Brands: "}
+                          {medicine.brands.join(", ")}
+                        </span>
+                      ) : null}
+                      {medicine.manufacturer ? (
+                        <span className="mt-1 block text-sm break-words text-slate-600">
+                          Manufacturer: {medicine.manufacturer}
+                        </span>
+                      ) : null}
                       <span className="mt-1 block text-sm leading-relaxed text-slate-600">
                         {medicine.clinical_status === "available"
                           ? `Published clinical information available (${medicine.published_claims_count} verified claim${medicine.published_claims_count === 1 ? "" : "s"}).`
@@ -544,6 +555,23 @@ export default function MedicineDirectory() {
                   ) : (
                     <p className="mt-2 text-sm leading-relaxed text-slate-600">
                       No ingredients are recorded for this verified identity yet.
+                    </p>
+                  )}
+                </div>
+
+                <div className="mt-5">
+                  <h4 className="font-display text-base font-bold text-ink">Brands</h4>
+                  {detail.brands.length > 0 ? (
+                    <ul className="mt-2 list-disc space-y-1 pl-5 text-sm leading-relaxed text-slate-700">
+                      {detail.brands.map((brand, index) => (
+                        <li key={`${brand}-${index}`} className="break-words">
+                          {brand}
+                        </li>
+                      ))}
+                    </ul>
+                  ) : (
+                    <p className="mt-2 text-sm leading-relaxed text-slate-600">
+                      No brand names are recorded for this verified identity yet.
                     </p>
                   )}
                 </div>

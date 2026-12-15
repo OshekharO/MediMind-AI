@@ -417,11 +417,7 @@ class DocumentAdapter:
             if isinstance(outcome, str):
                 result.errors.append({"index": index, "kind": "quarantine", "error": outcome})
                 continue
-            key = (
-                normalize_name(outcome["generic_name"]),
-                strength_key(outcome.get("strength")),
-                normalize_key(outcome.get("dosage_form")),
-            )
+            key = self._dedupe_key(outcome, row)
             if key in seen:
                 result.errors.append(
                     {"index": index, "kind": "quarantine", "error": "duplicate identity within file"}
@@ -437,6 +433,17 @@ class DocumentAdapter:
 
     def _record(self, row: dict, ctx: _Context) -> dict | str:
         raise NotImplementedError
+
+    def _dedupe_key(self, outcome: dict, row: dict):
+        """Within-file duplicate key. Default: medicine identity
+        (generic, strength, form). Product-level sources override so
+        distinct branded products sharing an identity are emitted as
+        separate observations instead of quarantined (Phase 4.48)."""
+        return (
+            normalize_name(outcome["generic_name"]),
+            strength_key(outcome.get("strength")),
+            normalize_key(outcome.get("dosage_form")),
+        )
 
     def _source(self, ctx: _Context, reference_identifier: str | None = None,
                 original_text: str | None = None) -> dict:
@@ -1365,7 +1372,7 @@ class StructuredRecordAdapter(DocumentAdapter):
                 {"claim_type": claim_type, "text": str(claim["text"]).strip(),
                  "source_index": 0, "jurisdiction": definition.jurisdiction}
             )
-        brands_raw = _as_list(_first(row, "brands", "brandnames", "brand_names"))
+        brands_raw = _as_list(_first(row, "brands", "brandnames", "brand_names", "brand_name"))
         brands = [str(b).strip() for b in brands_raw if str(b).strip()] if isinstance(brands_raw, list) else []
         ingredients = []
         for item in _as_list(_first(row, "ingredients")):
@@ -1392,7 +1399,86 @@ class StructuredRecordAdapter(DocumentAdapter):
                                      original_text=str(generic))],
             "claims": claims,
         }
+        if self.source_id == "openfda_drugsfda":
+            self._enrich_openfda(record, row, ctx)
         return record
+
+    def _dedupe_key(self, outcome: dict, row: dict):
+        # Phase 4.48: Drugs@FDA rows are product observations. Hundreds of
+        # branded products share one (generic, strength, form) identity;
+        # collapsing them at parse time (Phase 4.41) discarded the product
+        # distinctions. Key on the artifact's per-observation row hash
+        # when present; pipeline identity dedup still governs staging.
+        if self.source_id == "openfda_drugsfda":
+            artifact = row.get("source") if isinstance(row.get("source"), dict) else {}
+            row_hash = artifact.get("source_row_hash")
+            if row_hash:
+                return ("openfda_row", row_hash)
+            return (
+                normalize_name(outcome["generic_name"]),
+                strength_key(outcome.get("strength")),
+                normalize_key(outcome.get("dosage_form")),
+                normalize_key(_first(row, "brand_name", "brandname", "brands")),
+                normalize_key(_opt(_first(row, "manufacturer"))),
+                _opt(row.get("application_number")),
+            )
+        return super()._dedupe_key(outcome, row)
+
+    def _enrich_openfda(self, record: dict, row: dict, ctx) -> None:
+        """Preserve Drugs@FDA product-level distinctions (Phase 4.48).
+
+        The 4.41 extraction artifact carries per-observation provenance
+        (unique source_row_hash, document hash, extraction run, original
+        brand|sponsor|strength|form|route text) plus application number,
+        marketing status and the full ingredient list. Thread-local
+        adapter defaults would otherwise collapse all of that to the
+        generic name; instead the artifact values win (validator prefers
+        explicit top-level provenance keys), the reference becomes a
+        product-scoped application|brand locator, and the remaining
+        product fields are stamped into extraction_meta.
+        """
+        artifact = row.get("source") if isinstance(row.get("source"), dict) else {}
+        source = record["sources"][0]
+        brand_text = str(row.get("brand_name") or "").strip()
+        application = _opt(row.get("application_number"))
+        if application and brand_text:
+            reference = f"{application}|{brand_text[:90]}"
+        elif application:
+            reference = application
+        else:
+            reference = source.get("reference_identifier")
+        if reference:
+            source["reference_identifier"] = reference[:120]
+        original_text = artifact.get("original_text") or (
+            f"{brand_text or record['generic_name']} | {record.get('manufacturer') or ''} "
+            f"| {record.get('strength') or ''} | {record.get('dosage_form') or ''} "
+            f"| {record.get('route') or ''}"
+        )
+        source["original_text"] = str(original_text)[:8000]
+        if artifact.get("title"):
+            source["title"] = str(artifact["title"])
+        if isinstance(artifact.get("url"), str) and artifact["url"].startswith("https://"):
+            source["url"] = artifact["url"]
+        for key in ("source_hash", "source_row_hash", "parser_name",
+                    "parser_version", "extraction_run_id", "extracted_at",
+                    "provenance_status"):
+            if artifact.get(key):
+                source[key] = artifact[key]
+        meta = {
+            "layout": "structured",
+            "format": ctx.path.suffix.lower().lstrip("."),
+        }
+        for key, value in (
+            ("application_number", application),
+            ("brand_name", _opt(row.get("brand_name"))),
+            ("manufacturer", record.get("manufacturer")),
+            ("marketing_status", _opt(row.get("marketing_status"))),
+            ("route", record.get("route")),
+            ("ingredients", record.get("ingredients") or []),
+        ):
+            if value not in (None, "", []):
+                meta[key] = value
+        source["extraction_meta"] = meta
 
 
 class CdscoManualFileAdapter(DocumentAdapter):

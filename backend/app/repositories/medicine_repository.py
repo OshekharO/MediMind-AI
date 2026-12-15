@@ -1170,8 +1170,10 @@ class MedicineRepository:
         source_ids: list[str] = []
         created_sources: list[str] = []
         created_claims: list[str] = []
+        created_brands: list[str] = []
         sources_added = sources_existing = 0
         claims_added = claims_existing = 0
+        brands_added = 0
         try:
             for source in staged.sources:
                 matched = None
@@ -1257,6 +1259,49 @@ class MedicineRepository:
                 existing_sources.append(inserted[0])
                 sources_added += 1
 
+            # Phase 4.48: branded-product evidence attaches too. Stage-time
+            # brand insertion existed, but duplicates previously discarded
+            # their brands, so distinct products of an existing identity
+            # lost their brand relationships (e.g. all 8,569 OpenFDA
+            # medicines carried zero brands). Insert only brands not
+            # already recorded for this medicine (normalized comparison).
+            existing_brand_rows = (
+                self._client.table("medicine_brands")
+                .select("brand_name")
+                .eq("medicine_id", medicine_id)
+                .execute()
+                .data
+                or []
+            )
+            existing_brand_norms = {
+                normalize_name(str(r.get("brand_name") or ""))
+                for r in existing_brand_rows
+            }
+            for brand in medicine.brand_names:
+                if not brand or not brand.strip():
+                    continue
+                normalized_brand = normalize_name(brand)
+                if normalized_brand in existing_brand_norms:
+                    continue
+                inserted_brand = (
+                    self._client.table("medicine_brands")
+                    .insert(
+                        {
+                            "medicine_id": medicine_id,
+                            "brand_name": brand.strip(),
+                            "normalized_brand_name": normalized_brand,
+                            "country_code": medicine.country_code.upper(),
+                        }
+                    )
+                    .execute()
+                    .data
+                    or []
+                )
+                if inserted_brand:
+                    created_brands.append(str(inserted_brand[0]["id"]))
+                    existing_brand_norms.add(normalized_brand)
+                    brands_added += 1
+
             def _claim_key(row_source_id, claim_type, text, locator):
                 return (
                     str(row_source_id), claim_type,
@@ -1293,8 +1338,10 @@ class MedicineRepository:
                 self._delete_row_best_effort("medicine_claims", claim_id)
             for source_id in reversed(created_sources):
                 self._delete_row_best_effort("medicine_sources", source_id)
+            for brand_id in reversed(created_brands):
+                self._delete_row_best_effort("medicine_brands", brand_id)
             raise
-        if sources_added or claims_added:
+        if sources_added or claims_added or brands_added:
             self._record_audit(
                 medicine_id, "source_added", actor,
                 {
@@ -1302,6 +1349,7 @@ class MedicineRepository:
                     "sources_existing": sources_existing,
                     "claims_added": claims_added,
                     "claims_existing": claims_existing,
+                    "brands_added": brands_added,
                 },
                 ingestion_run_id,
             )
@@ -1310,6 +1358,7 @@ class MedicineRepository:
             "sources_existing": sources_existing,
             "claims_added": claims_added,
             "claims_existing": claims_existing,
+            "brands_added": brands_added,
         }
 
     def _get_or_create_ingredient(self, ingredient) -> str:

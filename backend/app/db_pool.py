@@ -23,7 +23,15 @@ POOL_MAX_SIZE = 8
 
 
 def pooled_connection(database_url: str) -> AbstractContextManager[psycopg.Connection]:
-    """Context manager yielding a pooled connection for ``database_url``."""
+    """Context manager yielding a pooled connection for ``database_url``.
+
+    An empty DSN means "not configured" (e.g. the hermetic E2E backend,
+    which blanks DATABASE_URL): fail fast instead of letting psycopg
+    default to a localhost server and burning the 30 s pool-acquire
+    timeout on every request.
+    """
+    if not (database_url or "").strip():
+        raise ValueError("database_url is not configured")
     pool = _POOLS.get(database_url)
     if pool is None:
         with _POOLS_LOCK:

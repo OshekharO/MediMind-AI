@@ -161,3 +161,27 @@ def test_public_detail_pending_404_and_jurisdiction_filter(public_client):
 
     resp = public_client.get("/api/public/medicines?jurisdiction=XX")
     assert resp.status_code == 422
+
+
+def test_public_brand_search_and_brands_payload(public_client):
+    # Phase 4.48: directory search matches brand names, and list/detail
+    # payloads carry the recorded brands for the verified identity.
+    med_id = _seed_public(generic="Brandsearchpub")
+    _api_sql(
+        "insert into public.medicine_brands"
+        " (medicine_id, brand_name, normalized_brand_name, country_code)"
+        " values (%s,'EXAMPLEBRANDPUB','examplebrandpub','IN')",
+        (med_id,),
+    )
+
+    resp = public_client.get("/api/public/medicines?q=examplebrandpub")
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["total"] == 1 and len(body["items"]) == 1
+    item = body["items"][0]
+    assert item["id"] == med_id
+    assert item["brands"] == ["EXAMPLEBRANDPUB"]
+
+    detail = public_client.get(f"/api/public/medicines/{med_id}")
+    assert detail.status_code == 200, detail.text
+    assert detail.json()["brands"] == ["EXAMPLEBRANDPUB"]

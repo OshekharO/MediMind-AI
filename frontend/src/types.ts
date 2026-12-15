@@ -57,6 +57,7 @@ export interface PublicMedicineSummary {
   jurisdiction: string;
   regulatory_status: string;
   manufacturer: string | null;
+  brands: string[];
   ingredients: PublicIngredient[];
   source: PublicSourceAttribution | null;
   published_claims_count: number;

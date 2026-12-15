@@ -306,26 +306,36 @@ export default function App() {
     }
     setError(null);
     setLoading(true);
+    const assistantId = newId();
+    // The directory lookup runs concurrently but must never block the chat
+    // reply: the reply renders (and the typing indicator clears) as soon as
+    // the chat responds; matching medicine cards attach when the lookup
+    // settles. Against an unconfigured backend the lookup used to hold the
+    // indicator for its full timeout even though the reply was ready.
+    const medicinesPromise = fetchPublicMedicines({ q: text, limit: 5 }).catch(() => null);
     try {
-      const [response, medicinePage] = await Promise.all([
-        sendChatMessage(text, sessionId),
-        fetchPublicMedicines({ q: text, limit: 5 }).catch(() => null),
-      ]);
+      const response = await sendChatMessage(text, sessionId);
       setSessionId(response.session_id);
       setBackend("online");
       setLastFailed(null);
-      const medicines = medicinePage?.items?.length ? medicinePage.items : undefined;
       setMessages((prev) => [
         ...prev,
         {
-          id: newId(),
+          id: assistantId,
           role: "assistant",
           content: response.reply,
           time: nowTime(),
           emergencyNotice: response.emergency_notice ?? undefined,
-          medicines,
+          medicines: undefined,
         },
       ]);
+      void medicinesPromise.then((medicinePage) => {
+        const medicines = medicinePage?.items?.length ? medicinePage.items : undefined;
+        if (!medicines) return;
+        setMessages((prev) =>
+          prev.map((m) => (m.id === assistantId ? { ...m, medicines } : m)),
+        );
+      });
     } catch (err) {
       setBackend("offline");
       setError(err instanceof Error ? err.message : "Something went wrong. Please try again.");
@@ -693,6 +703,12 @@ export default function App() {
                               {med.ingredients.length > 0 ? (
                                 <p className="mt-1 text-xs text-slate-600 dark:text-slate-300">
                                   {med.ingredients.map((i) => i.name).join(", ")}
+                                </p>
+                              ) : null}
+                              {med.brands.length > 0 ? (
+                                <p className="mt-1 text-xs text-slate-600 dark:text-slate-300">
+                                  {med.brands.length === 1 ? "Brand: " : "Brands: "}
+                                  {med.brands.join(", ")}
                                 </p>
                               ) : null}
                               <div className="mt-2 flex flex-wrap gap-1.5">
