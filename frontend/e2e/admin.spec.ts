@@ -355,3 +355,61 @@ test("admin inventory and source-data deep routes show sign-in when unauthentica
   await page.goto("/admin/source-data");
   await expect(page.getByRole("heading", { name: "Administrator sign in" })).toBeVisible();
 });
+
+// Role assignment uses a single-select dropdown (not a checkbox list);
+// the submitted invitation still carries a one-element roles array.
+test("invite role is a dropdown submitting a single role", async ({ page }) => {
+  const json = async (route: import("@playwright/test").Route, body: unknown) =>
+    route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) });
+  const roleNames = [
+    "Auditor", "Automation Acquisition", "Automation Evidence", "Automation Extraction",
+    "Automation Matching", "Automation QA", "Clinical Reviewer", "Data Reviewer",
+    "Publisher", "Super Admin",
+  ];
+  let captured: { email?: string; roles?: string[] } | null = null;
+
+  await page.route("**/api/admin/auth/me", async (route) => {
+    await json(route, {
+      user: { id: "33333333-3333-3333-3333-333333333333", email: "root@example.org", display_name: "Root" },
+      roles: ["Super Admin"],
+      permissions: ["records.view", "admin.users.manage"],
+      csrf_token: "test-csrf",
+    });
+  });
+  await page.route("**/api/admin/auth/invitations", async (route) => {
+    captured = route.request().postDataJSON() as { email?: string; roles?: string[] };
+    await json(route, {
+      invitation_token: "one-time-token-dropdown",
+      expires_at: "2026-12-16T00:00:00Z",
+      email: "invitee@example.org",
+    });
+  });
+  await page.route("**/api/admin/roles", async (route) => {
+    await json(route, { roles: roleNames.map((role) => ({ role, permissions: [] })) });
+  });
+  await page.route("**/api/admin/invitations**", async (route) => {
+    await json(route, { invitations: [], total: 0 });
+  });
+  await page.route("**/api/admin/users**", async (route) => {
+    await json(route, { users: [], total: 0, limit: 20, offset: 0 });
+  });
+
+  await page.goto("/admin/users");
+  await expect(page.getByRole("heading", { name: "Invite administrator" })).toBeVisible();
+  const roleSelect = page.getByLabel("Invite role");
+  await expect(roleSelect).toBeVisible();
+  await expect(roleSelect.locator("option")).toHaveCount(roleNames.length + 1);
+  await expect(page.getByRole("checkbox", { name: "Data Reviewer" })).toHaveCount(0);
+  // Create stays disabled until a role is chosen.
+  await expect(page.getByRole("button", { name: "Create invitation" })).toBeDisabled();
+
+  await page.getByLabel("Email", { exact: true }).fill("invitee@example.org");
+  await roleSelect.selectOption("Data Reviewer");
+  await expect(page.getByRole("button", { name: "Create invitation" })).toBeEnabled();
+  await page.getByRole("button", { name: "Create invitation" }).click();
+
+  await expect(page.locator("body")).toContainText("Assigned role: Data Reviewer");
+  expect(captured).not.toBeNull();
+  expect(captured!.roles).toEqual(["Data Reviewer"]);
+  expect(captured!.email).toBe("invitee@example.org");
+});

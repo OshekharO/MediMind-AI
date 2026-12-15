@@ -129,8 +129,10 @@ export default function UsersView({ me }: { me: AdminMe }) {
     }
   }
 
-  function toggleRole(list: string[], setList: (next: string[]) => void, role: string) {
-    setList(list.includes(role) ? list.filter((r) => r !== role) : [...list, role]);
+  // Role dropdowns assign a single role; submitted as a one-element array
+  // so the invitation / role-update APIs are unchanged.
+  function selectRole(setList: (next: string[]) => void, role: string) {
+    setList(role ? [role] : []);
   }
 
   // Copy the one-time token for manual delivery. The token stays only in
@@ -210,18 +212,21 @@ export default function UsersView({ me }: { me: AdminMe }) {
             <input type="email" required value={inviteEmail} onChange={(e) => setInviteEmail(e.target.value)}
               className="mt-1 block w-64 rounded-lg border border-slate-300 px-3 py-2 text-sm" />
           </label>
-          <fieldset>
-            <legend className="text-xs font-medium text-slate-600">Roles</legend>
-            <div className="mt-1 flex flex-wrap gap-2">
+          <label className="block">
+            <span className="text-xs font-medium text-slate-600">Role</span>
+            <select
+              aria-label="Invite role"
+              required
+              value={inviteRoles[0] ?? ""}
+              onChange={(e) => selectRole(setInviteRoles, e.target.value)}
+              className="mt-1 block min-h-[44px] w-64 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:border-teal-600 focus:ring-2 focus:ring-teal-100 focus:outline-none"
+            >
+              <option value="">Select a role</option>
               {roleNames.map((role) => (
-                <label key={role} className="flex items-center gap-1 text-sm text-slate-700">
-                  <input type="checkbox" checked={inviteRoles.includes(role)}
-                    onChange={() => toggleRole(inviteRoles, setInviteRoles, role)} />
-                  {role}
-                </label>
+                <option key={role} value={role}>{role}</option>
               ))}
-            </div>
-          </fieldset>
+            </select>
+          </label>
           <button type="submit" disabled={busy || !inviteEmail.trim() || inviteRoles.length === 0}
             className="rounded-lg bg-teal-700 px-4 py-2 text-sm font-semibold text-white hover:bg-teal-800 disabled:opacity-50">
             Create invitation
@@ -316,24 +321,33 @@ export default function UsersView({ me }: { me: AdminMe }) {
             Save display name
           </button>
 
-          <fieldset className="mt-5">
-            <legend className="text-xs font-medium text-slate-600">Roles</legend>
+          <div className="mt-5">
+            <label htmlFor="edit-user-role" className="text-xs font-medium text-slate-600">Role</label>
             {isSelf && <p className="mt-1 text-xs text-slate-500">You cannot change your own roles (enforced server-side).</p>}
-            <div className="mt-2 flex flex-wrap gap-3">
+            {detail.roles.length > 1 && (
+              <p className="mt-1 max-w-md text-xs text-slate-500">
+                Currently assigned: {detail.roles.join(", ")}. Saving assigns only the selected role.
+              </p>
+            )}
+            <select
+              id="edit-user-role"
+              aria-label="Edit user role"
+              disabled={isSelf}
+              value={editRoles[0] ?? ""}
+              onChange={(e) => selectRole(setEditRoles, e.target.value)}
+              className="mt-1 block min-h-[44px] w-full max-w-md rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:border-teal-600 focus:ring-2 focus:ring-teal-100 focus:outline-none disabled:opacity-50"
+            >
+              <option value="">Select a role</option>
               {roleNames.map((role) => (
-                <label key={role} className="flex items-center gap-1 text-sm text-slate-700">
-                  <input type="checkbox" disabled={isSelf} checked={editRoles.includes(role)}
-                    onChange={() => toggleRole(editRoles, setEditRoles, role)} />
-                  {role}
-                </label>
+                <option key={role} value={role}>{role}</option>
               ))}
-            </div>
+            </select>
             <button type="button" disabled={busy || isSelf || editRoles.length === 0}
               onClick={() => act("Roles updated", () => setUserRoles(detail.id, editRoles))}
               className="mt-2 rounded-lg bg-teal-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-teal-800 disabled:opacity-50">
-              Save roles
+              Save role
             </button>
-          </fieldset>
+          </div>
 
           <label className="mt-5 block max-w-md">
             <span className="text-xs font-medium text-slate-600">Reason for sensitive actions (recorded in audit)</span>
