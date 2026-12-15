@@ -13,6 +13,8 @@ from pathlib import Path
 import psycopg
 import pytest
 
+from app.ingestion.source_registry import list_sources
+
 DSN = os.environ.get("MEDIMIND_ADMIN_TEST_DATABASE_URL")
 pytestmark = pytest.mark.skipif(
     not DSN, reason="MEDIMIND_ADMIN_TEST_DATABASE_URL not set (disposable PostgreSQL required)"
@@ -195,7 +197,9 @@ def test_sources_enriched_23_pending_licences(app_client, service):
     resp = client.get("/api/admin/sources")
     assert resp.status_code == 200, resp.text
     body = resp.json()
-    assert body["total"] == 23
+    # Registry-derived counts (Phase 4.50): canonical registry is 33
+    # sources since Phase 4.46; derive instead of hardcoding.
+    assert body["total"] == len(list_sources())
     by_id = {s["source_id"]: s for s in body["sources"]}
     assert by_id["who_eml_2025"]["jurisdiction"] == "GLOBAL"
     assert by_id["ema_medicines"]["jurisdiction"] == "EU"
@@ -204,8 +208,9 @@ def test_sources_enriched_23_pending_licences(app_client, service):
     assert by_id["gujarat_edl"]["licence_by_scope"]["identity_only"]["decision"] == "pending"
     assert by_id["gujarat_edl"]["artifact_count"] == 0
     assert body["unresolved_artifact_count"] == 0
-    assert len(body["eligibility_blockers"]) == 21
-    assert len(body["licence_blockers"]) == 23
+    assert len(body["eligibility_blockers"]) == len(
+        [s for s in list_sources() if s.usage != "supported"])
+    assert len(body["licence_blockers"]) == len(list_sources())
 
 
 def test_sources_anonymous_401(app_client, service):

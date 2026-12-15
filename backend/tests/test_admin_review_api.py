@@ -15,6 +15,13 @@ from pathlib import Path
 import psycopg
 import pytest
 
+from app.ingestion.source_registry import list_sources
+
+# Registry size is derived (Phase 4.50): the canonical registry grew with
+# each ingestion phase (23 -> 33 by Phase 4.46); hardcoding the count made
+# these gated tests stale. Both endpoints seed from list_sources().
+REGISTRY_TOTAL = len(list_sources())
+
 DSN = os.environ.get("MEDIMIND_ADMIN_TEST_DATABASE_URL")
 pytestmark = pytest.mark.skipif(
     not DSN, reason="MEDIMIND_ADMIN_TEST_DATABASE_URL not set (disposable PostgreSQL required)"
@@ -258,7 +265,7 @@ def test_summary_counts_live_data(app_client, service):
     assert body["by_type"]["proposal"] == {"total": 1, "decided": 0, "pending": 1}
     assert body["conflicts_by_tier"] == {"strength_mismatch": 1}
     assert body["unresolved_entry_count"] == 1
-    assert body["source_blockers"]["total_sources"] == 23
+    assert body["source_blockers"]["total_sources"] == REGISTRY_TOTAL
     assert body["source_blockers"]["permission_required"] > 0
 
 
@@ -283,7 +290,7 @@ def test_sources_registry_readonly(app_client, service):
     resp = app_client.get("/api/admin/sources")
     assert resp.status_code == 200, resp.text
     body = resp.json()
-    assert body["total"] == 23
+    assert body["total"] == REGISTRY_TOTAL
     assert any(s["source_id"] == "pib_pmbjp" and s["usage"] == "supported" for s in body["sources"])
 
 
@@ -291,7 +298,7 @@ def test_sources_registry_reset_recovers_from_single_synthetic_row(app_client, s
     """Phase 4.31 regression: a leaked single-row registry must not shrink
     the endpoint. Simulates the cross-module leak (one synthetic row left
     by an earlier module), re-runs this module's reset helper, and pins
-    the canonical 23-row registry."""
+    the canonical registry."""
     with psycopg.connect(DSN, autocommit=True) as conn:
         with conn.cursor() as cur:
             cur.execute("select to_regclass('public.sources')")
@@ -314,7 +321,7 @@ def test_sources_registry_reset_recovers_from_single_synthetic_row(app_client, s
     resp = app_client.get("/api/admin/sources")
     assert resp.status_code == 200, resp.text
     body = resp.json()
-    assert body["total"] == 23
+    assert body["total"] == REGISTRY_TOTAL
     assert any(s["source_id"] == "dailymed_spl" and s["jurisdiction"] == "US" for s in body["sources"])
     assert all(s["usage"] != "supported" for s in body["eligibility_blockers"])
 

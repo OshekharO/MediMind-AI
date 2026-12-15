@@ -156,3 +156,16 @@ test("mobile viewport shows record cards with 44px review targets", async ({ pag
   expect(box!.height).toBeGreaterThanOrEqual(44);
   await expect(page.locator("body")).not.toHaveCSS("overflow-x", "hidden");
 });
+
+// Phase 4.50: tablet and desktop widths use the table layout, not cards.
+test("tablet and desktop widths show the queue table, not mobile cards", async ({ page }) => {
+  await mockSession(page);
+  for (const width of [768, 1280]) {
+    await page.setViewportSize({ width, height: 900 });
+    await page.goto("/admin/review");
+    await expect(page.getByRole("heading", { name: "Medicine review workspace" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Review", exact: true }).first()).toBeVisible();
+    await expect(page.getByRole("button", { name: "Review record" })).toHaveCount(0);
+    await expect(page.getByLabel("Regulatory evidence")).toBeVisible();
+  }
+});

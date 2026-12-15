@@ -33,6 +33,10 @@ from app.admin.publication_service import (
     PublicationNotFound,
     PublicationService,
 )
+from app.admin.regulatory_evidence import (
+    EVIDENCE_CASE_SQL,
+    classify_regulatory_evidence,
+)
 from app.admin.service import Actor, pooled_connection
 
 REGULATORY_DECISIONS = (
@@ -270,6 +274,16 @@ class MedicineReviewService:
                 " order by a.created_at desc, a.id desc limit 15"
             )
             recent_activity = [_clean_row(dict(r)) for r in cur.fetchall()]
+            # Phase 4.50: regulatory-evidence coverage from stored source
+            # rows (evidence classification only; recorded decisions are
+            # counted separately and remain zero until reviewers act).
+            cur.execute(
+                f"select m.country_code, {EVIDENCE_CASE_SQL} as evidence_state,"
+                " count(*)::int as n from public.medicines m"
+                " group by m.country_code, evidence_state order by 1, 2"
+            )
+            evidence_rows = [(r["country_code"], r["evidence_state"], int(r["n"]))
+                             for r in cur.fetchall()]
         eligible = 0
         evaluated = 0
         if candidate_total:
@@ -302,6 +316,18 @@ class MedicineReviewService:
             "claims_by_status": claims_by_status,
             "brands": brands,
             "review_workload": review_workload,
+            "regulatory_evidence": {
+                "by_jurisdiction_state": [
+                    {"country_code": cc, "evidence_state": st, "n": n}
+                    for cc, st, n in evidence_rows
+                ],
+                "approval_evidence_candidates": sum(
+                    n for _cc, st, n in evidence_rows
+                    if st == "official_approval_evidence"),
+                "note": "Evidence classification from stored source rows "
+                        "(Phase 4.50); not a recorded regulatory decision. "
+                        "Decisions require an authenticated reviewer.",
+            },
             "publication": {
                 "gate_prefilter_candidates": candidate_total,
                 "evaluated": evaluated,
@@ -321,7 +347,8 @@ class MedicineReviewService:
         search=None, dosage_form=None, verification_status=None,
         regulatory_status=None, published=None, review_state=None,
         assignee_id=None, missing=None, clinical=None,
-        has_verified_source=None, sort="priority", limit=50, offset=0,
+        has_verified_source=None, regulatory_evidence=None,
+        sort="priority", limit=50, offset=0,
     ) -> dict:
         clauses: list[str] = []
         params: list = []
@@ -401,6 +428,9 @@ class MedicineReviewService:
                 "exists (select 1 from public.medicine_sources ms4"
                 " where ms4.medicine_id = m.id and ms4.is_verified)")
             clauses.append(exists_sql if has_verified_source else f"not {exists_sql}")
+        if regulatory_evidence:
+            clauses.append(f"({EVIDENCE_CASE_SQL}) = %s")
+            params.append(regulatory_evidence)
         if search:
             clauses.append(
                 "(m.generic_name ilike %s or coalesce(m.manufacturer, '') ilike %s"
@@ -432,6 +462,7 @@ class MedicineReviewService:
             " cl.claim_count, cl.verified_claim_count, cl.undecided_claim_count,"
             " coalesce(rs.review_state, 'unassigned') as review_state,"
             " rs.assignee_id, au.email as assignee_email,"
+            f" {EVIDENCE_CASE_SQL} as regulatory_evidence_state,"
             f" {_SCORE_SQL} as priority_score"
         )
         from_sql = f" from public.medicines m {_QUEUE_AGGREGATES}"
@@ -594,6 +625,8 @@ class MedicineReviewService:
                 "assignee_email": None, "notes": None,
             },
             "regulatory_history": regulatory_history,
+            "regulatory_evidence": classify_regulatory_evidence(
+                str(medicine.get("country_code") or ""), sources),
             "eligibility": eligibility,
             "audit_history": {
                 "medicine_audit_log": medicine_audit,

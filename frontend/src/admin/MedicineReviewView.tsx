@@ -231,6 +231,7 @@ export default function MedicineReviewView({ me }: { me: AdminMe }) {
   const [reviewState, setReviewState] = useState("");
   const [missing, setMissing] = useState("");
   const [clinical, setClinical] = useState("");
+  const [regulatoryEvidence, setRegulatoryEvidence] = useState("");
   const [sort, setSort] = useState("priority");
 
   const [selected, setSelected] = useState<Set<string>>(new Set());
@@ -247,7 +248,7 @@ export default function MedicineReviewView({ me }: { me: AdminMe }) {
     return () => clearTimeout(t);
   }, [search]);
 
-  useEffect(() => { setOffset(0); }, [debouncedSearch, jurisdiction, sourceId, identityStatus, regulatoryStatus, published, reviewState, missing, clinical, sort]);
+  useEffect(() => { setOffset(0); }, [debouncedSearch, jurisdiction, sourceId, identityStatus, regulatoryStatus, published, reviewState, missing, clinical, regulatoryEvidence, sort]);
 
   const reloadOverview = useCallback(() => {
     fetchReviewOverview()
@@ -275,7 +276,7 @@ export default function MedicineReviewView({ me }: { me: AdminMe }) {
       published: published || undefined,
       review_state: reviewState || undefined,
       missing: missing || undefined,
-      clinical: clinical || undefined,
+      clinical: clinical || undefined, regulatory_evidence: regulatoryEvidence || undefined,
       sort,
       limit: PAGE_SIZE,
       offset,
@@ -283,7 +284,7 @@ export default function MedicineReviewView({ me }: { me: AdminMe }) {
       .then((r) => { setRows(r.items); setTotal(r.total); })
       .catch((e) => setListError(e instanceof Error ? e.message : "Could not load the review queue."))
       .finally(() => setLoading(false));
-  }, [debouncedSearch, jurisdiction, sourceId, identityStatus, regulatoryStatus, published, reviewState, missing, clinical, sort, offset]);
+  }, [debouncedSearch, jurisdiction, sourceId, identityStatus, regulatoryStatus, published, reviewState, missing, clinical, regulatoryEvidence, sort, offset]);
 
   const openDetail = useCallback((medicineId: string) => {
     setDetail(null);
@@ -304,9 +305,9 @@ export default function MedicineReviewView({ me }: { me: AdminMe }) {
       search: debouncedSearch || undefined, verification_status: identityStatus || undefined,
       regulatory_status: regulatoryStatus || undefined, published: published || undefined,
       review_state: reviewState || undefined, missing: missing || undefined,
-      clinical: clinical || undefined, sort, limit: PAGE_SIZE, offset,
+      clinical: clinical || undefined, regulatory_evidence: regulatoryEvidence || undefined, sort, limit: PAGE_SIZE, offset,
     }).then((r) => { setRows(r.items); setTotal(r.total); }).catch(() => undefined);
-  }, [detail, openDetail, reloadOverview, jurisdiction, sourceId, debouncedSearch, identityStatus, regulatoryStatus, published, reviewState, missing, clinical, sort, offset]);
+  }, [detail, openDetail, reloadOverview, jurisdiction, sourceId, debouncedSearch, identityStatus, regulatoryStatus, published, reviewState, missing, clinical, regulatoryEvidence, sort, offset]);
 
   async function runConfirm(rationale: string) {
     if (!confirm) return;
@@ -385,6 +386,7 @@ export default function MedicineReviewView({ me }: { me: AdminMe }) {
             ["Medicine identities", overview.totals.total, `${overview.totals.published} published`],
             ["Pending identity review", overview.totals.pending_identity, `${overview.totals.identity_verified} identity-verified`],
             ["Regulatory approved (recorded)", overview.totals.regulatory_approved, "never inferred across jurisdictions"],
+            ["Approval-evidence candidates", overview.regulatory_evidence?.approval_evidence_candidates ?? "—", "stored FDA/CDSCO evidence; decisions still need a reviewer"],
             ["Gate-eligible candidates", overview.publication.eligible, `${overview.publication.gate_prefilter_candidates} pass the data pre-filter`],
             ["Unassigned", overview.review_workload["unassigned"] ?? 0, "awaiting a reviewer"],
             ["In review", overview.review_workload["in_review"] ?? 0, ""],
@@ -490,6 +492,17 @@ export default function MedicineReviewView({ me }: { me: AdminMe }) {
               {CLINICAL_OPTIONS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
             </select>
           </div>
+          <div>
+            <label htmlFor="rq-evidence" className="text-xs font-semibold tracking-wider text-slate-500 uppercase">Regulatory evidence</label>
+            <select id="rq-evidence" value={regulatoryEvidence} onChange={(e) => setRegulatoryEvidence(e.target.value)} className={`mt-1 ${selectCtrl}`}>
+              <option value="">Any evidence state</option>
+              <option value="official_approval_evidence">Official approval evidence found</option>
+              <option value="official_withdrawal_evidence">Official withdrawal evidence found</option>
+              <option value="evidence_incomplete">Evidence incomplete</option>
+              <option value="conflicting_evidence">Conflicting evidence</option>
+              <option value="no_authoritative_evidence">No authoritative evidence located</option>
+            </select>
+          </div>
         </div>
       </section>
 
@@ -553,7 +566,7 @@ export default function MedicineReviewView({ me }: { me: AdminMe }) {
                     <td className="px-3 py-3 text-slate-700">{r.source_count} ({r.verified_source_count} verified)</td>
                     <td className="px-3 py-3 text-slate-700">{r.verified_claim_count} verified · {r.undecided_claim_count} undecided</td>
                     <td className="px-3 py-3"><Chip tone={statusTone(r.verification_status)}>{r.verification_status ?? "—"}</Chip>{r.is_published ? <span className="ml-1"><Chip tone="teal">published</Chip></span> : null}</td>
-                    <td className="px-3 py-3"><Chip tone={statusTone(r.regulatory_status)}>{r.regulatory_status ?? "—"}</Chip></td>
+                    <td className="px-3 py-3"><Chip tone={statusTone(r.regulatory_status)}>{r.regulatory_status ?? "—"}</Chip>{r.regulatory_evidence_state ? <span className="mt-1 block text-xs text-slate-500">evidence: {r.regulatory_evidence_state}</span> : null}</td>
                     <td className="px-3 py-3 text-slate-700">{r.review_state}{r.assignee_email ? <span className="block text-xs text-slate-500">{r.assignee_email}</span> : null}</td>
                     <td className="px-3 py-3 text-slate-700" title={r.priority_reasons.join("; ")}>{r.priority_score}</td>
                     <td className="px-3 py-3">
@@ -581,6 +594,7 @@ export default function MedicineReviewView({ me }: { me: AdminMe }) {
                 <div className="mt-3 flex flex-wrap gap-1">
                   <Chip tone={statusTone(r.verification_status)}>{r.verification_status ?? "—"}</Chip>
                   <Chip tone={statusTone(r.regulatory_status)}>{r.regulatory_status ?? "—"}</Chip>
+                  {r.regulatory_evidence_state ? <Chip>{r.regulatory_evidence_state}</Chip> : null}
                   <Chip>{r.review_state}</Chip>
                   <Chip>{r.source_count} source(s)</Chip>
                   <Chip>priority {r.priority_score}</Chip>
@@ -828,6 +842,13 @@ function MedicineDetail({
 
           <div>
             <h4 className="text-sm font-semibold text-slate-900">2 · Regulatory verification ({String(m.country_code ?? "—")})</h4>
+            {detail.regulatory_evidence && (
+              <p className="mt-1 text-sm text-slate-600">
+                Stored evidence classification: <span className="font-medium text-slate-800">{detail.regulatory_evidence.state}</span>
+                {detail.regulatory_evidence.reasons.length > 0 ? <> — {detail.regulatory_evidence.reasons.join("; ")}</> : null}
+                {" "}Classification is not a decision; recording one requires the form below.
+              </p>
+            )}
             {canRegulatory ? (
               <div className="mt-2 grid gap-3 sm:grid-cols-2">
                 <div>

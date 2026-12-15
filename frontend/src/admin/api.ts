@@ -984,6 +984,11 @@ export interface ReviewOverview {
   claims_by_status: Array<{ verification_status: string; n: number; verified_flagged: number }>;
   brands: { medicines_with_brands: number; brand_rows: number };
   review_workload: Record<string, number>;
+  regulatory_evidence?: {
+    by_jurisdiction_state: Array<{ country_code: string; evidence_state: string; n: number }>;
+    approval_evidence_candidates: number;
+    note: string;
+  };
   publication: {
     gate_prefilter_candidates: number; evaluated: number; eligible: number;
     truncated: boolean; note: string;
@@ -1000,6 +1005,7 @@ export interface ReviewQueueRow {
   route_of_admin: string | null;
   country_code: string | null;
   regulatory_status: string | null;
+  regulatory_evidence_state?: string | null;
   verification_status: string | null;
   is_published: boolean;
   verified_by: string | null;
@@ -1033,6 +1039,7 @@ export interface MedicineReviewDetail {
     notes: string | null; updated_by_email?: string | null;
   };
   regulatory_history: Array<Record<string, unknown>>;
+  regulatory_evidence?: { state: string; signals: string[]; reasons: string[] };
   eligibility: PublicationEligibility | null;
   audit_history: {
     medicine_audit_log: Array<Record<string, unknown>>;
@@ -1053,7 +1060,7 @@ export function fetchReviewQueue(params: {
   jurisdiction?: string; source_id?: string; manufacturer?: string; search?: string;
   dosage_form?: string; verification_status?: string; regulatory_status?: string;
   published?: string; review_state?: string; assignee_id?: string; missing?: string;
-  clinical?: string; has_verified_source?: string; sort?: string;
+  clinical?: string; has_verified_source?: string; regulatory_evidence?: string; sort?: string;
   limit?: number; offset?: number;
 }): Promise<{ total: number; limit: number; offset: number; items: ReviewQueueRow[] }> {
   const query = new URLSearchParams();

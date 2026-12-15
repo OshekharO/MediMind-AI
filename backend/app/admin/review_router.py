@@ -33,6 +33,7 @@ from app.admin.review_service import (
     ReviewValidationFailed,
     VersionConflict,
 )
+from app.admin.regulatory_evidence import EVIDENCE_STATES
 from app.admin.review_workspace_service import (
     REGULATORY_DECISIONS,
     REVIEW_STATES,
@@ -346,7 +347,8 @@ def list_review_medicines(
         regulatory_status: str | None = None, published: str | None = None,
         review_state: str | None = None, assignee_id: str | None = None,
         missing: str | None = None, clinical: str | None = None,
-        has_verified_source: str | None = None, sort: str = "priority",
+        has_verified_source: str | None = None, regulatory_evidence: str | None = None,
+        sort: str = "priority",
         limit: int = 50, offset: int = 0,
         actor: Actor = Depends(require_permission("records.view")),
         service: MedicineReviewService = Depends(get_workspace_service)) -> dict:
@@ -361,6 +363,8 @@ def list_review_medicines(
         raise HTTPException(status_code=422, detail="unsupported missing filter")
     if clinical is not None and clinical not in _WORKSPACE_CLINICAL:
         raise HTTPException(status_code=422, detail="unsupported clinical filter")
+    if regulatory_evidence is not None and regulatory_evidence not in EVIDENCE_STATES:
+        raise HTTPException(status_code=422, detail="unsupported regulatory_evidence filter")
     if sort not in _WORKSPACE_SORTS:
         raise HTTPException(status_code=422, detail="unsupported sort")
     for label, value in (("search", search), ("manufacturer", manufacturer),
@@ -395,7 +399,8 @@ def list_review_medicines(
         regulatory_status=regulatory_status, published=published_flag,
         review_state=review_state, assignee_id=effective_assignee,
         missing=missing, clinical=clinical,
-        has_verified_source=verified_source_flag, sort=sort,
+        has_verified_source=verified_source_flag,
+        regulatory_evidence=regulatory_evidence, sort=sort,
         limit=limit, offset=offset)
 
 
