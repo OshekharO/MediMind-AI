@@ -91,10 +91,12 @@ class ChatService:
             result = self._llm_provider.generate(system, user_text)
         except GeminiError as exc:
             logger.warning("llm draft failed kind=%s", type(exc).__name__)
-            return {"error_flag": "llm_unavailable"}
+            return {"error_flag": "llm_unavailable",
+                    "error_kind": type(exc).__name__}
         except Exception as exc:  # provider bug: never break chat safety
             logger.warning("llm draft failed kind=%s", type(exc).__name__)
-            return {"error_flag": "llm_unavailable"}
+            return {"error_flag": "llm_unavailable",
+                    "error_kind": type(exc).__name__}
 
         accepted, reasons = validate_llm_text(
             result.text,
@@ -160,6 +162,11 @@ class ChatService:
         else:
             if llm_draft and llm_draft.get("error_flag") not in flags:
                 flags.append(llm_draft["error_flag"])
+            # Sanitized provider failure kind (class name only, never
+            # provider payloads or credentials) for operator diagnosis.
+            error_kind = llm_draft.get("error_kind") if llm_draft else None
+            if error_kind and f"llm_error:{error_kind}" not in flags:
+                flags.append(f"llm_error:{error_kind}")
             reply = generate_response(
                 intent.label, safety, entities.as_dict(), retrieved)
 

@@ -341,6 +341,8 @@ def test_provider_failure_falls_back_without_breaking_chat():
     response = _chat(llm, [], "What is a clinical trial?")
     assert response.provider is None
     assert "llm_unavailable" in response.safety_flags
+    # Sanitized failure kind for operator diagnosis (no payloads/keys).
+    assert "llm_error:GeminiUnavailable" in response.safety_flags
     assert response.reply  # deterministic reply, chat still works
 
 
