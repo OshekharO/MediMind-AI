@@ -33,6 +33,14 @@ from app.admin.review_service import (
     ReviewValidationFailed,
     VersionConflict,
 )
+from app.admin.review_workspace_service import (
+    REGULATORY_DECISIONS,
+    REVIEW_STATES,
+    MedicineReviewService,
+    WorkspaceConflict,
+    WorkspaceNotFound,
+    WorkspaceValidationFailed,
+)
 from app.admin.source_service import (
     SourceConflict,
     SourceNotFound,
@@ -64,6 +72,18 @@ def get_review_service() -> ReviewService:
     if not settings.database_url:
         raise HTTPException(status_code=503, detail=NOT_CONFIGURED)
     return _review_service_for(settings.database_url)
+
+
+@lru_cache(maxsize=4)
+def _workspace_service_for(database_url: str) -> MedicineReviewService:
+    return MedicineReviewService(database_url)
+
+
+def get_workspace_service() -> MedicineReviewService:
+    settings = get_settings()
+    if not settings.database_url:
+        raise HTTPException(status_code=503, detail=NOT_CONFIGURED)
+    return _workspace_service_for(settings.database_url)
 
 
 @lru_cache(maxsize=4)
@@ -291,6 +311,213 @@ def verify_identity_batch(payload: IdentityBatchVerificationRequest, request: Re
             actor, payload.medicine_ids, payload.rationale,
             correlation_id=_correlation_id(request))
     except ReviewValidationFailed as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+
+# -- Phase 4.49 medicine review workspace -------------------------------------
+# Medicine-centric queue/detail/decisions over the existing domain tables.
+# Reads: records.view. Writes: review.identity.decide (identity rejection,
+# review state, assignment), review.regulatory.verify (regulatory records).
+# Actor identity is always session-derived; schemas carry no actor fields.
+# Publication remains exclusively in publication_router.
+
+_WORKSPACE_MISSING = (
+    "strength", "dosage_form", "manufacturer", "route", "brands",
+    "ingredients", "verified_source", "sources",
+)
+_WORKSPACE_CLINICAL = ("no_claims", "has_verified_claim", "has_undecided_claim")
+_WORKSPACE_SORTS = ("priority", "updated", "generic", "created")
+_MEDICINE_STATUSES = ("pending_review", "verified", "rejected")
+_REGULATORY_STATUSES = ("approved", "unknown", "withdrawn", "restricted")
+
+
+@review_router.get("/overview")
+def review_overview(actor: Actor = Depends(require_permission("records.view")),
+                    service: MedicineReviewService = Depends(get_workspace_service)) -> dict:
+    """Phase 4.49 dashboard aggregates from live tables (no hardcoding)."""
+    return service.overview(actor_permissions=actor.permissions, actor_roles=actor.roles)
+
+
+@review_router.get("/medicines")
+def list_review_medicines(
+        jurisdiction: str | None = None, source_id: str | None = None,
+        manufacturer: str | None = None, search: str | None = None,
+        dosage_form: str | None = None, verification_status: str | None = None,
+        regulatory_status: str | None = None, published: str | None = None,
+        review_state: str | None = None, assignee_id: str | None = None,
+        missing: str | None = None, clinical: str | None = None,
+        has_verified_source: str | None = None, sort: str = "priority",
+        limit: int = 50, offset: int = 0,
+        actor: Actor = Depends(require_permission("records.view")),
+        service: MedicineReviewService = Depends(get_workspace_service)) -> dict:
+    """Paginated server-side review queue with completeness filters."""
+    if verification_status is not None and verification_status not in _MEDICINE_STATUSES:
+        raise HTTPException(status_code=422, detail="unsupported verification_status")
+    if regulatory_status is not None and regulatory_status not in _REGULATORY_STATUSES:
+        raise HTTPException(status_code=422, detail="unsupported regulatory_status")
+    if review_state is not None and review_state not in REVIEW_STATES:
+        raise HTTPException(status_code=422, detail="unsupported review_state")
+    if missing is not None and missing not in _WORKSPACE_MISSING:
+        raise HTTPException(status_code=422, detail="unsupported missing filter")
+    if clinical is not None and clinical not in _WORKSPACE_CLINICAL:
+        raise HTTPException(status_code=422, detail="unsupported clinical filter")
+    if sort not in _WORKSPACE_SORTS:
+        raise HTTPException(status_code=422, detail="unsupported sort")
+    for label, value in (("search", search), ("manufacturer", manufacturer),
+                         ("dosage_form", dosage_form), ("source_id", source_id)):
+        if value is not None and len(value) > 200:
+            raise HTTPException(status_code=422, detail=f"{label} is too long.")
+    if not 1 <= limit <= 200 or offset < 0:
+        raise HTTPException(status_code=422, detail="limit must be 1..200 and offset >= 0")
+    published_flag: bool | None = None
+    if published is not None:
+        lowered = published.strip().lower()
+        if lowered in ("true", "1"):
+            published_flag = True
+        elif lowered in ("false", "0"):
+            published_flag = False
+        else:
+            raise HTTPException(status_code=422, detail="published must be true or false.")
+    verified_source_flag: bool | None = None
+    if has_verified_source is not None:
+        lowered = has_verified_source.strip().lower()
+        if lowered in ("true", "1"):
+            verified_source_flag = True
+        elif lowered in ("false", "0"):
+            verified_source_flag = False
+        else:
+            raise HTTPException(status_code=422, detail="has_verified_source must be true or false.")
+    effective_assignee = actor.user_id if assignee_id == "me" else assignee_id
+    return service.list_review_medicines(
+        jurisdiction=jurisdiction, source_id=source_id, manufacturer=manufacturer,
+        search=search, dosage_form=dosage_form,
+        verification_status=verification_status,
+        regulatory_status=regulatory_status, published=published_flag,
+        review_state=review_state, assignee_id=effective_assignee,
+        missing=missing, clinical=clinical,
+        has_verified_source=verified_source_flag, sort=sort,
+        limit=limit, offset=offset)
+
+
+@review_router.get("/medicines/{medicine_id}")
+def get_review_medicine(medicine_id: str,
+                        actor: Actor = Depends(require_permission("records.view")),
+                        service: MedicineReviewService = Depends(get_workspace_service)) -> dict:
+    """Full review detail: identity, brands, ingredients, source evidence,
+    claims, regulatory history, review state, eligibility gates, audit."""
+    try:
+        return service.get_review_detail(
+            medicine_id, actor_permissions=actor.permissions, actor_roles=actor.roles)
+    except WorkspaceNotFound:
+        raise HTTPException(status_code=404, detail="Medicine not found.")
+
+
+class IdentityRejectionRequest(BaseModel):
+    rationale: str = Field(min_length=3, max_length=2000)
+
+
+@review_router.post("/medicines/{medicine_id}/identity-rejection")
+def reject_medicine_identity(medicine_id: str, payload: IdentityRejectionRequest,
+                             request: Request,
+                             actor: Actor = Depends(require_permission("review.identity.decide")),
+                             _: Actor = Depends(csrf_protect),
+                             service: MedicineReviewService = Depends(get_workspace_service)) -> dict:
+    """Phase 4.49: explicit identity rejection (pending_review -> rejected)."""
+    try:
+        return service.reject_medicine_identity(
+            actor, medicine_id, rationale=payload.rationale,
+            correlation_id=_correlation_id(request))
+    except WorkspaceNotFound:
+        raise HTTPException(status_code=404, detail="Medicine not found.")
+    except WorkspaceConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    except WorkspaceValidationFailed as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+
+class ReviewStateRequest(BaseModel):
+    state: str = Field(max_length=32)
+    rationale: str | None = Field(default=None, max_length=2000)
+    assignee_id: str | None = Field(default=None, max_length=64)
+
+
+@review_router.post("/medicines/{medicine_id}/review-state")
+def set_medicine_review_state(medicine_id: str, payload: ReviewStateRequest,
+                              request: Request,
+                              actor: Actor = Depends(require_permission("review.identity.decide")),
+                              _: Actor = Depends(csrf_protect),
+                              service: MedicineReviewService = Depends(get_workspace_service)) -> dict:
+    """Phase 4.49: assignment / progress state (independent of verification)."""
+    if payload.state not in REVIEW_STATES:
+        raise HTTPException(status_code=422, detail="unsupported review state")
+    try:
+        return service.set_review_state(
+            actor, medicine_id, state=payload.state, rationale=payload.rationale,
+            assignee_id=payload.assignee_id,
+            assignee_provided=payload.assignee_id is not None,
+            correlation_id=_correlation_id(request))
+    except WorkspaceNotFound:
+        raise HTTPException(status_code=404, detail="Medicine not found.")
+    except WorkspaceValidationFailed as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+
+class BulkAssignRequest(BaseModel):
+    medicine_ids: list[str] = Field(min_length=1, max_length=100)
+    assignee_id: str | None = Field(default=None, max_length=64)
+    rationale: str | None = Field(default=None, max_length=2000)
+
+
+@review_router.post("/review-assignments/bulk")
+def bulk_assign_review(payload: BulkAssignRequest, request: Request,
+                       actor: Actor = Depends(require_permission("review.identity.decide")),
+                       _: Actor = Depends(csrf_protect),
+                       service: MedicineReviewService = Depends(get_workspace_service)) -> dict:
+    """Phase 4.49: per-record audited assignment with partial success.
+    assignee_id null unassigns; 'me' assigns to the session actor."""
+    effective = actor.user_id if payload.assignee_id == "me" else payload.assignee_id
+    try:
+        return service.bulk_assign(
+            actor, payload.medicine_ids, assignee_id=effective,
+            rationale=payload.rationale, correlation_id=_correlation_id(request))
+    except WorkspaceValidationFailed as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+
+class RegulatoryVerificationRequest(BaseModel):
+    # Deliberately no jurisdiction/reviewer fields: jurisdiction is derived
+    # from the medicine record and the reviewer from the session.
+    decision: str = Field(max_length=32)
+    rationale: str = Field(min_length=3, max_length=2000)
+    authority: str | None = Field(default=None, max_length=200)
+    reference_identifier: str | None = Field(default=None, max_length=200)
+    effective_on: str | None = Field(default=None, max_length=32)
+    expires_on: str | None = Field(default=None, max_length=32)
+    evidence_reference: str | None = Field(default=None, max_length=500)
+
+
+@review_router.post("/medicines/{medicine_id}/regulatory-verification")
+def record_regulatory_verification(medicine_id: str, payload: RegulatoryVerificationRequest,
+                                   request: Request,
+                                   actor: Actor = Depends(require_permission("review.regulatory.verify")),
+                                   _: Actor = Depends(csrf_protect),
+                                   service: MedicineReviewService = Depends(get_workspace_service)) -> dict:
+    """Phase 4.49: append-only jurisdiction-specific regulatory decision."""
+    if payload.decision not in REGULATORY_DECISIONS:
+        raise HTTPException(status_code=422, detail="unsupported regulatory decision")
+    try:
+        return service.record_regulatory_verification(
+            actor, medicine_id, decision=payload.decision,
+            authority=payload.authority,
+            reference_identifier=payload.reference_identifier,
+            effective_on=payload.effective_on, expires_on=payload.expires_on,
+            evidence_reference=payload.evidence_reference,
+            rationale=payload.rationale, correlation_id=_correlation_id(request))
+    except WorkspaceNotFound:
+        raise HTTPException(status_code=404, detail="Medicine not found.")
+    except WorkspaceConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    except WorkspaceValidationFailed as exc:
         raise HTTPException(status_code=422, detail=str(exc))
 
 

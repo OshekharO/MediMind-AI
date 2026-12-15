@@ -965,3 +965,165 @@ export function publishMedicine(
 ): Promise<Record<string, unknown>> {
   return jpost(`/api/admin/publication/medicines/${encodeURIComponent(medicineId)}/publish`, payload);
 }
+
+// --- Phase 4.49 medicine review workspace --------------------------------------
+// Queue/detail/decisions over the existing domain. Read endpoints need
+// records.view; writes need their named permissions + CSRF (enforced by the
+// backend). Payloads carry NO reviewer identity -- the session actor is used.
+
+export interface ReviewOverview {
+  totals: {
+    total: number; published: number; identity_verified: number; rejected: number;
+    pending_identity: number; regulatory_approved: number; manufacturers: number;
+  };
+  by_jurisdiction: Array<{
+    country_code: string; total: number; published: number; pending: number;
+    verified: number; rejected: number; reg_approved: number;
+  }>;
+  by_source: Array<{ source_key: string; source_rows: number; medicines: number; verified_rows: number }>;
+  claims_by_status: Array<{ verification_status: string; n: number; verified_flagged: number }>;
+  brands: { medicines_with_brands: number; brand_rows: number };
+  review_workload: Record<string, number>;
+  publication: {
+    gate_prefilter_candidates: number; evaluated: number; eligible: number;
+    truncated: boolean; note: string;
+  };
+  recent_activity: Array<Record<string, unknown>>;
+}
+
+export interface ReviewQueueRow {
+  id: string;
+  generic_name: string;
+  manufacturer: string | null;
+  strength_text: string | null;
+  dosage_form: string | null;
+  route_of_admin: string | null;
+  country_code: string | null;
+  regulatory_status: string | null;
+  verification_status: string | null;
+  is_published: boolean;
+  verified_by: string | null;
+  verified_at: string | null;
+  updated_at: string | null;
+  brands: string[];
+  brand_count: number;
+  ingredients: string[];
+  ingredient_count: number;
+  source_count: number;
+  verified_source_count: number;
+  distinct_source_systems: number;
+  claim_count: number;
+  verified_claim_count: number;
+  undecided_claim_count: number;
+  review_state: string;
+  assignee_id: string | null;
+  assignee_email: string | null;
+  priority_score: number;
+  priority_reasons: string[];
+}
+
+export interface MedicineReviewDetail {
+  medicine: Record<string, unknown> & { id: string; generic_name: string };
+  brands: Array<Record<string, unknown>>;
+  ingredients: Array<Record<string, unknown>>;
+  sources: Array<Record<string, unknown>>;
+  claims: Array<Record<string, unknown>>;
+  review_state: {
+    review_state: string; assignee_id: string | null; assignee_email: string | null;
+    notes: string | null; updated_by_email?: string | null;
+  };
+  regulatory_history: Array<Record<string, unknown>>;
+  eligibility: PublicationEligibility | null;
+  audit_history: {
+    medicine_audit_log: Array<Record<string, unknown>>;
+    admin_audit_logs: Array<Record<string, unknown>>;
+  };
+  related: {
+    same_normalized_name: Array<Record<string, unknown>>;
+    same_name_other_jurisdictions: number;
+    note: string;
+  };
+}
+
+export function fetchReviewOverview(): Promise<ReviewOverview> {
+  return jget<ReviewOverview>("/api/admin/review/overview");
+}
+
+export function fetchReviewQueue(params: {
+  jurisdiction?: string; source_id?: string; manufacturer?: string; search?: string;
+  dosage_form?: string; verification_status?: string; regulatory_status?: string;
+  published?: string; review_state?: string; assignee_id?: string; missing?: string;
+  clinical?: string; has_verified_source?: string; sort?: string;
+  limit?: number; offset?: number;
+}): Promise<{ total: number; limit: number; offset: number; items: ReviewQueueRow[] }> {
+  const query = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== undefined && value !== "") query.set(key, String(value));
+  }
+  return jget(`/api/admin/review/medicines?${query.toString()}`);
+}
+
+export function fetchMedicineReviewDetail(medicineId: string): Promise<MedicineReviewDetail> {
+  return jget<MedicineReviewDetail>(`/api/admin/review/medicines/${encodeURIComponent(medicineId)}`);
+}
+
+export function rejectMedicineIdentity(
+  medicineId: string,
+  rationale: string,
+): Promise<Record<string, unknown>> {
+  return jpost(`/api/admin/review/medicines/${encodeURIComponent(medicineId)}/identity-rejection`, { rationale });
+}
+
+export function setMedicineReviewState(
+  medicineId: string,
+  payload: { state: string; rationale?: string; assignee_id?: string },
+): Promise<Record<string, unknown>> {
+  return jpost(`/api/admin/review/medicines/${encodeURIComponent(medicineId)}/review-state`, payload);
+}
+
+export function bulkAssignReview(
+  medicineIds: string[],
+  assigneeId: string | null,
+  rationale?: string,
+): Promise<{
+  updated_count: number; skipped_count: number; assignee_id: string | null;
+  updated: Array<Record<string, unknown>>; skipped: Array<{ medicine_id: string; reason: string }>;
+}> {
+  return jpost("/api/admin/review/review-assignments/bulk", {
+    medicine_ids: medicineIds,
+    assignee_id: assigneeId,
+    ...(rationale ? { rationale } : {}),
+  });
+}
+
+export function recordRegulatoryVerification(
+  medicineId: string,
+  payload: {
+    decision: string; rationale: string; authority?: string | null;
+    reference_identifier?: string | null; effective_on?: string | null;
+    expires_on?: string | null; evidence_reference?: string | null;
+  },
+): Promise<Record<string, unknown>> {
+  return jpost(`/api/admin/review/medicines/${encodeURIComponent(medicineId)}/regulatory-verification`, payload);
+}
+
+export function decideMedicineSource(
+  sourceRowId: string,
+  payload: { decision: string; rationale: string },
+): Promise<Record<string, unknown>> {
+  return jpost(`/api/admin/clinical/sources/${encodeURIComponent(sourceRowId)}/decision`, payload);
+}
+
+export function bulkPublishMedicines(
+  medicineIds: string[],
+  rationale: string,
+): Promise<{
+  published_count: number; skipped_count: number;
+  published: Array<Record<string, unknown>>;
+  skipped: Array<{ medicine_id: string; reason: string }>;
+}> {
+  return jpost("/api/admin/publication/publish/batch", {
+    medicine_ids: medicineIds,
+    rationale,
+  });
+}

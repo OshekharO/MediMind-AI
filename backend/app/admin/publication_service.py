@@ -843,6 +843,49 @@ class PublicationService:
             "blocked_gate_ids": [],
         }
 
+    def publish_batch(self, actor: Actor, medicine_ids, *, rationale: str | None,
+                      correlation_id: str | None) -> dict:
+        """Phase 4.49: safe bulk publication with per-record results.
+
+        Every item goes through the single-record `publish` path (full
+        gate re-derivation under row locks, mandatory rationale, dual
+        audit, session-derived Super Admin bypass semantics). Failures
+        are per-record and never abort the batch; the summary never
+        claims success for skipped items."""
+        rationale_clean = (rationale or "").strip()
+        if not rationale_clean:
+            raise PublicationValidationFailed("publication requires a rationale")
+        if len(rationale_clean) > 2000:
+            raise PublicationValidationFailed("rationale is too long")
+        if not medicine_ids or len(medicine_ids) > 100:
+            raise PublicationValidationFailed(
+                "medicine_ids must contain between 1 and 100 items")
+        seen: list[str] = []
+        for raw in medicine_ids:
+            if raw not in seen:
+                seen.append(raw)
+        published, skipped = [], []
+        for raw in seen:
+            try:
+                result = self.publish(actor, str(raw), rationale=rationale_clean,
+                                      jurisdiction=None, correlation_id=correlation_id)
+            except PublicationNotFound:
+                skipped.append({"medicine_id": str(raw), "reason": "medicine not found"})
+                continue
+            except PublicationConflict as exc:
+                skipped.append({"medicine_id": str(raw), "reason": str(exc)})
+                continue
+            except PublicationValidationFailed as exc:
+                skipped.append({"medicine_id": str(raw), "reason": str(exc)})
+                continue
+            published.append(result)
+        return {
+            "published_count": len(published),
+            "skipped_count": len(skipped),
+            "published": published,
+            "skipped": skipped,
+        }
+
     def unpublish(self, actor: Actor, medicine_id: str, *, rationale: str | None,
                   jurisdiction: str | None, correlation_id: str | None) -> dict:
         """Reverse a publication (Phase 4.37 reversibility).

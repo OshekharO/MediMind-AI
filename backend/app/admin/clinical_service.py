@@ -37,6 +37,12 @@ from app.admin.service import Actor, pooled_connection
 from app.ingestion.normalizer import normalize_claim_text
 
 CLINICAL_DECISIONS = ("verify", "reject", "defer", "request_correction")
+# Phase 4.49: per-source-row decisions, independent of identity and claim
+# verification. verify delegates to the Phase 4.26 path; reject records a
+# terminal source rejection (never verifiable afterwards through this
+# workflow); request_evidence leaves the row pending with the request
+# preserved in review_notes and both audit trails.
+SOURCE_DECISIONS = ("verify", "reject", "request_evidence")
 CLAIM_STATUSES = (
     "pending_review", "needs_correction", "verified", "rejected", "superseded",
 )
@@ -589,4 +595,105 @@ class ClinicalReviewService:
             "reviewer": updated["reviewer"],
             "verified_at": updated["verified_at"],
             "review_notes": updated["review_notes"],
+        }
+
+    def decide_source(
+        self, actor: Actor, source_row_id: str, *, decision: str,
+        rationale: str | None, correlation_id: str | None,
+    ) -> dict:
+        """Phase 4.49: verify / reject / request-evidence for one source row.
+
+        ``verify`` is exactly the Phase 4.26 behaviour (same blockers,
+        same state, delegating to `verify_source`). ``reject`` moves the
+        row to the existing `rejected` status with is_verified staying
+        false and verified_at staying NULL (schema invariants). 
+        ``request_evidence`` keeps `pending_review` and records the
+        request in review_notes + dual audit. Already verified/rejected
+        rows are terminal here and conflict for every decision."""
+        if decision not in SOURCE_DECISIONS:
+            raise ClinicalValidationFailed(
+                f"decision must be one of {', '.join(SOURCE_DECISIONS)}")
+        if decision == "verify":
+            return self.verify_source(
+                actor, source_row_id, rationale=rationale,
+                correlation_id=correlation_id)
+        rationale_clean = (rationale or "").strip()
+        if not rationale_clean:
+            raise ClinicalValidationFailed(
+                f"source decision {decision} requires a rationale")
+        if len(rationale_clean) > 2000:
+            raise ClinicalValidationFailed("rationale is too long")
+
+        with self._connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                "select id, medicine_id, source_id, verification_status,"
+                " is_verified, reviewer, review_notes"
+                " from public.medicine_sources where id = %s for update",
+                (source_row_id,),
+            )
+            source = cur.fetchone()
+            if source is None:
+                raise ClinicalNotFound(source_row_id)
+            current = source.get("verification_status") or "pending_review"
+            if current == "verified" or source.get("is_verified"):
+                raise ClinicalConflict(
+                    "source is already verified; decisions are not re-recorded")
+            if current == "rejected":
+                raise ClinicalConflict(
+                    "rejected sources cannot be re-decided in this workflow")
+            if decision == "reject":
+                new_status = "rejected"
+                notes = f"Rejected: {rationale_clean}"
+                audit_action = "source_rejected"
+            else:  # request_evidence: row stays pending, request preserved
+                new_status = "pending_review"
+                notes = f"Evidence requested: {rationale_clean}"
+                audit_action = "source_evidence_requested"
+            cur.execute(
+                "update public.medicine_sources"
+                " set verification_status = %s, reviewer = %s, review_notes = %s,"
+                " updated_at = now() where id = %s"
+                " returning id, verification_status, is_verified, reviewer",
+                (new_status, actor.email, notes, source_row_id),
+            )
+            updated = _clean_row(dict(cur.fetchone()))
+            cur.execute(
+                "insert into public.medicine_audit_log"
+                " (medicine_id, action, actor, details)"
+                " values (%s, %s, %s, %s)",
+                (
+                    source["medicine_id"],
+                    audit_action,
+                    actor.email,
+                    Json({
+                        "source_row_id": source_row_id,
+                        "registered_source_id": source.get("source_id"),
+                        "decision": decision,
+                        "reason": rationale_clean,
+                        "previous_status": current,
+                        "new_status": new_status,
+                        "reviewer": actor.email,
+                    }),
+                ),
+            )
+            cur.execute(
+                "insert into public.admin_audit_logs"
+                " (actor_id, event_type, outcome, target_type, target_id, reason, correlation_id)"
+                " values (%s, 'clinical_source_decision', 'success', 'medicine_source', %s, %s, %s)",
+                (
+                    actor.user_id, source_row_id,
+                    f"decision={decision};{rationale_clean}"[:1000],
+                    correlation_id,
+                ),
+            )
+            conn.commit()
+        return {
+            "source_row_id": source_row_id,
+            "registered_source_id": source.get("source_id"),
+            "decision": decision,
+            "previous_status": current,
+            "status": updated["verification_status"],
+            "is_verified": bool(updated["is_verified"]),
+            "reviewer": updated["reviewer"],
+            "review_notes": notes,
         }

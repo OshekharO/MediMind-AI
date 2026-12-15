@@ -10,6 +10,7 @@ import ArtifactsView from "./ArtifactsView";
 import AuditLogsView from "./AuditLogsView";
 import { ClinicalClaimsView } from "./ClinicalClaimsView";
 import { PublicationView } from "./PublicationView";
+import MedicineReviewView from "./MedicineReviewView";
 import { IdentityCandidatesView } from "./IdentityCandidatesView";
 import UsersView from "./UsersView";
 import {
@@ -41,11 +42,12 @@ import {
 } from "./api";
 
 type ViewId =
-  | "overview" | "users" | "sources" | "artifacts" | "clinical" | "publication" | "identity-candidates" | "proposals" | "conflicts"
+  | "overview" | "medicine-review" | "users" | "sources" | "artifacts" | "clinical" | "publication" | "identity-candidates" | "proposals" | "conflicts"
   | "duplicates" | "nonmedicine" | "unresolved" | "history" | "qa" | "audit";
 
 const NAV: Array<{ id: ViewId; label: string; permissions: string[] }> = [
   { id: "overview", label: "Overview", permissions: ["records.view"] },
+  { id: "medicine-review", label: "Medicine Review", permissions: ["records.view"] },
   { id: "users", label: "Users & Admins", permissions: ["admin.users.manage"] },
   { id: "sources", label: "Sources", permissions: ["records.view"] },
   { id: "artifacts", label: "Evidence & Storage", permissions: ["records.view"] },
@@ -181,6 +183,7 @@ export default function Dashboard({ me, onLogout, onRefreshSession, initialView 
 
         <section className="min-w-0 flex-1">
           {effectiveView === "overview" && <OverviewView onOpen={(v) => go(v)} />}
+          {effectiveView === "medicine-review" && <MedicineReviewView me={me} />}
           {effectiveView === "users" && <UsersView me={me} />}
           {effectiveView === "artifacts" && <ArtifactsView me={me} />}
           {effectiveView === "clinical" && <ClinicalClaimsView me={me} />}
@@ -306,6 +309,10 @@ function OverviewView({ onOpen }: { onOpen: (v: ViewId) => void }) {
         <button type="button" onClick={() => onOpen("proposals")}
           className="rounded-lg bg-teal-700 px-4 py-2 text-sm font-semibold text-white hover:bg-teal-800">
           Open identity proposals
+        </button>
+        <button type="button" onClick={() => onOpen("medicine-review")}
+          className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-100">
+          Open medicine review queue
         </button>
         <button type="button" onClick={() => onOpen("qa")}
           className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-100">

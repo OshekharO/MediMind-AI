@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field
 from app.admin.clinical_service import (
     CLAIM_STATUSES,
     QUEUE_BUCKETS,
+    SOURCE_DECISIONS,
     ClinicalConflict,
     ClinicalNotFound,
     ClinicalReviewService,
@@ -128,6 +129,40 @@ def verify_source(source_row_id: str, payload: SourceVerificationRequest,
     try:
         return service.verify_source(
             actor, source_row_id, rationale=payload.rationale,
+            correlation_id=_correlation_id(request),
+        )
+    except ClinicalNotFound:
+        raise HTTPException(status_code=404, detail="Source not found.")
+    except ClinicalValidationFailed as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    except ClinicalConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+
+
+# Phase 4.49: per-source-row decision (verify / reject / request_evidence).
+# Same permission + CSRF contract as verify; the service keeps verified and
+# rejected rows terminal and records every decision in both audit logs.
+
+class SourceDecisionRequest(BaseModel):
+    decision: str = Field(max_length=32)
+    rationale: str = Field(max_length=2000)
+
+
+@clinical_router.post("/sources/{source_row_id}/decision")
+def decide_source(source_row_id: str, payload: SourceDecisionRequest,
+                  request: Request,
+                  actor: Actor = Depends(require_permission("sources.licence.review")),
+                  _: Actor = Depends(csrf_protect),
+                  service: ClinicalReviewService = Depends(get_clinical_service)) -> dict:
+    if payload.decision not in SOURCE_DECISIONS:
+        raise HTTPException(
+            status_code=422,
+            detail=f"decision must be one of {', '.join(SOURCE_DECISIONS)}.",
+        )
+    try:
+        return service.decide_source(
+            actor, source_row_id, decision=payload.decision,
+            rationale=payload.rationale,
             correlation_id=_correlation_id(request),
         )
     except ClinicalNotFound:

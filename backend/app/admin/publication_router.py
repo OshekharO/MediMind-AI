@@ -112,6 +112,29 @@ class PublicationRequest(BaseModel):
     jurisdiction: str | None = Field(default=None, max_length=10)
 
 
+class PublicationBatchRequest(BaseModel):
+    # Same contract as PublicationRequest, batched by the service with
+    # per-record gate re-derivation and partial-success results.
+    medicine_ids: list[str] = Field(min_length=1, max_length=100)
+    rationale: str = Field(min_length=1, max_length=2000)
+
+
+@publication_router.post("/publish/batch")
+def publish_batch(payload: PublicationBatchRequest, request: Request,
+                  actor: Actor = Depends(require_permission("review.publish")),
+                  _: Actor = Depends(csrf_protect),
+                  service: PublicationService = Depends(get_publication_service)) -> dict:
+    """Phase 4.49: bulk publication. Each medicine is published through
+    the single-record path (gates re-derived, dual-audited); blocked or
+    missing records return per-item reasons instead of failing the batch."""
+    try:
+        return service.publish_batch(
+            actor, payload.medicine_ids, rationale=payload.rationale,
+            correlation_id=_correlation_id(request))
+    except PublicationValidationFailed as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+
 @publication_router.post("/medicines/{medicine_id}/publish")
 def publish_medicine(medicine_id: str, payload: PublicationRequest,
                      request: Request,
