@@ -277,3 +277,30 @@ on or off.
    test (this phase could not, by design, use any key).
 5. Optionally pin a versioned model instead of the
    `gemini-flash-latest` alias for reproducibility.
+
+## Addendum — live activation verified (2026-12-15)
+
+After owner env updates on Render, a first probe showed
+`llm.ready=true` but chat falling back with `llm_unavailable`
+(provider-side failure during the rollout window). A diagnostics
+commit (`e251eee`) surfaced the sanitized provider error kind in
+`safety_flags`; during the subsequent redeploy the production
+environment was aligned (model now pinned as `gemini-3.6-flash` in
+Render env, per `/health`) and live verification succeeded:
+
+- `GET /health`: `llm.enabled=true, configured=true, ready=true,
+  model=gemini-3.6-flash`.
+- General question: `provider="gemini"`, `is_placeholder=false`,
+  `is_general_educational=true`, no safety flags.
+- Medicine question (Paracetamol): `provider="gemini"`, grounded in
+  the retrieved published record (500 mg / 650 mg tablets) and
+  explicitly stating verified evidence contains no uses — no
+  invented indication.
+- Dosage, diagnosis, emergency/overdose probes: deterministic
+  responses unchanged, `provider=null`, 112 notice intact.
+
+Live connectivity and production activation are therefore confirmed
+working as of this addendum. The exposed example key remains
+compromised regardless and must still be revoked if that has not
+already happened; the working production key is whatever the owner
+configured in Render (never inspected or recorded here).
