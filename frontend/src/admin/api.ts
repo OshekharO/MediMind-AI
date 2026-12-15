@@ -1058,7 +1058,7 @@ export function fetchReviewOverview(): Promise<ReviewOverview> {
 
 export function fetchReviewQueue(params: {
   jurisdiction?: string; source_id?: string; manufacturer?: string; search?: string;
-  dosage_form?: string; verification_status?: string; regulatory_status?: string;
+  dosage_form?: string; strength?: string; verification_status?: string; regulatory_status?: string;
   published?: string; review_state?: string; assignee_id?: string; missing?: string;
   clinical?: string; has_verified_source?: string; regulatory_evidence?: string; sort?: string;
   limit?: number; offset?: number;
@@ -1133,4 +1133,49 @@ export function bulkPublishMedicines(
     medicine_ids: medicineIds,
     rationale,
   });
+}
+
+// --- Phase 4.51 source-data explorer -------------------------------------------
+// Paginated medicine_sources observation rows (distinct from the registered
+// source registry served by fetchSources). Read-only, records.view.
+
+export interface SourceObservationRow {
+  id: string;
+  medicine_id: string;
+  source_id: string | null;
+  title: string | null;
+  url: string | null;
+  source_type: string | null;
+  publisher: string | null;
+  jurisdiction: string | null;
+  licence_status: string | null;
+  verification_status: string | null;
+  is_verified: boolean;
+  source_hash: string | null;
+  source_row_hash: string | null;
+  reference_identifier: string | null;
+  parser_name: string | null;
+  parser_version: string | null;
+  extraction_run_id: string | null;
+  ingestion_run_id: string | null;
+  extraction_meta: Record<string, unknown> | null;
+  artifact_id: string | null;
+  created_at: string | null;
+  generic_name: string;
+  country_code: string | null;
+  medicine_manufacturer: string | null;
+  medicine_verification_status: string | null;
+  medicine_is_published: boolean;
+}
+
+export function fetchSourceObservations(params: {
+  source_id?: string; jurisdiction?: string; search?: string; manufacturer?: string;
+  licence_status?: string; verification_status?: string; extraction_run_id?: string;
+  evidence?: string; sort?: string; limit?: number; offset?: number;
+}): Promise<{ total: number; limit: number; offset: number; items: SourceObservationRow[] }> {
+  const query = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== undefined && value !== "") query.set(key, String(value));
+  }
+  return jget(`/api/admin/sources/observations?${query.toString()}`);
 }

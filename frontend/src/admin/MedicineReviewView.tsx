@@ -205,7 +205,7 @@ interface BulkResult {
   failed: Array<{ id: string; reason: string }>;
 }
 
-export default function MedicineReviewView({ me }: { me: AdminMe }) {
+export default function MedicineReviewView({ me, initialDetailId }: { me: AdminMe; initialDetailId?: string | null }) {
   const canDecide = hasPermission(me, "review.identity.decide");
   const canRegulatory = hasPermission(me, "review.regulatory.verify");
   const canPublish = hasPermission(me, "review.publish");
@@ -294,6 +294,11 @@ export default function MedicineReviewView({ me }: { me: AdminMe }) {
       .catch((e) => setActionError(e instanceof Error ? e.message : "Could not load the medicine detail."))
       .finally(() => setDetailLoading(false));
   }, []);
+
+  // Phase 4.51: deep-link from Inventory / Source Data explorer.
+  useEffect(() => {
+    if (initialDetailId) openDetail(initialDetailId);
+  }, [initialDetailId, openDetail]);
 
   const refreshAfterWrite = useCallback((message: string) => {
     setNotice(message);

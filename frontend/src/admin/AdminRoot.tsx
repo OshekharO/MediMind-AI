@@ -102,7 +102,11 @@ export default function AdminRoot() {
     const path = window.location.pathname;
     const initialView = path.startsWith("/admin/users")
       ? "users"
-      : path.startsWith("/admin/review")
+      : path.startsWith("/admin/inventory")
+        ? "inventory"
+        : path.startsWith("/admin/source-data")
+          ? "source-data"
+          : path.startsWith("/admin/review")
         ? "medicine-review"
         : path.startsWith("/admin/artifacts")
         ? "artifacts"

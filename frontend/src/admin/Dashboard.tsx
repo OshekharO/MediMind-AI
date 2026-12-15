@@ -12,6 +12,8 @@ import { ClinicalClaimsView } from "./ClinicalClaimsView";
 import { PublicationView } from "./PublicationView";
 import MedicineReviewView from "./MedicineReviewView";
 import { IdentityCandidatesView } from "./IdentityCandidatesView";
+import InventoryView from "./InventoryView";
+import SourceDataView from "./SourceDataView";
 import UsersView from "./UsersView";
 import {
   fetchArtifactBlob,
@@ -22,6 +24,7 @@ import {
   fetchReviewItem,
   fetchReviewItems,
   fetchReviewQa,
+  fetchReviewOverview,
   fetchReviewSummary,
   fetchSources,
   formatDateTime,
@@ -37,17 +40,20 @@ import {
   type ReviewEvidence,
   type ReviewItemDetail,
   type ReviewItemSummary,
+  type ReviewOverview,
   type ReviewSummary,
   type SourceEntry,
 } from "./api";
 
 type ViewId =
-  | "overview" | "medicine-review" | "users" | "sources" | "artifacts" | "clinical" | "publication" | "identity-candidates" | "proposals" | "conflicts"
+  | "overview" | "medicine-review" | "inventory" | "source-data" | "users" | "sources" | "artifacts" | "clinical" | "publication" | "identity-candidates" | "proposals" | "conflicts"
   | "duplicates" | "nonmedicine" | "unresolved" | "history" | "qa" | "audit";
 
 const NAV: Array<{ id: ViewId; label: string; permissions: string[] }> = [
   { id: "overview", label: "Overview", permissions: ["records.view"] },
   { id: "medicine-review", label: "Medicine Review", permissions: ["records.view"] },
+  { id: "inventory", label: "Medicine Inventory", permissions: ["records.view"] },
+  { id: "source-data", label: "Source Data Explorer", permissions: ["records.view"] },
   { id: "users", label: "Users & Admins", permissions: ["admin.users.manage"] },
   { id: "sources", label: "Sources", permissions: ["records.view"] },
   { id: "artifacts", label: "Evidence & Storage", permissions: ["records.view"] },
@@ -123,15 +129,18 @@ export default function Dashboard({ me, onLogout, onRefreshSession, initialView 
   // display order, enabling previous/next navigation within that page.
   // Navigation only changes which item is shown; it records nothing.
   const [siblingIds, setSiblingIds] = useState<string[]>([]);
+  // Phase 4.51: medicine deep-link target from Inventory / Source Data.
+  const [reviewDetailId, setReviewDetailId] = useState<string | null>(null);
 
   // If the permitted nav changed (e.g. session refresh), an unreachable
   // view falls back to overview rather than rendering a hidden area.
   const effectiveView: ViewId = visibleNav.some((n) => n.id === view) ? view : "overview";
 
-  function go(next: ViewId) {
+  function go(next: ViewId, detailId?: string | null) {
     setView(next);
     setSelectedId(null);
     setSiblingIds([]);
+    setReviewDetailId(detailId ?? null);
   }
 
   return (
@@ -183,7 +192,13 @@ export default function Dashboard({ me, onLogout, onRefreshSession, initialView 
 
         <section className="min-w-0 flex-1">
           {effectiveView === "overview" && <OverviewView onOpen={(v) => go(v)} />}
-          {effectiveView === "medicine-review" && <MedicineReviewView me={me} />}
+          {effectiveView === "medicine-review" && <MedicineReviewView me={me} initialDetailId={reviewDetailId} />}
+          {effectiveView === "inventory" && (
+            <InventoryView me={me} onOpenReview={(medicineId) => go("medicine-review", medicineId ?? null)} />
+          )}
+          {effectiveView === "source-data" && (
+            <SourceDataView me={me} onOpenMedicine={(medicineId) => go("medicine-review", medicineId)} onOpenArtifacts={() => go("artifacts")} />
+          )}
           {effectiveView === "users" && <UsersView me={me} />}
           {effectiveView === "artifacts" && <ArtifactsView me={me} />}
           {effectiveView === "clinical" && <ClinicalClaimsView me={me} />}
@@ -226,12 +241,16 @@ export default function Dashboard({ me, onLogout, onRefreshSession, initialView 
 
 function OverviewView({ onOpen }: { onOpen: (v: ViewId) => void }) {
   const [summary, setSummary] = useState<ReviewSummary | null>(null);
+  const [overview, setOverview] = useState<ReviewOverview | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     fetchReviewSummary()
       .then(setSummary)
       .catch((e) => setError(e instanceof Error ? e.message : "Could not load the review summary."));
+    // Phase 4.51: dataset totals are live medicine/source identity counts,
+    // independent of the review-work queue below (596 items).
+    fetchReviewOverview().then(setOverview).catch(() => setOverview(null));
   }, []);
 
   if (error) return <StateBox kind="error" message={error} />;
@@ -258,7 +277,8 @@ function OverviewView({ onOpen }: { onOpen: (v: ViewId) => void }) {
         the signed-in administrator; publication happens only from the Publication
         area after every server-side gate passes.
       </p>
-      <div className="mt-5 grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
+      <h2 className="mt-6 text-sm font-semibold tracking-wider text-slate-500 uppercase">Review Operations</h2>
+      <div className="mt-3 grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
         <StatCard label="Total review items" value={summary.total_items} />
         <StatCard label="Pending decisions" value={summary.pending_total} />
         <StatCard label="Approved proposals" value={decisions["approve"] ?? 0} />
@@ -285,6 +305,49 @@ function OverviewView({ onOpen }: { onOpen: (v: ViewId) => void }) {
           value={summary.source_blockers.permission_required + summary.source_blockers.manual_only + summary.source_blockers.excluded}
           detail={`${summary.source_blockers.total_sources} registered sources`}
         />
+      </div>
+
+      <div className="mt-8">
+        <h2 className="text-sm font-semibold tracking-wider text-slate-500 uppercase">Dataset</h2>
+        <p className="mt-1 text-sm text-slate-600">
+          Live totals for the full medicine dataset. These are independent of the
+          review work queue above: most identities are pending and unpublished,
+          and pending identities need no review-work item to exist.
+        </p>
+        {overview ? (
+          <div className="mt-3 grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
+            <StatCard
+              label="Medicine identities"
+              value={overview.totals.total}
+              detail={overview.by_jurisdiction.map((j) => `${j.country_code} ${j.total}`).join(" · ")}
+            />
+            <StatCard label="Published identities" value={overview.totals.published} detail={`${overview.totals.identity_verified} identity-verified`} />
+            <StatCard label="Pending identities" value={overview.totals.pending_identity} detail={`${overview.totals.rejected} rejected`} />
+            <StatCard
+              label="Source observations"
+              value={overview.by_source.reduce((a, s) => a + s.source_rows, 0)}
+              detail={`across ${overview.by_source.length} source systems`}
+            />
+            <StatCard
+              label="Verified source observations"
+              value={overview.by_source.reduce((a, s) => a + s.verified_rows, 0)}
+              detail="identity-verified at source level"
+            />
+            <StatCard label="Review work items" value={summary.total_items} detail={`${summary.pending_total} pending decisions`} />
+          </div>
+        ) : (
+          <p className="mt-3 text-sm text-slate-500">Dataset totals unavailable — the review queue above is unaffected.</p>
+        )}
+        <div className="mt-3 flex flex-wrap gap-2">
+          <button type="button" onClick={() => onOpen("inventory")}
+            className="min-h-[44px] rounded-lg bg-teal-700 px-4 py-2 text-sm font-semibold text-white hover:bg-teal-800">
+            Open Medicine Inventory
+          </button>
+          <button type="button" onClick={() => onOpen("source-data")}
+            className="min-h-[44px] rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-100">
+            Open Source Data Explorer
+          </button>
+        </div>
       </div>
 
       <div className="mt-6 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">

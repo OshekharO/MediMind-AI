@@ -124,3 +124,234 @@ test("successful acceptance shows role, clears token, and returns to sign-in", a
   await page.getByRole("link", { name: "Back to sign-in" }).click();
   await expect(page.getByRole("heading", { name: "Administrator sign in" })).toBeVisible();
 });
+
+// Phase 4.51 dataset visibility: authenticated shell exercised with
+// intercepted API payloads (hermetic backend has no admin DB). The backend
+// matrix is covered by backend/tests/test_phase451_admin_visibility.py.
+const queueRow = {
+  id: "11111111-1111-1111-1111-111111111111",
+  generic_name: "Synthetic451mab",
+  manufacturer: "Synthetic Labs",
+  strength_text: "500 mg",
+  dosage_form: "Tablet",
+  route_of_admin: "Oral",
+  country_code: "IN",
+  regulatory_status: "unknown",
+  verification_status: "pending_review",
+  is_published: false,
+  verified_by: null,
+  verified_at: null,
+  updated_at: "2026-12-15T00:00:00Z",
+  brands: ["SYNTHBRAND451"],
+  brand_count: 1,
+  ingredients: ["synthetic451"],
+  ingredient_count: 1,
+  source_count: 1,
+  verified_source_count: 0,
+  distinct_source_systems: 1,
+  claim_count: 0,
+  verified_claim_count: 0,
+  undecided_claim_count: 0,
+  review_state: "unassigned",
+  assignee_id: null,
+  assignee_email: null,
+  priority_score: 0,
+  priority_reasons: [],
+};
+
+const detailPayload = {
+  medicine: {
+    id: queueRow.id,
+    generic_name: queueRow.generic_name,
+    normalized_name: "synthetic451mab",
+    country_code: "IN",
+    strength_text: "500 mg",
+    strength_normalized: "500 mg",
+    dosage_form: "Tablet",
+    dosage_form_normalized: "tablet",
+    route_of_admin: "Oral",
+    route_normalized: "oral",
+    manufacturer: "Synthetic Labs",
+    verification_status: "pending_review",
+    regulatory_status: "unknown",
+    is_published: false,
+  },
+  brands: [{ brand_name: "SYNTHBRAND451" }],
+  ingredients: [{ name: "synthetic451" }],
+  sources: [{
+    id: "22222222-2222-2222-2222-222222222222",
+    title: "Synthetic451 source",
+    source_id: "openfda_drugsfda",
+    verification_status: "pending_review",
+    licence_status: "permitted",
+    publisher: "Synthetic Publisher",
+    jurisdiction: "IN",
+    url: "https://example.invalid/451",
+  }],
+  claims: [],
+  review_state: { review_state: "unassigned", assignee_id: null, assignee_email: null, notes: null },
+  regulatory_history: [],
+  eligibility: null,
+  audit_history: { medicine_audit_log: [], admin_audit_logs: [] },
+  related: { same_normalized_name: [], same_name_other_jurisdictions: 0, note: "" },
+};
+
+async function mockDashboard(page: import("@playwright/test").Page) {
+  const json = async (route: import("@playwright/test").Route, body: unknown) =>
+    route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) });
+
+  await page.route("**/api/admin/auth/me", async (route) => {
+    await json(route, {
+      user: { id: "33333333-3333-3333-3333-333333333333", email: "root@example.org", display_name: "Root" },
+      roles: ["Super Admin"],
+      permissions: ["records.view", "review.publish"],
+      csrf_token: "test-csrf",
+    });
+  });
+  await page.route("**/api/admin/review/summary", async (route) => {
+    await json(route, {
+      total_items: 596,
+      pending_total: 596,
+      by_type: {},
+      by_type_decisions: {},
+      decisions_by_value: {},
+      conflicts_by_tier: {},
+      unresolved_entry_count: 0,
+      source_blockers: { total_sources: 33, by_usage: {}, permission_required: 0, manual_only: 0, excluded: 0 },
+      recent_activity: [],
+    });
+  });
+  await page.route("**/api/admin/review/overview", async (route) => {
+    await json(route, {
+      totals: { total: 15290, published: 1274, identity_verified: 1274, rejected: 0, pending_identity: 14016, regulatory_approved: 0, manufacturers: 0 },
+      by_jurisdiction: [
+        { country_code: "IN", total: 6301, published: 1274, pending: 5027, verified: 1274, rejected: 0, reg_approved: 0 },
+        { country_code: "US", total: 8726, published: 0, pending: 8726, verified: 0, rejected: 0, reg_approved: 0 },
+        { country_code: "GLOBAL", total: 963, published: 0, pending: 963, verified: 0, rejected: 0, reg_approved: 0 },
+      ],
+      by_source: [
+        { source_key: "openfda_drugsfda", source_rows: 29511, medicines: 8726, verified_rows: 0 },
+        { source_key: "who_eml_2025", source_rows: 963, medicines: 963, verified_rows: 0 },
+      ],
+      claims_by_status: [],
+      brands: { medicines_with_brands: 1, brand_rows: 1 },
+      review_workload: {},
+      publication: { gate_prefilter_candidates: 0, evaluated: 0, eligible: 0, truncated: false, note: "test" },
+      recent_activity: [],
+    });
+  });
+  // Most specific routes first.
+  await page.route("**/api/admin/sources/observations**", async (route) => {
+    await json(route, {
+      total: 1,
+      limit: 25,
+      offset: 0,
+      items: [{
+        id: "22222222-2222-2222-2222-222222222222",
+        medicine_id: queueRow.id,
+        source_id: "openfda_drugsfda",
+        title: "Synthetic451 source",
+        url: "https://example.invalid/451",
+        source_type: "regulator",
+        publisher: "Synthetic Publisher",
+        jurisdiction: "IN",
+        licence_status: "permitted",
+        verification_status: "pending_review",
+        is_verified: false,
+        source_hash: "a".repeat(64),
+        source_row_hash: "b".repeat(64),
+        reference_identifier: "REF451-1",
+        parser_name: "synthetic451-parser",
+        parser_version: "1",
+        extraction_run_id: "run451-1",
+        ingestion_run_id: "ingest451-1",
+        extraction_meta: { synthetic451: true },
+        artifact_id: null,
+        created_at: "2026-12-15T00:00:00Z",
+        generic_name: queueRow.generic_name,
+        country_code: "IN",
+        medicine_manufacturer: "Synthetic Labs",
+        medicine_verification_status: "pending_review",
+        medicine_is_published: false,
+      }],
+    });
+  });
+  await page.route("**/api/admin/review/medicines**", async (route) => {
+    const url = new URL(route.request().url());
+    if (/\/medicines\/[^/]+$/.test(url.pathname)) {
+      await json(route, detailPayload);
+      return;
+    }
+    await json(route, { total: 15290, limit: 25, offset: 0, items: [queueRow] });
+  });
+  await page.route("**/api/admin/sources", async (route) => {
+    await json(route, {
+      sources: [{ source_id: "openfda_drugsfda", display_name: "OpenFDA Drugs@FDA" }],
+      total: 1,
+      eligibility_blockers: [],
+      licence_blockers: [],
+      unresolved_artifact_count: 0,
+    });
+  });
+}
+
+test("overview shows dataset totals separate from review operations", async ({ page }) => {
+  await mockDashboard(page);
+  await page.goto("/admin");
+  await expect(page.getByRole("heading", { name: "Review overview" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Review Operations" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Dataset" })).toBeVisible();
+  await expect(page.getByText("Medicine identities")).toBeVisible();
+  await expect(page.locator("body")).toContainText("15290");
+  await expect(page.locator("body")).toContainText("30474");
+  await page.getByRole("button", { name: "Open Medicine Inventory" }).click();
+  await expect(page.getByRole("heading", { name: "Medicine Inventory" })).toBeVisible();
+});
+
+test("inventory deep route, detail, and open-in-review at mobile width", async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 740 });
+  await mockDashboard(page);
+  await page.goto("/admin/inventory");
+  await expect(page.getByRole("heading", { name: "Medicine Inventory" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Synthetic451mab" })).toBeVisible();
+  await page.getByRole("button", { name: "View details" }).first().click();
+  await expect(page.getByRole("button", { name: "Open in Medicine Review" })).toBeVisible();
+  await page.getByRole("button", { name: "Open in Medicine Review" }).click();
+  await expect(page.getByRole("heading", { name: "Medicine review workspace" })).toBeVisible();
+});
+
+test("source data explorer provenance and medicine deep-link at desktop width", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await mockDashboard(page);
+  await page.goto("/admin/source-data");
+  await expect(page.getByRole("heading", { name: "Source Data Explorer" })).toBeVisible();
+  await expect(page.getByText("Synthetic451 source").first()).toBeVisible();
+  await page.getByRole("button", { name: "Provenance" }).first().click();
+  await expect(page.locator("body")).toContainText("run451-1");
+  await expect(page.locator("body")).toContainText("synthetic451-parser");
+  await page.getByRole("button", { name: "Medicine" }).first().click();
+  await expect(page.getByRole("heading", { name: "Medicine review workspace" })).toBeVisible();
+});
+
+test("inventory and source data have no horizontal overflow at 320/768/1280", async ({ page }) => {
+  await mockDashboard(page);
+  for (const width of [320, 768, 1280]) {
+    await page.setViewportSize({ width, height: 900 });
+    await page.goto("/admin/inventory");
+    await expect(page.getByRole("heading", { name: "Medicine Inventory" })).toBeVisible();
+    let overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+    expect(overflow, `inventory overflow at ${width}px`).toBeLessThanOrEqual(1);
+
+    await page.goto("/admin/source-data");
+    await expect(page.getByRole("heading", { name: "Source Data Explorer" })).toBeVisible();
+    overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+    expect(overflow, `source-data overflow at ${width}px`).toBeLessThanOrEqual(1);
+  }
+});
+
+test("admin inventory and source-data deep routes show sign-in when unauthenticated", async ({ page }) => {
+  await page.goto("/admin/inventory");
+  await expect(page.getByRole("heading", { name: "Administrator sign in" })).toBeVisible();
+  await page.goto("/admin/source-data");
+  await expect(page.getByRole("heading", { name: "Administrator sign in" })).toBeVisible();
+});

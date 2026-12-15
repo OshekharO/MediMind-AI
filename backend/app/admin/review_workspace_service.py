@@ -344,7 +344,7 @@ class MedicineReviewService:
 
     def list_review_medicines(
         self, *, jurisdiction=None, source_id=None, manufacturer=None,
-        search=None, dosage_form=None, verification_status=None,
+        search=None, dosage_form=None, strength=None, verification_status=None,
         regulatory_status=None, published=None, review_state=None,
         assignee_id=None, missing=None, clinical=None,
         has_verified_source=None, regulatory_evidence=None,
@@ -368,6 +368,9 @@ class MedicineReviewService:
                 "(m.dosage_form_normalized = lower(%s) or m.dosage_form ilike %s)")
             term = dosage_form.strip()
             params.extend([term, f"%{term}%"])
+        if strength:
+            clauses.append("m.strength_text ilike %s")
+            params.append(f"%{strength.strip()}%")
         if verification_status:
             clauses.append("m.verification_status = %s")
             params.append(verification_status)
@@ -639,6 +642,98 @@ class MedicineReviewService:
                         "treated as approval in another jurisdiction.",
             },
         }
+
+    # -- source observation explorer (Phase 4.51) --------------------------------
+
+    def list_source_observations(
+        self, *, source_id=None, jurisdiction=None, search=None,
+        manufacturer=None, licence_status=None, verification_status=None,
+        extraction_run_id=None, evidence=None, sort="created_desc",
+        limit=50, offset=0,
+    ) -> dict:
+        """Paginated browsing of `medicine_sources` rows (observations),
+        joined to their medicine identity. Read-only; pagination and
+        filtering happen in SQL on the observation table itself."""
+        clauses: list[str] = []
+        params: list = []
+        if source_id:
+            clauses.append("ms.source_id = %s")
+            params.append(source_id.strip())
+        if jurisdiction:
+            clauses.append("ms.jurisdiction = %s")
+            params.append(jurisdiction.strip().upper())
+        if licence_status:
+            clauses.append("ms.licence_status = %s")
+            params.append(licence_status)
+        if verification_status:
+            clauses.append("coalesce(ms.verification_status, 'pending_review') = %s")
+            params.append(verification_status)
+        if extraction_run_id:
+            clauses.append("ms.extraction_run_id ilike %s")
+            params.append(f"%{extraction_run_id.strip()}%")
+        if evidence == "with_artifact":
+            clauses.append("ms.artifact_id is not null")
+        elif evidence == "without_artifact":
+            clauses.append("ms.artifact_id is null")
+        elif evidence == "with_extraction_meta":
+            clauses.append("ms.extraction_meta is not null")
+        if manufacturer:
+            clauses.append(
+                "(m.manufacturer ilike %s or ms.publisher ilike %s)")
+            term = f"%{manufacturer.strip()}%"
+            params.extend([term, term])
+        if search:
+            clauses.append(
+                "(m.generic_name ilike %s or coalesce(m.manufacturer, '') ilike %s"
+                " or exists (select 1 from public.medicine_brands mb"
+                " where mb.medicine_id = m.id and mb.brand_name ilike %s)"
+                " or ms.title ilike %s or coalesce(ms.reference_identifier, '') ilike %s)")
+            term = f"%{search.strip()}%"
+            params.extend([term, term, term, term, term])
+        where = (" where " + " and ".join(clauses)) if clauses else ""
+        orders = {
+            "created_desc": "ms.created_at desc, ms.id desc",
+            "created_asc": "ms.created_at asc, ms.id asc",
+            "medicine_asc": "lower(m.generic_name), ms.created_at asc, ms.id asc",
+        }
+        order_by = orders.get(sort or "created_desc", orders["created_desc"])
+        limit = max(1, min(int(limit or 50), 200))
+        offset = max(0, int(offset or 0))
+        from_sql = (
+            " from public.medicine_sources ms"
+            " join public.medicines m on m.id = ms.medicine_id"
+        )
+        select_cols = (
+            "select ms.id, ms.medicine_id, ms.source_id, ms.title, ms.url,"
+            " ms.source_type, ms.publisher, ms.jurisdiction,"
+            " ms.licence_status, ms.verification_status, ms.is_verified,"
+            " ms.reviewer, ms.verified_at, ms.source_hash, ms.source_row_hash,"
+            " ms.reference_identifier, ms.data_version, ms.parser_name,"
+            " ms.parser_version, ms.extraction_run_id, ms.ingestion_run_id,"
+            " ms.extraction_meta, ms.artifact_id, ms.licence_decision_id,"
+            " ms.provenance_status, ms.effective_at, ms.accessed_at, ms.created_at,"
+            " m.generic_name, m.country_code, m.manufacturer as medicine_manufacturer,"
+            " m.verification_status as medicine_verification_status,"
+            " m.is_published as medicine_is_published"
+        )
+        with self._connect() as conn, conn.cursor() as cur:
+            cur.execute(f"select count(*) as n{from_sql}{where}", params)
+            total = int(cur.fetchone()["n"])
+            cur.execute(
+                f"{select_cols}{from_sql}{where} order by {order_by}"
+                " limit %s offset %s",
+                [*params, limit, offset],
+            )
+            items = []
+            for raw in cur.fetchall():
+                row = _clean_row(dict(raw))
+                row["id"] = str(row["id"])
+                row["medicine_id"] = str(row["medicine_id"])
+                row["artifact_id"] = str(row["artifact_id"]) if row.get("artifact_id") else None
+                row["licence_decision_id"] = (
+                    str(row["licence_decision_id"]) if row.get("licence_decision_id") else None)
+                items.append(row)
+        return {"total": total, "limit": limit, "offset": offset, "items": items}
 
     # -- identity rejection --------------------------------------------------------
 

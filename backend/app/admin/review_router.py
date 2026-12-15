@@ -343,7 +343,8 @@ def review_overview(actor: Actor = Depends(require_permission("records.view")),
 def list_review_medicines(
         jurisdiction: str | None = None, source_id: str | None = None,
         manufacturer: str | None = None, search: str | None = None,
-        dosage_form: str | None = None, verification_status: str | None = None,
+        dosage_form: str | None = None, strength: str | None = None,
+        verification_status: str | None = None,
         regulatory_status: str | None = None, published: str | None = None,
         review_state: str | None = None, assignee_id: str | None = None,
         missing: str | None = None, clinical: str | None = None,
@@ -368,7 +369,7 @@ def list_review_medicines(
     if sort not in _WORKSPACE_SORTS:
         raise HTTPException(status_code=422, detail="unsupported sort")
     for label, value in (("search", search), ("manufacturer", manufacturer),
-                         ("dosage_form", dosage_form), ("source_id", source_id)):
+                         ("dosage_form", dosage_form), ("strength", strength), ("source_id", source_id)):
         if value is not None and len(value) > 200:
             raise HTTPException(status_code=422, detail=f"{label} is too long.")
     if not 1 <= limit <= 200 or offset < 0:
@@ -394,7 +395,7 @@ def list_review_medicines(
     effective_assignee = actor.user_id if assignee_id == "me" else assignee_id
     return service.list_review_medicines(
         jurisdiction=jurisdiction, source_id=source_id, manufacturer=manufacturer,
-        search=search, dosage_form=dosage_form,
+        search=search, dosage_form=dosage_form, strength=strength,
         verification_status=verification_status,
         regulatory_status=regulatory_status, published=published_flag,
         review_state=review_state, assignee_id=effective_assignee,
@@ -557,6 +558,44 @@ def sources(actor: Actor = Depends(require_permission("records.view")),
     source, the latest human licence decision per scope (pending when
     none recorded) and active artifact counts. Read-only."""
     return service.list_sources_enriched(actor_id=str(actor.user_id))
+
+
+@sources_router.get("/sources/observations")
+def source_observations(
+        source_id: str | None = None, jurisdiction: str | None = None,
+        search: str | None = None, manufacturer: str | None = None,
+        licence_status: str | None = None, verification_status: str | None = None,
+        extraction_run_id: str | None = None, evidence: str | None = None,
+        sort: str = "created_desc", limit: int = 50, offset: int = 0,
+        actor: Actor = Depends(require_permission("records.view")),
+        service: MedicineReviewService = Depends(get_workspace_service)) -> dict:
+    """Phase 4.51 source-data explorer: paginated `medicine_sources`
+    observation rows (not the registered-source registry). Read-only."""
+    # Stored stamp vocabulary (medicine_sources_licence_status_check):
+    # permitted / restricted / unknown.
+    if licence_status is not None and licence_status not in (
+            "permitted", "restricted", "unknown"):
+        raise HTTPException(status_code=422, detail="unsupported licence_status")
+    if verification_status is not None and verification_status not in _MEDICINE_STATUSES:
+        raise HTTPException(status_code=422, detail="unsupported verification_status")
+    if evidence is not None and evidence not in (
+            "with_artifact", "without_artifact", "with_extraction_meta"):
+        raise HTTPException(status_code=422, detail="unsupported evidence filter")
+    if sort not in ("created_desc", "created_asc", "medicine_asc"):
+        raise HTTPException(status_code=422, detail="unsupported sort")
+    for label, value in (("search", search), ("manufacturer", manufacturer),
+                         ("source_id", source_id),
+                         ("extraction_run_id", extraction_run_id)):
+        if value is not None and len(value) > 200:
+            raise HTTPException(status_code=422, detail=f"{label} is too long.")
+    if not 1 <= limit <= 200 or offset < 0:
+        raise HTTPException(status_code=422, detail="limit must be 1..200 and offset >= 0")
+    return service.list_source_observations(
+        source_id=source_id, jurisdiction=jurisdiction, search=search,
+        manufacturer=manufacturer, licence_status=licence_status,
+        verification_status=verification_status,
+        extraction_run_id=extraction_run_id, evidence=evidence,
+        sort=sort, limit=limit, offset=offset)
 
 
 class LicenceDecisionRequest(BaseModel):
