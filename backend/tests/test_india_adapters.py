@@ -187,10 +187,13 @@ def test_structured_adapter_claim_rules_and_forced_jurisdiction(tmp_path):
         },
     ]
     path = _write(tmp_path, "structured.json", json.dumps(rows))
-    refused = build_adapter("cipla").build(path, operator="Tester", source_url="https://example.invalid/label")
+    # Phase 4.46: MAH sources route to the identity-only manufacturer
+    # adapter; claim transcription rules are pinned here on a structured
+    # (non-MAH) permission-required source instead.
+    refused = build_adapter("gujarat_edl").build(path, operator="Tester", source_url="https://example.invalid/label")
     assert refused.records == [] and refused.license_restricted
 
-    result = build_adapter("cipla").build(
+    result = build_adapter("gujarat_edl").build(
         path, operator="Tester", licence_evidence="MAH licence ref",
         source_url="https://example.invalid/label",
     )

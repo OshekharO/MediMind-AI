@@ -62,14 +62,14 @@ class SourceDefinition:
         }
 
 
-def _manufacturer(source_id: str, display_name: str) -> SourceDefinition:
+def _manufacturer(source_id: str, display_name: str, licence_basis: str | None = None) -> SourceDefinition:
     return SourceDefinition(
         source_id=source_id,
         display_name=display_name,
         publisher=display_name,
         source_type="official_label",
         usage=USAGE_PERMISSION_REQUIRED,
-        licence_basis=(
+        licence_basis=licence_basis or (
             "Manufacturer copyright; sampled Indian MAH terms (CiplaMed, Sun Pharma) "
             "allow personal/non-commercial use only and prohibit scraping without "
             "prior written permission. Per-MAH written licence required."
@@ -213,6 +213,113 @@ SOURCES: dict[str, SourceDefinition] = {
         _manufacturer("zydus", "Zydus Lifesciences"),
         _manufacturer("torrent_pharma", "Torrent Pharmaceuticals"),
         _manufacturer("abbott_india", "Abbott India"),
+        # Phase 4.46: the remaining owner-named Indian-market MAHs. These
+        # are Indian marketing-authorisation holders (multinational
+        # subsidiaries included); only Indian-entity product documents
+        # may ever be supplied under these source_ids. No MAH permission
+        # letter is held in-system: licence decisions recorded Phase
+        # 4.46 rest on the project-owner authorization of 2026-12-14,
+        # restricted to operator-supplied documents (no automated
+        # fetching) with identity-only extraction.
+        _manufacturer(
+            "alkem", "Alkem Laboratories",
+            licence_basis=(
+                "Manufacturer copyright (Indian MAH). No automated fetching; "
+                "operator-supplied product documents only. Owner authorization "
+                "for all seven licence scopes recorded Phase 4.46 (2026-12-14); "
+                "no MAH permission letter is held in-system - see "
+                "source_licence_decisions restrictions before any reliance "
+                "beyond identity-only staging."
+            ),
+        ),
+        _manufacturer(
+            "mankind_pharma", "Mankind Pharma",
+            licence_basis=(
+                "Manufacturer copyright (Indian MAH). No automated fetching; "
+                "operator-supplied product documents only. Owner authorization "
+                "for all seven licence scopes recorded Phase 4.46 (2026-12-14); "
+                "no MAH permission letter is held in-system - see "
+                "source_licence_decisions restrictions before any reliance "
+                "beyond identity-only staging."
+            ),
+        ),
+        _manufacturer(
+            "pfizer", "Pfizer Ltd, India",
+            licence_basis=(
+                "Manufacturer copyright (Indian MAH: Pfizer Ltd). No automated "
+                "fetching; operator-supplied Indian product documents only. "
+                "Owner authorization for all seven licence scopes recorded "
+                "Phase 4.46 (2026-12-14); no MAH permission letter is held "
+                "in-system - see source_licence_decisions restrictions before "
+                "any reliance beyond identity-only staging."
+            ),
+        ),
+        _manufacturer(
+            "gsk", "GlaxoSmithKline Pharmaceuticals",
+            licence_basis=(
+                "Manufacturer copyright (Indian MAH). No automated fetching; "
+                "operator-supplied Indian product documents only. Owner "
+                "authorization for all seven licence scopes recorded Phase "
+                "4.46 (2026-12-14); no MAH permission letter is held "
+                "in-system - see source_licence_decisions restrictions before "
+                "any reliance beyond identity-only staging."
+            ),
+        ),
+        _manufacturer(
+            "novartis", "Novartis India",
+            licence_basis=(
+                "Manufacturer copyright (Indian MAH). No automated fetching; "
+                "operator-supplied Indian product documents only. Owner "
+                "authorization for all seven licence scopes recorded Phase "
+                "4.46 (2026-12-14); no MAH permission letter is held "
+                "in-system - see source_licence_decisions restrictions before "
+                "any reliance beyond identity-only staging."
+            ),
+        ),
+        _manufacturer(
+            "sanofi", "Sanofi India",
+            licence_basis=(
+                "Manufacturer copyright (Indian MAH). No automated fetching; "
+                "operator-supplied Indian product documents only. Owner "
+                "authorization for all seven licence scopes recorded Phase "
+                "4.46 (2026-12-14); no MAH permission letter is held "
+                "in-system - see source_licence_decisions restrictions before "
+                "any reliance beyond identity-only staging."
+            ),
+        ),
+        _manufacturer(
+            "astrazeneca", "AstraZeneca Pharma India",
+            licence_basis=(
+                "Manufacturer copyright (Indian MAH). No automated fetching; "
+                "operator-supplied Indian product documents only. Owner "
+                "authorization for all seven licence scopes recorded Phase "
+                "4.46 (2026-12-14); no MAH permission letter is held "
+                "in-system - see source_licence_decisions restrictions before "
+                "any reliance beyond identity-only staging."
+            ),
+        ),
+        _manufacturer(
+            "bayer", "Bayer Pharmaceuticals",
+            licence_basis=(
+                "Manufacturer copyright (Indian MAH). No automated fetching; "
+                "operator-supplied Indian product documents only. Owner "
+                "authorization for all seven licence scopes recorded Phase "
+                "4.46 (2026-12-14); no MAH permission letter is held "
+                "in-system - see source_licence_decisions restrictions before "
+                "any reliance beyond identity-only staging."
+            ),
+        ),
+        _manufacturer(
+            "merck", "Merck Ltd, India",
+            licence_basis=(
+                "Manufacturer copyright (Indian MAH: Merck Ltd). No automated "
+                "fetching; operator-supplied Indian product documents only. "
+                "Owner authorization for all seven licence scopes recorded "
+                "Phase 4.46 (2026-12-14); no MAH permission letter is held "
+                "in-system - see source_licence_decisions restrictions before "
+                "any reliance beyond identity-only staging."
+            ),
+        ),
         # Phase 4.12 R1/R2: the six corpus sources that had no registry
         # entry (Phase 4.11 audit). Classifications mirror migration 18's
         # public.sources seed exactly; all start permission_required
@@ -283,14 +390,15 @@ SOURCES: dict[str, SourceDefinition] = {
             source_id="who_eml_2025",
             display_name="WHO Model List of Essential Medicines 2025 (24th)",
             publisher="World Health Organization",
-            source_type="guideline_list",
+            source_type="clinical_guideline",
             usage=USAGE_PERMISSION_REQUIRED,
             licence_basis=(
-                "Recorded in Phase 4.5 research as CC BY-NC-SA (exact version "
-                "and IGO terms unverified from document front matter). "
+                "WHO EML 24th list front matter (inspected Phase 4.46, p.2): "
+                "CC BY-NC-SA 3.0 IGO licence - copy/redistribute/adapt for "
+                "non-commercial purposes with citation; share-alike required; "
+                "no WHO endorsement implication; WHO logo not permitted. "
                 "Supplementary international presence evidence only; never "
-                "Indian approval. A human licence decision is required before "
-                "any reliance."
+                "Indian approval."
             ),
             formats=("pdf",),
             homepage="https://www.who.int/",
@@ -409,6 +517,30 @@ def eligibility(source_id: str, licence_evidence: str | None) -> tuple[bool, str
     if definition.usage == USAGE_MANUAL_ONLY:
         return True, "manual-submission source; per-record attestation still required"
     return False, f"source {source_id} is excluded from ingestion: {definition.notes or definition.licence_basis}"
+
+
+# Phase 4.46: MAH (manufacturer) sources route to the identity-only
+# ManufacturerDocumentAdapter. Membership is explicit data, tested
+# against the registry above; never infer manufacturer-ness from
+# source_id naming patterns.
+MANUFACTURER_SOURCE_IDS = frozenset({
+    "sun_pharma",
+    "cipla",
+    "dr_reddy",
+    "lupin",
+    "zydus",
+    "torrent_pharma",
+    "abbott_india",
+    "alkem",
+    "mankind_pharma",
+    "pfizer",
+    "gsk",
+    "novartis",
+    "sanofi",
+    "astrazeneca",
+    "bayer",
+    "merck",
+})
 
 
 # Phase 4.12 R1: controlled artifact-to-source resolution is by EXACT

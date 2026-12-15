@@ -299,6 +299,7 @@ def validate_record(raw) -> tuple[StagedMedicine | None, list[str]]:
                     licence_decision_id=_optional_text(item, "licence_decision_id", errors, f"sources[{index}].licence_decision_id", 36),
                     provenance_schema_version=_prov("provenance_schema_version") if isinstance(_prov("provenance_schema_version"), str) else None,
                     provenance_status=prov_status,
+                    extraction_meta=item.get("extraction_meta") if isinstance(item.get("extraction_meta"), dict) else None,
                 )
             )
 

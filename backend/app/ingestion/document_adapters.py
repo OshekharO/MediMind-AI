@@ -38,7 +38,7 @@ from app.ingestion.adapters.base import AdapterError, AdapterResult
 from app.ingestion.adapters.cdsco import CDSCOAdapter, LicenseRestrictedError, extract_pdf_text
 from app.ingestion.normalizer import normalize_key, normalize_name, strength_key
 from app.ingestion.provenance import build_extraction_provenance, new_extraction_run_id
-from app.ingestion.source_registry import eligibility, get_source
+from app.ingestion.source_registry import MANUFACTURER_SOURCE_IDS, eligibility, get_source
 from app.models import CLAIM_TYPES
 
 _STRENGTH_RE = re.compile(
@@ -716,7 +716,16 @@ class NppaListAdapter(_LineAdapter):
                 parsed = parse_generic_string(row["_line"])
                 if "error" in parsed:
                     return parsed["error"]
-                return self._identity_record(ctx, parsed, original_text=row.get("_raw", row["_line"]))
+                record = self._identity_record(ctx, parsed, original_text=row.get("_raw", row["_line"]))
+                # Phase 4.46: persist layout provenance (page/outcome)
+                # in the reusable extraction_meta column.
+                record["sources"][0]["extraction_meta"] = {
+                    "layout": "coordinate",
+                    "page": row.get("_page"),
+                    "outcome": hint,
+                    "section": row.get("_section", ""),
+                }
+                return record
             # Prices are stripped and discarded; only identity text is kept.
             line = _strip_nppa_tail(row["_line"])
             if not line:
@@ -738,6 +747,365 @@ class NppaListAdapter(_LineAdapter):
         if form and not parsed.get("dosage_form"):
             parsed["dosage_form"] = str(form).strip()
         return self._identity_record(ctx, parsed)
+
+
+_WHO_FORM_SUFFIXES = (
+    "Powder for injection",
+    "Inhalation (medical gas)",
+    "Oral liquid",
+    "Solid oral dosage form",
+    "Inhalation",
+    "Injection",
+    "Tablet",
+    "Capsule",
+    "Syrup",
+    "Suspension",
+    "Cream",
+    "Ointment",
+    "Drops",
+    "Powder",
+    "Gel",
+    "Patch",
+    "Spray",
+    "Solution",
+)
+_WHO_RANGE_RE = re.compile(
+    r"(\d+(?:\.\d+)?\s*(?:%|mg|mcg|gm|g|ml|iu|micrograms?))\s+to\s+"
+    r"(\d+(?:\.\d+)?\s*(?:%|mg|mcg|gm|g|ml|iu|micrograms?))",
+    re.IGNORECASE,
+)
+_WHO_HEADING_RE = re.compile(r"^\d+(?:\.\d+)*\s+[A-Z]")
+_WHO_SKIP_PREFIXES = (
+    "for use in",
+    "therapeutic alternatives",
+    "who model list of essential medicines",
+)
+
+
+def _who_clean_medicine_name(text: str) -> str:
+    name = text.strip()
+    name = name.removeprefix("\uf06f").strip()
+    name = re.sub(r"\s*\[[^\]]*\]\s*$", "", name)
+    name = re.sub(r"\*+\s*$", "", name)
+    # Wrapped-name fragments can leave a stray closing paren behind
+    # (e.g. "indapamide)"); strip unbalanced trailing parens only.
+    while name.count(")") > name.count("(") and name.endswith(")"):
+        name = name[:-1].strip()
+    return " ".join(name.split()).strip()
+
+
+def _who_canonical_form(form_phrase: str) -> str:
+    phrase = form_phrase.strip().rstrip(":").strip()
+    lowered = phrase.lower()
+    # Unambiguous parenthetical qualifiers.
+    if "chewable" in lowered and "tablet" in lowered:
+        return "Chewable Tablet"
+    if "dispersible" in lowered and "tablet" in lowered:
+        return "Dispersible Tablet"
+    cleaned = re.sub(r"\([^)]*\)", " ", phrase)
+    return " ".join(cleaned.split()).strip()
+
+
+def _who_strengths_from_segment(segment: str) -> str | None:
+    segment = segment.strip().rstrip(".").strip()
+    if not segment:
+        return None
+    range_match = _WHO_RANGE_RE.search(segment)
+    if range_match:
+        return f"{range_match.group(1).strip()} - {range_match.group(2).strip()}"
+    match = _STRENGTH_RE.search(segment)
+    return match.group(0).strip() if match else None
+
+
+def _who_is_formulation_line(line: str) -> bool:
+    if ":" in line:
+        head = line.split(":", 1)[0].strip()
+        # Formulation heads are short phrases without sentence verbs.
+        return 0 < len(head.split()) <= 6 and not head[0].islower()
+    stripped = line.rstrip(".").strip()
+    # Formulation phrases are capitalised ("Inhalation", "Tablet"); a
+    # lowercase-initial line ending in a form word is a same-line
+    # medicine name + form ("examplegel Inhalation."), handled by the
+    # candidate-name branch, not a formulation of the previous medicine.
+    return bool(stripped) and not stripped[0].islower() and any(
+        stripped.endswith(s) for s in _WHO_FORM_SUFFIXES
+    )
+
+
+class WhoEmlAdapter(_LineAdapter):
+    """WHO Model List of Essential Medicines (24th list, 2025).
+
+    EML layout: medicine name on its own line (often with a private-use
+    bullet glyph), followed by formulation lines "Form: strength;
+    strength (salt notes) in presentation." wrapped across lines.
+    Footnotes start with '*'; section headings are numbered or ALL-CAPS.
+    Each strength segment becomes one identity observation; segments
+    without a recognisable strength token keep strength=None rather
+    than guessing. Jurisdiction is GLOBAL (never rewritten to IN).
+    """
+
+    source_id = "who_eml_2025"
+
+    def _rows(self, ctx):
+        suffix = ctx.path.suffix.lower()
+        if suffix in (".csv", ".xlsx", ".json"):
+            return super()._rows(ctx)
+        if suffix == ".pdf":
+            text = extract_pdf_text(ctx.payload)
+        elif suffix == ".txt":
+            text = ctx.payload.decode("utf-8-sig", errors="replace")
+        else:
+            raise AdapterError(f"unsupported file extension {suffix or '(none)'}")
+        lines = [ln.strip() for ln in text.splitlines()]
+        return self._parse_eml_lines(lines)
+
+    def _parse_eml_lines(self, lines: list[str]) -> list[dict]:
+        rows: list[dict] = []
+        medicine: str | None = None
+        in_footnote = False
+        i = 0
+        n = len(lines)
+
+        def next_meaningful(idx: int) -> int:
+            while idx < n and not lines[idx]:
+                idx += 1
+            return idx
+
+        while i < n:
+            line = lines[i]
+            i += 1
+            if not line:
+                continue
+            lowered = line.lower()
+            if lowered.startswith(_WHO_SKIP_PREFIXES):
+                continue
+            if "who model list of essential medicines" in lowered:
+                continue
+            if _WHO_HEADING_RE.match(line):
+                medicine = None
+                in_footnote = False
+                continue
+            alpha = [c for c in line if c.isalpha()]
+            if alpha and sum(c.isupper() for c in alpha) / len(alpha) > 0.8 and len(line) > 3:
+                medicine = None
+                in_footnote = False
+                continue
+            if line.startswith("- "):
+                continue
+            if line.startswith("*"):
+                in_footnote = True
+                continue
+            if in_footnote:
+                # Footnote prose continues until a heading (handled
+                # above) or a short candidate medicine name whose next
+                # line is a formulation.
+                j = next_meaningful(i)
+                candidate = _who_clean_medicine_name(line)
+                if (
+                    len(candidate.split()) <= 6
+                    and candidate[:1].islower()
+                    and j < n
+                    and _who_is_formulation_line(lines[j])
+                ):
+                    in_footnote = False
+                    medicine = candidate
+                    i -= 1
+                continue
+
+            if _who_is_formulation_line(line):
+                if medicine is None:
+                    # Orphan formulation lines (continuation of a
+                    # medicine whose name line was missed): quarantine.
+                    rows.append({"_orphan": line})
+                    continue
+                block = line
+                # Join wrapped formulation lines until sentence end.
+                while not block.rstrip().endswith("."):
+                    j = next_meaningful(i)
+                    if j >= n:
+                        break
+                    nxt = lines[j]
+                    if _WHO_HEADING_RE.match(nxt) or nxt.startswith("*"):
+                        break
+                    block = (block + " " + nxt).strip()
+                    i = j + 1
+                rows.extend(self._formulation_rows(medicine, block))
+                continue
+
+            # Candidate medicine name line.
+            candidate = _who_clean_medicine_name(line)
+            j = next_meaningful(i)
+            # Same-line name + form ("isoflurane Inhalation.").
+            stripped = candidate.rstrip(".").strip()
+            same_line_form = None
+            for suffix in _WHO_FORM_SUFFIXES:
+                if stripped.endswith(suffix) and len(stripped) > len(suffix) + 2:
+                    same_line_form = suffix
+                    candidate = stripped[: -len(suffix)].strip()
+                    break
+            if same_line_form:
+                medicine = _who_clean_medicine_name(candidate)
+                rows.append({
+                    "_generic": medicine,
+                    "_form": _who_canonical_form(same_line_form),
+                    "_strength": None,
+                    "_raw": line,
+                })
+                continue
+            # Same-line name + formulation with colon separator
+            # ("examplemycin Powder for injection: 1 g."): the name is
+            # lowercase-initial words, then a recognised form phrase.
+            same_line_block = re.match(
+                r"^((?:[a-z][\w\-]*\s+){0,3}[a-z][\w\-]*)\s+("
+                + "|".join(re.escape(s) for s in sorted(_WHO_FORM_SUFFIXES, key=len, reverse=True))
+                + r"):\s*(.+)$",
+                candidate,
+            )
+            if same_line_block:
+                medicine = _who_clean_medicine_name(same_line_block.group(1))
+                block = f"{same_line_block.group(2)}: {same_line_block.group(3)}"
+                while not block.rstrip().endswith("."):
+                    j = next_meaningful(i)
+                    if j >= n:
+                        break
+                    nxt = lines[j]
+                    if _WHO_HEADING_RE.match(nxt) or nxt.startswith("*"):
+                        break
+                    block = (block + " " + nxt).strip()
+                    i = j + 1
+                rows.extend(self._formulation_rows(medicine, block))
+                continue
+            if (
+                candidate
+                and candidate[:1].islower()
+                and len(candidate.split()) <= 8
+                and j < n
+                and _who_is_formulation_line(lines[j])
+            ):
+                medicine = candidate
+                continue
+            # Unclassified prose line: reset medicine context safely.
+            medicine = None
+        return rows
+
+    def _formulation_rows(self, medicine: str, block: str) -> list[dict]:
+        raw_block = f"{medicine} {block}"
+        if ":" in block:
+            form_phrase, rest = block.split(":", 1)
+            form = _who_canonical_form(form_phrase)
+            strengths: list[str | None] = []
+            for segment in rest.split(";"):
+                strengths.append(_who_strengths_from_segment(segment))
+            if not strengths:
+                strengths = [None]
+        else:
+            form = _who_canonical_form(block.rstrip("."))
+            strengths = [None]
+        return [
+            {
+                "_generic": medicine,
+                "_form": form,
+                "_strength": strength,
+                "_raw": raw_block,
+            }
+            for strength in strengths
+        ]
+
+    def _record(self, row, ctx):
+        if "_orphan" in row:
+            return f"orphan formulation without medicine name: {row['_orphan'][:120]!r}"
+        if "_generic" in row:
+            name = row["_generic"]
+            if len(name) < 3 or not re.search(r"[A-Za-z]", name):
+                return f"invalid medicine name: {name!r}"
+            parsed = {
+                "generic_name": name,
+                "strength": row.get("_strength"),
+                "dosage_form": row.get("_form") or None,
+            }
+            record = self._identity_record(ctx, parsed, original_text=row.get("_raw", name))
+            # WHO EML is GLOBAL: never rewrite to IN (Phase 4.46 Part A3).
+            record["country_code"] = "GLOBAL"
+            return record
+        return self._line_record(row, ctx)
+
+    def _line_record(self, row, ctx):
+        # Fallback for structured rows (csv/json via super()._rows).
+        generic = _first(row, "genericname", "generic_name", "generic", "name", "medicine")
+        if generic is None or not str(generic).strip():
+            return "missing generic name"
+        parsed = parse_generic_string(str(generic))
+        if "error" in parsed:
+            return parsed["error"]
+        record = self._identity_record(ctx, parsed, original_text=str(generic))
+        record["country_code"] = "GLOBAL"
+        return record
+
+
+
+class ManufacturerDocumentAdapter(_LineAdapter):
+    """Identity-only MAH product documents (Phase 4.46).
+
+    Operator-supplied manufacturer product lists/documents only; this
+    adapter never fetches anything from the network. Line-oriented
+    documents (PDF/TXT) go through `parse_generic_string`; CSV/XLSX/JSON
+    tables read the generic-name column plus optional strength/form
+    columns (supplementary only: used when the name cell itself carries
+    neither). A row with neither a strength nor a recognised dosage
+    form is quarantined: in unknown-layout documents a bare name is as
+    likely a heading or company line as a medicine, and identity is
+    never guessed. Brand names are deliberately not extracted (brand
+    attribution from unknown layouts would be inference). Emits zero
+    claims. The medicine `manufacturer` is stamped from the registered
+    publisher - the document's own MAH - never from row text.
+    """
+
+    def __init__(self, source_id: str):
+        self.source_id = source_id
+
+    def _record(self, row, ctx):
+        definition = get_source(self.source_id)
+        if "_line" in row:
+            parsed = parse_generic_string(row["_line"])
+            if "error" in parsed:
+                return parsed["error"]
+            layout = "line"
+            original = row["_line"]
+        else:
+            generic = _first(row, "genericname", "generic_name", "generic", "name", "medicine")
+            if generic is None or not str(generic).strip():
+                return "missing generic name"
+            # Identity-only: a claim-bearing row quarantines explicitly
+            # rather than silently dropping its claims column.
+            if _as_list(_first(row, "claims")):
+                return ("manufacturer adapter is identity-only; "
+                        "claim-bearing rows are not ingested")
+            parsed = parse_generic_string(str(generic))
+            if "error" in parsed:
+                return parsed["error"]
+            if not parsed.get("strength"):
+                strength = _first(row, "strength", "strengthtext")
+                if strength and str(strength).strip():
+                    parsed["strength"] = str(strength).strip()
+            if not parsed.get("dosage_form"):
+                form = _first(row, "dosageform", "dosage_form", "form")
+                if form and str(form).strip():
+                    parsed["dosage_form"] = str(form).strip()
+            layout = "structured"
+            original = str(generic)
+        if not parsed.get("strength") and not parsed.get("dosage_form"):
+            return (
+                "manufacturer list row has neither strength nor dosage form "
+                f"(possible heading/company line): {original[:120]!r}"
+            )
+        record = self._identity_record(ctx, parsed, original_text=original)
+        record["manufacturer"] = definition.publisher
+        record["sources"][0]["extraction_meta"] = {
+            "layout": layout,
+            "format": ctx.path.suffix.lower().lstrip("."),
+            "manufacturer_source": self.source_id,
+        }
+        return record
 
 
 class StructuredRecordAdapter(DocumentAdapter):
@@ -875,4 +1243,8 @@ def build_adapter(source_id: str) -> DocumentAdapter:
         return PmbiCsvAdapter()
     if source_id == "cdsco_manual":
         return CdscoManualFileAdapter()
+    if source_id == "who_eml_2025":
+        return WhoEmlAdapter()
+    if source_id in MANUFACTURER_SOURCE_IDS:
+        return ManufacturerDocumentAdapter(source_id)
     return StructuredRecordAdapter(source_id)

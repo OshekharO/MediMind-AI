@@ -2,6 +2,7 @@
 
 from app.ingestion.source_registry import (
     DOCUMENT_SHA256_TO_SOURCE,
+    MANUFACTURER_SOURCE_IDS,
     SOURCES,
     eligibility,
     get_source,
@@ -18,10 +19,12 @@ NEW_SOURCE_IDS = {
 }
 
 
-def test_registry_has_23_sources_including_six_new_and_dailymed():
-    assert len(SOURCES) == 24
+def test_registry_has_33_sources_including_six_new_dailymed_openfda_and_manufacturers():
+    # 24 pre-4.46 (incl. openFDA) + 9 Phase 4.46 manufacturers.
+    assert len(SOURCES) == 33
     assert NEW_SOURCE_IDS <= set(SOURCES)
-    assert len(list_sources()) == 24
+    assert MANUFACTURER_SOURCE_IDS <= set(SOURCES)
+    assert len(list_sources()) == 33
 
 
 def test_existing_classifications_preserved():
@@ -37,7 +40,12 @@ def test_new_sources_start_unresolved_permission_required():
         definition = get_source(source_id)
         assert definition.usage == "permission_required", source_id
         basis = definition.licence_basis.lower()
-        assert "unresolved" in basis or "unverified" in basis, source_id
+        if source_id == "who_eml_2025":
+            # Phase 4.46: the licence page was inspected in the document
+            # itself (p.2), so the basis is resolved-with-restrictions.
+            assert "cc by-nc-sa 3.0 igo" in basis
+        else:
+            assert "unresolved" in basis or "unverified" in basis, source_id
 
 
 def test_jurisdiction_is_data():

@@ -119,7 +119,10 @@ def test_ingest_run_stages_pending_and_is_idempotent(tmp_path, capsys):
         assert row["is_published"] is False
         assert row["country_code"] == "IN"
     assert client.tables["medicine_sources"][0]["submitted_by"] == "Test Operator"
-    assert client.tables["medicine_sources"][0]["licence_status"] == "unknown"
+    # Phase 4.46 Part D: the pipeline propagates the recorded store
+    # decision (fake-seeded permitted) into the staged row; adapters
+    # still stamp `unknown` and never self-permit.
+    assert client.tables["medicine_sources"][0]["licence_status"] == "permitted"
 
     assert cli.main(args, environ=env, repository_factory=factory) == 0
     second = json.loads(capsys.readouterr().out)

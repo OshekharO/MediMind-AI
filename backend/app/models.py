@@ -144,6 +144,9 @@ class SourceRecord:
     licence_decision_id: str | None = None
     provenance_schema_version: str | None = None
     provenance_status: str = "legacy_unavailable"
+    # Phase 4.46: adapter-specific extraction metadata (layout page,
+    # coordinates, outcome). None = unavailable, never fabricated.
+    extraction_meta: dict | None = None
 
 
 @dataclass(frozen=True)

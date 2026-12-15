@@ -126,6 +126,46 @@ class IngestionPipeline:
             raise
         return report
 
+    def _stamp_licence_status(self, staged):
+        """Propagate recorded source licence decisions into staged rows.
+
+        Adapters stamp ``licence_status='unknown'`` (they are DB-free);
+        the pipeline owns DB access, so it stamps from the latest
+        ``store`` decision per source (Phase 4.46 Part D). Unknown
+        statuses are preserved when no decision exists - permission is
+        never inferred.
+        """
+        from dataclasses import replace
+
+        fetch = getattr(self._repository, "latest_licence_decision", None)
+        if fetch is None:
+            return staged
+        new_sources = []
+        changed = False
+        for src in staged.sources:
+            if not src.source_id or src.licence_status != "unknown":
+                new_sources.append(src)
+                continue
+            try:
+                found = fetch(src.source_id, "store")
+            except Exception:
+                found = None
+            if not found:
+                new_sources.append(src)
+                continue
+            decision = found[0]
+            if decision in ("permitted", "permitted_with_restrictions"):
+                new_sources.append(replace(src, licence_status="permitted"))
+                changed = True
+            elif decision == "not_permitted":
+                new_sources.append(replace(src, licence_status="restricted"))
+                changed = True
+            else:  # deferred - preserve unknown
+                new_sources.append(src)
+        if not changed:
+            return staged
+        return replace(staged, sources=tuple(new_sources))
+
     def _ingest_one(self, index, raw, report, run_id, operator) -> None:
         staged, errors = validate_record(raw)
         if errors:
@@ -133,6 +173,7 @@ class IngestionPipeline:
             report.rejections.append({"index": index, "errors": errors})
             return
         assert staged is not None
+        staged = self._stamp_licence_status(staged)
         existing = self._repository.find_duplicate(staged.medicine)
         if existing is not None:
             # Phase 4.23 §4: a duplicate *medicine* no longer discards the

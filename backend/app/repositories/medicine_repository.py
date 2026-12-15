@@ -922,6 +922,9 @@ class MedicineRepository:
             "licence_decision_id": source.licence_decision_id,
             "provenance_schema_version": source.provenance_schema_version,
             "provenance_status": source.provenance_status,
+            # Phase 4.46 adapter extraction metadata (layout detail);
+            # NULL when the adapter did not supply any.
+            "extraction_meta": source.extraction_meta,
         }
 
     @staticmethod
@@ -1420,6 +1423,30 @@ class MedicineRepository:
             {"source_id": source_id, "reviewer": reviewer, "reason": reason},
         )
         return updated
+
+    def latest_licence_decision(self, source_id: str, scope: str = "store") -> tuple[str, str | None] | None:
+        """Latest recorded licence decision for (source, scope), or None.
+
+        Decisions are append-only; the newest row wins. Used by the
+        ingestion pipeline to propagate recorded permissions into
+        staged source rows (Phase 4.46 Part D) instead of leaving the
+        adapter default ``unknown``.
+        """
+        if self._client is None or not source_id:
+            return None
+        rows = (
+            self._client.table("source_licence_decisions")
+            .select("decision,restrictions")
+            .eq("source_id", source_id)
+            .eq("scope", scope)
+            .order("created_at", desc=True)
+            .limit(1)
+            .execute()
+            .data
+        )
+        if not rows:
+            return None
+        return rows[0].get("decision"), rows[0].get("restrictions")
 
     def set_source_licence(self, source_id: str, reviewer: str, licence_status: str, notes: str | None = None) -> dict:
         """Record the licence/reuse decision, separate from authenticity."""
