@@ -240,8 +240,8 @@ export default function InventoryView({
         <div className="mt-4"><StateBox kind="empty" message="No medicine identities match these filters." /></div>
       ) : (
         <>
-          <div className="mt-4 hidden overflow-x-auto rounded-2xl border border-slate-200 bg-white shadow-sm md:block">
-            <table className="w-full text-left text-sm">
+          <div className="mt-4 hidden max-w-full min-w-0 overflow-x-auto rounded-2xl border border-slate-200 bg-white shadow-sm md:block [&_td]:break-words [&_th]:break-words">
+            <table className="w-full table-fixed text-left text-sm">
               <thead>
                 <tr className="border-b border-slate-200 text-xs tracking-wider text-slate-500 uppercase">
                   <th className="px-3 py-3">Medicine</th>

@@ -327,6 +327,9 @@ export default function App() {
           time: nowTime(),
           emergencyNotice: response.emergency_notice ?? undefined,
           medicines: undefined,
+          generalEducational: response.is_general_educational ?? undefined,
+          evidenceUnavailable: response.evidence_unavailable ?? undefined,
+          citations: response.citations?.length ? response.citations : undefined,
         },
       ]);
       void medicinesPromise.then((medicinePage) => {
@@ -755,6 +758,41 @@ export default function App() {
                           <AlertIcon className="mt-0.5 h-4 w-4 shrink-0 text-red-600" />
                           <span>{message.emergencyNotice}</span>
                         </p>
+                      ) : null}
+                      {message.generalEducational ? (
+                        <p className="mt-2 inline-block rounded-full border border-amber-200 bg-amber-50 px-2.5 py-1 text-xs font-semibold text-amber-900">
+                          General educational information — not verified MediMind evidence
+                        </p>
+                      ) : null}
+                      {message.evidenceUnavailable ? (
+                        <p className="mt-2 text-xs text-slate-500 dark:text-slate-400">
+                          No verified MediMind evidence was available for this question.
+                        </p>
+                      ) : null}
+                      {message.citations && message.citations.length > 0 ? (
+                        <ul className="mt-2 space-y-1 text-xs text-slate-600 dark:text-slate-300">
+                          {message.citations.map((c) => (
+                            <li key={c.id}>
+                              <span className="font-semibold">[{c.id}]</span>{" "}
+                              {c.generic_name ?? "Medicine"}
+                              {c.claim_type ? ` · ${c.claim_type}` : ""}
+                              {c.source_title ? ` — ${c.source_title}` : ""}
+                              {c.source_url && /^https?:\/\//i.test(c.source_url) ? (
+                                <>
+                                  {" · "}
+                                  <a
+                                    href={c.source_url}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="font-semibold text-teal-700 underline hover:text-teal-900"
+                                  >
+                                    Source
+                                  </a>
+                                </>
+                              ) : null}
+                            </li>
+                          ))}
+                        </ul>
                       ) : null}
                       <button
                         type="button"

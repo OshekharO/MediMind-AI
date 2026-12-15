@@ -6,6 +6,20 @@ export interface ChatMessage {
   emergencyNotice?: string;
   medicines?: PublicMedicineSummary[];
   followUps?: string[];
+  // Phase 4.53 additive Gemini indicators (absent on deterministic replies).
+  generalEducational?: boolean;
+  evidenceUnavailable?: boolean;
+  citations?: ChatCitation[];
+}
+
+export interface ChatCitation {
+  id: string;
+  medicine_id?: string | null;
+  generic_name?: string | null;
+  claim_type?: string | null;
+  jurisdiction?: string | null;
+  source_title?: string | null;
+  source_url?: string | null;
 }
 
 export interface ChatResponse {
@@ -17,6 +31,12 @@ export interface ChatResponse {
   disclaimer: string;
   emergency_notice: string | null;
   is_placeholder: boolean;
+  // Phase 4.53 additive fields; optional for backward compatibility.
+  provider?: string | null;
+  citations?: ChatCitation[];
+  is_general_educational?: boolean;
+  evidence_unavailable?: boolean;
+  correlation_id?: string | null;
 }
 
 export interface HealthResponse {

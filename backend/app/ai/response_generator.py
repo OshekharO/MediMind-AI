@@ -35,6 +35,14 @@ def _attributed_claim_lines(retrieved: list[dict]) -> list[str]:
             claim_type = claim.get("claim_type")
             if claim_type not in CLAIM_TYPES:
                 continue
+            # Defense in depth: the repository already filters to
+            # verified claims, but an explicitly unverified claim must
+            # never render even if a caller passes unfiltered rows.
+            if claim.get("is_verified") is False:
+                continue
+            status = claim.get("verification_status")
+            if status is not None and str(status) != "verified":
+                continue
             text = str(claim.get("claim_text", "")).strip()
             source = claim.get("source") or {}
             title = str(source.get("title", "")).strip()

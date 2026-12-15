@@ -28,6 +28,14 @@ class ChatResponse(BaseModel):
     disclaimer: str
     emergency_notice: str | None = None
     is_placeholder: bool = True
+    # Phase 4.53 additive LLM fields (defaults keep the Phase 1 contract):
+    # provider is set only when Gemini actually drafted the reply;
+    # citations originate from backend verified retrieval only.
+    provider: str | None = None
+    citations: list[dict] = Field(default_factory=list)
+    is_general_educational: bool = False
+    evidence_unavailable: bool = False
+    correlation_id: str | None = None
 
 
 class DatabaseStatus(BaseModel):
@@ -41,6 +49,7 @@ class HealthResponse(BaseModel):
     version: str
     database: DatabaseStatus
     auth_configured: bool
+    llm: dict = Field(default_factory=dict)
 
 
 class InfoResponse(BaseModel):

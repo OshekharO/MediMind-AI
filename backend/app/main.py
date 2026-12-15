@@ -23,6 +23,7 @@ from app.admin.publication_router import publication_router
 from app.admin.review_router import review_router, sources_router
 from app.admin.router import router as admin_router
 from app.public_router import public_router
+from app.ai.gemini_provider import provider_from_settings
 from app.ai.safety_engine import DISCLAIMER
 from app.config import get_settings
 from app.schemas import ChatRequest, ChatResponse, HealthResponse, InfoResponse
@@ -251,6 +252,8 @@ def health() -> HealthResponse:
         version=VERSION,
         database=db.check_database_connection(),
         auth_configured=get_settings().supabase_configured,
+        # Safe LLM configuration status (names/booleans only, no key).
+        llm=provider_from_settings(get_settings()).status(),
     )
 
 

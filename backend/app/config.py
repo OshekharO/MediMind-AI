@@ -53,6 +53,20 @@ class Settings(BaseSettings):
     artifact_supabase_bucket: str = "medimind-evidence"
     artifact_max_bytes: int = 25 * 1024 * 1024
 
+    # --- Gemini LLM provider (Phase 4.53; disabled by default) ---
+    # Backend-only conversational layer. The deterministic safety engine
+    # and verified retrieval stay authoritative; Gemini never replaces
+    # them. The API key is read server-side only and must never reach
+    # frontend code, logs, or responses. Missing key/model simply keeps
+    # the LLM off; unrelated services keep running.
+    llm_provider: str = ""
+    llm_enabled: bool = False
+    gemini_api_key: str | None = None
+    gemini_model: str = ""
+    gemini_timeout_seconds: float = 30.0
+    gemini_max_output_tokens: int = 1024
+    gemini_temperature: float = 0.2
+
     @property
     def cookie_secure(self) -> bool:
         if self.admin_cookie_secure is not None:

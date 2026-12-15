@@ -105,3 +105,52 @@ test("chat panel matches sidebar height and the conversation scrolls internally"
   expect(metrics.scrollHeight).toBeGreaterThan(metrics.clientHeight);
   expect(metrics.top).toBeGreaterThan(0);
 });
+
+// Phase 4.53: additive Gemini response fields render distinguishable
+// general-educational marking and backend citation links; the frontend
+// never sees provider credentials or internals beyond these indicators.
+test("general educational badge and citations render from chat response", async ({ page }) => {
+  await page.route("**/api/chat", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        session_id: "11111111-1111-1111-1111-111111111111",
+        reply: "A clinical trial is a research study in people [E1].",
+        intent: "general",
+        entities: {},
+        safety_flags: [],
+        disclaimer: "Educational only.",
+        emergency_notice: null,
+        is_placeholder: false,
+        provider: "gemini",
+        is_general_educational: true,
+        evidence_unavailable: false,
+        citations: [
+          {
+            id: "E1",
+            medicine_id: "med-1",
+            generic_name: "SyntheticTablet",
+            claim_type: "indication",
+            jurisdiction: "IN",
+            source_title: "Synthetic Regulator Label",
+            source_url: "https://example.invalid/label",
+          },
+        ],
+        correlation_id: "test-correlation",
+      }),
+    });
+  });
+
+  await page.goto("/");
+  await sendMessage(page, "What is a clinical trial?");
+  const log = conversationLog(page);
+  await expect(log).toContainText("research study in people");
+  await expect(log).toContainText(
+    "General educational information — not verified MediMind evidence",
+  );
+  await expect(log).toContainText("[E1]");
+  await expect(log).toContainText("Synthetic Regulator Label");
+  const sourceLink = log.getByRole("link", { name: "Source" });
+  await expect(sourceLink).toHaveAttribute("href", "https://example.invalid/label");
+});
