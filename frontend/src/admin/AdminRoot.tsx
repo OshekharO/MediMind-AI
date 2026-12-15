@@ -108,13 +108,15 @@ export default function AdminRoot() {
           ? "source-data"
           : path.startsWith("/admin/automation")
             ? "automation"
-            : path.startsWith("/admin/review")
-        ? "medicine-review"
-        : path.startsWith("/admin/artifacts")
-        ? "artifacts"
-        : path.startsWith("/admin/audit")
-          ? "audit"
-          : undefined;
+            : path.startsWith("/admin/identity-verification")
+              ? "identity-verification"
+              : path.startsWith("/admin/review")
+                ? "medicine-review"
+                : path.startsWith("/admin/artifacts")
+                  ? "artifacts"
+                  : path.startsWith("/admin/audit")
+                    ? "audit"
+                    : undefined;
     return (
       <Dashboard
         me={me}

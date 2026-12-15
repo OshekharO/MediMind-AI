@@ -15,6 +15,7 @@ import { IdentityCandidatesView } from "./IdentityCandidatesView";
 import InventoryView from "./InventoryView";
 import SourceDataView from "./SourceDataView";
 import AutomationView from "./AutomationView";
+import IdentityVerificationView from "./IdentityVerificationView";
 import UsersView from "./UsersView";
 import {
   fetchArtifactBlob,
@@ -47,7 +48,7 @@ import {
 } from "./api";
 
 type ViewId =
-  | "overview" | "medicine-review" | "inventory" | "source-data" | "automation" | "users" | "sources" | "artifacts" | "clinical" | "publication" | "identity-candidates" | "proposals" | "conflicts"
+  | "overview" | "medicine-review" | "inventory" | "source-data" | "automation" | "identity-verification" | "users" | "sources" | "artifacts" | "clinical" | "publication" | "identity-candidates" | "proposals" | "conflicts"
   | "duplicates" | "nonmedicine" | "unresolved" | "history" | "qa" | "audit";
 
 const NAV: Array<{ id: ViewId; label: string; permissions: string[] }> = [
@@ -56,6 +57,7 @@ const NAV: Array<{ id: ViewId; label: string; permissions: string[] }> = [
   { id: "inventory", label: "Medicine Inventory", permissions: ["records.view"] },
   { id: "source-data", label: "Source Data Explorer", permissions: ["records.view"] },
   { id: "automation", label: "Review Automation", permissions: ["review.identity.decide", "review.publish"] },
+  { id: "identity-verification", label: "Automated Identity Verification", permissions: ["records.view"] },
   { id: "users", label: "Users & Admins", permissions: ["admin.users.manage"] },
   { id: "sources", label: "Sources", permissions: ["records.view"] },
   { id: "artifacts", label: "Evidence & Storage", permissions: ["records.view"] },
@@ -204,6 +206,7 @@ export default function Dashboard({ me, onLogout, onRefreshSession, initialView 
           {effectiveView === "automation" && (
             <AutomationView me={me} onOpenPublication={() => go("publication")} />
           )}
+          {effectiveView === "identity-verification" && <IdentityVerificationView me={me} />}
           {effectiveView === "users" && <UsersView me={me} />}
           {effectiveView === "artifacts" && <ArtifactsView me={me} />}
           {effectiveView === "clinical" && <ClinicalClaimsView me={me} />}

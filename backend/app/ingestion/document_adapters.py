@@ -1441,7 +1441,15 @@ class StructuredRecordAdapter(DocumentAdapter):
         source = record["sources"][0]
         brand_text = str(row.get("brand_name") or "").strip()
         application = _opt(row.get("application_number"))
-        if application and brand_text:
+        # FDA assigns a product_number to each product under an
+        # application (multiple strengths => multiple product numbers),
+        # so application|product_number is the most precise stored
+        # locator when the artifact carries it; the legacy
+        # application|brand format is kept otherwise.
+        product_number = _opt(row.get("product_number"))
+        if application and product_number:
+            reference = f"{application}|{product_number}"
+        elif application and brand_text:
             reference = f"{application}|{brand_text[:90]}"
         elif application:
             reference = application
@@ -1470,6 +1478,7 @@ class StructuredRecordAdapter(DocumentAdapter):
         }
         for key, value in (
             ("application_number", application),
+            ("product_number", product_number),
             ("brand_name", _opt(row.get("brand_name"))),
             ("manufacturer", record.get("manufacturer")),
             ("marketing_status", _opt(row.get("marketing_status"))),

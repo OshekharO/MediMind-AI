@@ -1337,3 +1337,151 @@ export function executeBulkDecide(payload: {
 }): Promise<BulkDecideResult> {
   return jpost("/api/admin/automation/bulk-decide/execute", payload);
 }
+
+// --- Phase 4.54 automated identity verification (Super Admin-assigned) ----------
+// Deterministic batch identity verification. Reads need records.view;
+// dry-run/execute/resume need review.identity.decide, CSRF and the Super
+// Admin role (backend-enforced). Execute verifies identity only: it never
+// verifies clinical claims, records regulatory approvals, or publishes.
+
+export interface IdentityVerificationRun {
+  id: string;
+  mode: string;
+  status: string;
+  jurisdiction: string | null;
+  batch_size: number;
+  rule_set_version: string;
+  algorithm_version: string;
+  initiated_by_email: string;
+  total_records: number;
+  processed_records: number;
+  counts: Record<string, number>;
+  created_at: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+}
+
+export interface IdentityRunResult extends IdentityVerificationRun {
+  processed_this_request?: number;
+  resumed?: boolean;
+  mode_applied?: string;
+  already_completed?: boolean;
+}
+
+export interface IdentityVerificationSummary {
+  tables_present: boolean;
+  total_identities: number;
+  by_jurisdiction_status: Array<{
+    jurisdiction: string | null;
+    verification_status: string;
+    is_published: boolean;
+    count: number;
+  }>;
+  pending_missing_fields: Record<string, number>;
+  identities_with_permitted_source: number;
+  duplicate_identity_groups: number;
+  reference_coverage_by_source: Array<{
+    source_id: string;
+    total: number;
+    stored_reference_identifier: number;
+    meta_application_number: number;
+    meta_setid: number;
+    title_document_locator: number;
+  }>;
+  rule_set_version: string;
+  algorithm_version: string;
+  recent_runs: IdentityVerificationRun[];
+}
+
+export interface IdentityOutcomeItem {
+  medicine_id: string;
+  generic_name: string | null;
+  outcome: string;
+  classification: string | null;
+  previous_status: string | null;
+  new_status: string | null;
+  primary_source_id: string | null;
+  jurisdiction: string | null;
+  reasons: string[];
+  evidence_references: Array<{
+    source_id?: string | null;
+    source_row_id?: string | null;
+    reference_identifier?: string | null;
+    reference_derivation?: string | null;
+  }>;
+  created_at: string | null;
+}
+
+export interface IdentityRunReport {
+  run_id: string;
+  mode: string | null;
+  status: string | null;
+  jurisdiction_scope: string | null;
+  rule_set_version: string | null;
+  algorithm_version: string | null;
+  initiated_by: string | null;
+  total_records: number;
+  processed_records: number;
+  accounted_records: number;
+  reconciliation_ok: boolean;
+  complete: boolean;
+  by_outcome: Record<string, number>;
+  by_classification: Record<string, number>;
+  by_jurisdiction: Record<string, Record<string, number>>;
+  by_primary_source: Record<string, number>;
+  created_at: string | null;
+  finished_at: string | null;
+}
+
+export function fetchIdentityVerificationSummary(): Promise<IdentityVerificationSummary> {
+  return jget("/api/admin/identity-verification/summary");
+}
+
+export function fetchIdentityVerificationRuns(limit = 10): Promise<{ runs: IdentityVerificationRun[] }> {
+  return jget(`/api/admin/identity-verification/runs?limit=${limit}`);
+}
+
+export function runIdentityDryRun(payload: {
+  jurisdiction?: string | null;
+  batch_size: number;
+  max_records: number;
+  rationale: string;
+}): Promise<IdentityRunResult> {
+  return jpost("/api/admin/identity-verification/dry-run", payload);
+}
+
+export function runIdentityExecute(payload: {
+  jurisdiction?: string | null;
+  batch_size: number;
+  max_records: number;
+  rationale: string;
+}): Promise<IdentityRunResult> {
+  return jpost("/api/admin/identity-verification/execute", payload);
+}
+
+export function resumeIdentityRun(runId: string, payload: {
+  batch_size: number;
+  max_records: number;
+  rationale: string;
+}): Promise<IdentityRunResult> {
+  return jpost(`/api/admin/identity-verification/runs/${encodeURIComponent(runId)}/resume`, payload);
+}
+
+export function fetchIdentityRunOutcomes(runId: string, params: {
+  outcome?: string;
+  classification?: string;
+  jurisdiction?: string;
+  search?: string;
+  limit?: number;
+  offset?: number;
+}): Promise<{ run: IdentityVerificationRun; total: number; items: IdentityOutcomeItem[] }> {
+  const query = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== undefined && value !== "") query.set(key, String(value));
+  }
+  return jget(`/api/admin/identity-verification/runs/${encodeURIComponent(runId)}?${query.toString()}`);
+}
+
+export function fetchIdentityRunReport(runId: string): Promise<IdentityRunReport> {
+  return jget(`/api/admin/identity-verification/runs/${encodeURIComponent(runId)}/report`);
+}

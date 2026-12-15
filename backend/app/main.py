@@ -18,6 +18,7 @@ import uuid as _uuid
 from app import db
 from app.admin.artifact_router import artifacts_router, item_artifacts_router
 from app.admin.automation_router import automation_router
+from app.admin.identity_verification_router import identity_verification_router
 from app.admin.clinical_router import clinical_router
 from app.admin.publication_router import publication_router
 from app.admin.review_router import review_router, sources_router
@@ -219,6 +220,7 @@ app.include_router(clinical_router)
 # Phase 4.28 hosted publication governance API (same posture).
 app.include_router(publication_router)
 app.include_router(automation_router)
+app.include_router(identity_verification_router)
 # Phase 4.9 evidence artifact API (same fail-closed posture).
 app.include_router(artifacts_router)
 app.include_router(item_artifacts_router)

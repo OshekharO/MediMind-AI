@@ -191,6 +191,7 @@ class DailyMedAdapter:
         parents = {child: parent for parent in root.iter() for child in parent}
 
         ingredient_name, strength = self._ingredient_details(root)
+        all_ingredients = self._all_ingredient_details(root, parents)
         dosage_form = self._dosage_form(root, parents)
         route = self._route(root, parents)
         manufacturer = self._manufacturer(root)
@@ -233,7 +234,7 @@ class DailyMedAdapter:
             "route": route,
             "country_code": "US",
             "regulatory_status": "unknown",
-            "ingredients": (
+            "ingredients": all_ingredients or (
                 [{"name": ingredient_name, "strength": strength}] if ingredient_name else []
             ),
             "sources": [
@@ -252,6 +253,19 @@ class DailyMedAdapter:
                     # (see docs §3); a reviewer can still restrict this.
                     "licence_status": "permitted",
                     "source_id": "dailymed_spl",
+                    # SETID uniquely identifies the group of versions of
+                    # this SPL (spl_version is the version); stored in
+                    # meta as well as the reference column so identity
+                    # verification can cite it even if the column lags.
+                    "extraction_meta": {
+                        key: value for key, value in (
+                            ("layout", "structured"),
+                            ("format", "xml"),
+                            ("setid", setid),
+                            ("spl_version", data_version),
+                            ("ingredients", all_ingredients),
+                        ) if value not in (None, "", [])
+                    },
                     "extraction": None,  # filled below with the pinned document hash
                 }
             ],
@@ -318,6 +332,55 @@ class DailyMedAdapter:
                     break
             return name, ("; ".join(strength_parts) if strength_parts else None)
         return None, None
+
+    @staticmethod
+    def _all_ingredient_details(root, parents) -> list[dict]:
+        """Every active-ingredient ``{name, strength}`` pair in the SPL.
+
+        Combination labels carry one ``ingredientSubstance`` per active
+        ingredient (under an ``activeIngredient`` part); inactive
+        ingredients are excluded by walking ancestors. Strength keeps
+        the adapter's existing numerator-only rendering. Order is
+        document order, de-duplicated by normalized name.
+        """
+        pairs: list[dict] = []
+        seen: set[str] = set()
+        for substance in _descendants(root, "ingredientSubstance"):
+            node = substance
+            is_active = False
+            has_class_evidence = False
+            while node is not None:
+                class_code = str(node.get("classCode") or "").lower()
+                if "ingredient" in class_code:
+                    has_class_evidence = True
+                    # "inactiveIngredient" also contains "active"; only a
+                    # non-inactive ingredient part counts as active.
+                    if "active" in class_code and not class_code.startswith("inactive"):
+                        is_active = True
+                    break
+                node = parents.get(node)
+            if has_class_evidence and not is_active:
+                continue
+            if not is_active and pairs:
+                # No active-ancestor evidence: only trust the legacy
+                # first-substance fallback already handled by the caller.
+                continue
+            name_elem = _child(substance, "name")
+            name = _clean_text(name_elem.text or "") if name_elem is not None else ""
+            if not name:
+                continue
+            key = name.casefold()
+            if key in seen:
+                continue
+            seen.add(key)
+            strength = None
+            for strength_elem in _descendants(substance, "strength"):
+                numerator = _child(strength_elem, "numerator")
+                if numerator is not None and numerator.get("value"):
+                    strength = f"{numerator.get('value')} {numerator.get('unit') or ''}".strip()
+                    break
+            pairs.append({"name": name, "strength": strength})
+        return pairs
 
     @staticmethod
     def _dosage_form(root, parents) -> str | None:

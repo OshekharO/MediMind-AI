@@ -2,8 +2,12 @@
 
 Identity/terminology source only. Produces medicine identity records from
 sponsor/brand/active-ingredient/strength/dosage-form/route fields.
-No clinical claims are extracted. All records are experimental/unverified
-and must not be published as verified medicine information.
+No clinical claims are extracted: Drugs@FDA is FDA's application
+database (application_number + per-product product_number locator,
+per-ingredient active_ingredients name+strength), not label text, so
+every record carries ``claims=[]`` explicitly. All records are
+experimental/unverified and must not be published as verified
+medicine information.
 """
 from __future__ import annotations
 
@@ -32,8 +36,12 @@ class OpenFdaRecord:
     regulatory_status: str = "unknown"
     ingredients: list = field(default_factory=list)
     application_number: Optional[str] = None
+    product_number: Optional[str] = None
     marketing_status: Optional[str] = None
     sources: list = field(default_factory=list)
+    # Drugs@FDA carries no label claims; kept explicit so consumers
+    # never mistake an application listing for clinical evidence.
+    claims: list = field(default_factory=list)
 
 
 class OpenFdaAdapter:
@@ -88,13 +96,22 @@ class OpenFdaAdapter:
                     route=route,
                     ingredients=ingredients,
                     application_number=app_number,
+                    product_number=(str(product.get("product_number")).strip() or None)
+                    if product.get("product_number") else None,
                     marketing_status=marketing,
+                    claims=[],
                     sources=[{
                         "title": f"openFDA Drugs@FDA {app_number}",
                         "url": f"https://api.fda.gov/drug/drugsfda.json?search=application_number:{urllib.parse.quote(str(app_number))}",
                         "source_type": "regulator",
                         "publisher": "US Food and Drug Administration",
-                        "reference_identifier": app_number,
+                        # FDA: a product_number is assigned to each product
+                        # under an application, so application|product_number
+                        # pinpoints the exact product observation.
+                        "reference_identifier": (
+                            f"{app_number}|{product.get('product_number')}"
+                            if app_number and product.get("product_number")
+                            else app_number),
                         "jurisdiction": "US",
                         "source_hash": doc_hash,
                         "licence_status": "permitted",
@@ -106,6 +123,21 @@ class OpenFdaAdapter:
                         "extraction_run_id": prov["extraction_run_id"],
                         "extracted_at": prov["extracted_at"],
                         "provenance_status": prov["provenance_status"],
+                        "extraction_meta": {
+                            key: value for key, value in (
+                                ("layout", "structured"),
+                                ("format", "json"),
+                                ("application_number", app_number),
+                                ("product_number",
+                                 str(product.get("product_number")).strip() or None
+                                 if product.get("product_number") else None),
+                                ("brand_name", brand),
+                                ("manufacturer", sponsor),
+                                ("marketing_status", marketing),
+                                ("route", route),
+                                ("ingredients", ingredients),
+                            ) if value not in (None, "", [])
+                        },
                     }],
                 )
                 records.append(record)
